@@ -4,6 +4,7 @@ import android.system.Os;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import local.jiege.hook.common.DataStore;
+import local.jiege.hook.common.DeviceProfile;
 import local.jiege.hook.common.Diagnostics;
 import local.jiege.hook.common.Log;
 import local.jiege.hook.common.Symbols;
@@ -28,11 +29,17 @@ public final class UnmountedGuard {
 
     private UnmountedGuard() {}
 
-    /** Both the config binds under /odm/etc and the library binds under /odm/lib64 are there. */
+    /**
+     * The config binds under /odm/etc are there, and on the X9 Ultra also the library binds under
+     * /odm/lib64. The Find X8 Ultra keeps its stock algorithm libraries (their builds are not
+     * interchangeable with the X9 Ultra ones), so requiring a library bind there would switch every
+     * feature off.
+     */
     public static boolean filesMounted() {
         try {
-            return Os.stat(FEATURE_CONFIG).st_dev != Os.stat("/odm/etc/camera/config").st_dev
-                && Os.stat(ROUTED_LIBRARY).st_dev != Os.stat("/odm/lib64").st_dev;
+            if (Os.stat(FEATURE_CONFIG).st_dev == Os.stat("/odm/etc/camera/config").st_dev) return false;
+            if (DeviceProfile.isPkj110()) return true;
+            return Os.stat(ROUTED_LIBRARY).st_dev != Os.stat("/odm/lib64").st_dev;
         } catch (Exception error) {
             return false;
         }

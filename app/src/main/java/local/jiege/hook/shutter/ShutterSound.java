@@ -16,6 +16,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
+import local.jiege.hook.common.DeviceProfile;
 import local.jiege.hook.common.Log;
 import local.jiege.hook.common.Settings;
 import local.jiege.hook.common.Symbols;
@@ -92,26 +93,35 @@ public final class ShutterSound {
         final Class<?> playerClass = symbols.cls("SoundPlayer");
 
         // The camera silences the ringer on purpose (CameraManager message 15) until SoundPlayer.unsilence()
-        // restores it; sounds stay off in that window, as in the stock camera. Builds that keep this in
-        // SoundPlayer.silence() are hooked there; builds that inline it into the message handler, at message 15.
-        if (symbols.has("SoundPlayer.silence")) {
-            XposedBridge.hookMethod(symbols.method("SoundPlayer.silence"), new XC_MethodHook() {
+        // restores it; sounds stay off in that window, as in the stock camera.
+        //
+        // Two shapes of the same pair exist. Older builds keep the "wait until the ringer mode is known"
+        // step in its own ringerWait() and call it from unsilence, so the two (long) methods differ by
+        // whether they invoke it. The X8U build inlines that step into unsilence, which makes it the one
+        // that calls ConditionVariable.block directly -- hence the second set of ids.
+        final boolean inlined = DeviceProfile.isPkj110();
+        final String silenceId = inlined ? "SoundPlayer.silenceInlined" : "SoundPlayer.silence";
+        final String unsilenceId = inlined ? "SoundPlayer.unsilenceInlined" : "SoundPlayer.unsilence";
+        if (symbols.has(silenceId)) {
+            XposedBridge.hookMethod(symbols.method(silenceId), new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
                     cameraSilenced = true;
                 }
             });
-        } else {
+        } else if (symbols.has("CameraManager.handler")) {
             XposedBridge.hookMethod(symbols.method("CameraManager.handler"), new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
                     if (((android.os.Message) param.args[0]).what == SILENCE_MESSAGE) cameraSilenced = true;
                 }
             });
         }
-        XposedBridge.hookMethod(symbols.method("SoundPlayer.unsilence"), new XC_MethodHook() {
-            @Override protected void afterHookedMethod(MethodHookParam param) {
-                cameraSilenced = false;
-            }
-        });
+        if (symbols.has(unsilenceId)) {
+            XposedBridge.hookMethod(symbols.method(unsilenceId), new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    cameraSilenced = false;
+                }
+            });
+        }
 
         // SoundPlayer.refresh(int) refreshes volume and ringer mode.
         XposedBridge.hookMethod(refresh, new XC_MethodHook() {

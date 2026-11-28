@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
+#include <elf.h>
+#include <link.h>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -33,6 +35,47 @@ struct alignas(8) SettingKey {
 };
 const SettingKey kGrSizeKey = {28, "gr_effect_size"};
 
+// `android::getSettingInt` is not exported, so it is reached by address - the ONE raw value in this
+// file that changes between builds. Each layout carries the first four instructions of the function
+// so a build picks its own entry, and so a wrong entry fails safe: nothing is called and the camera
+// keeps its own tone path instead of jumping into the middle of an unrelated function.
+//
+//   PMA110 camera 7.006.103   (this module's baseline, 17.0.1.200)
+//   PMA110 camera 7.006.77
+//   PKJ110 ColorOS 17 F.21 / camera 7.006.94
+//   PKJ110 camera 7.006.317   (accessor relocated into the AlgoInterface body)
+//
+// The X9 Ultra 7.006.103 and the X8 Ultra 7.006.317 builds share the same prologue, so the offset is
+// part of the entry: matching is "these bytes at this offset", never a signature scan.
+struct SettingIntLayout {
+    const char *build;
+    uint8_t prologue[16];
+    uintptr_t offset;
+};
+
+constexpr SettingIntLayout kSettingIntLayouts[] = {
+    {// Find X9 Ultra (PMA110), camera 7.006.103
+     "PMA110/7.006.103",
+     {0x3f, 0x23, 0x03, 0xd5, 0xff, 0x03, 0x02, 0xd1,
+      0xfd, 0x7b, 0x05, 0xa9, 0xf5, 0x33, 0x00, 0xf9},
+     0x15389cc},
+    {// Find X9 Ultra (PMA110), camera 7.006.77
+     "PMA110/7.006.77",
+     {0x3f, 0x23, 0x03, 0xd5, 0xff, 0x43, 0x02, 0xd1,
+      0xfd, 0x7b, 0x06, 0xa9, 0xf5, 0x3b, 0x00, 0xf9},
+     0x150cdd0},
+    {// Find X8 Ultra (PKJ110), ColorOS 17 F.21 / camera 7.006.94
+     "PKJ110/7.006.94",
+     {0x3f, 0x23, 0x03, 0xd5, 0xff, 0x43, 0x02, 0xd1,
+      0xfd, 0x7b, 0x06, 0xa9, 0xf6, 0x57, 0x07, 0xa9},
+     0x13f46d4},
+    {// Find X8 Ultra (PKJ110), camera 7.006.317
+     "PKJ110/7.006.317",
+     {0x3f, 0x23, 0x03, 0xd5, 0xff, 0x03, 0x02, 0xd1,
+      0xfd, 0x7b, 0x05, 0xa9, 0xf5, 0x33, 0x00, 0xf9},
+     0x1420188},
+};
+
 int (*getSettingInt)(void *settings, const void *key, int fallback);
 void (*originalGetLmtParams)(void *, void *, int);
 void (*originalGetVigParams)(void *, void *, void *);
@@ -42,6 +85,7 @@ int (*filterRegisterV1)(void *, int);
 int (*filterUnregisterV1)(void *, int);
 uintptr_t (*originalProcessCore)(void *, void *, void *, void *, void *);
 uintptr_t (*originalLoadLut)(void *, int);
+uintptr_t (*originalLoadLut3)(void *, int, const char *, bool);
 
 // getLmtParamsV1 runs per frame before BasicTone; remember which LUT tree belongs to each parameter
 // block so processCore/loadLut (which no longer see the frame) can pick it.
@@ -58,6 +102,8 @@ thread_local bool activeMaster = false;
 thread_local std::string activeMasterDir;
 
 bool isGrFrame(void *frame) {
+    // No accessor resolved for this build: report "not a GR frame" so the stock tone path stays.
+    if (!getSettingInt) return false;
     void *settings = *reinterpret_cast<void **>(static_cast<char *>(frame) + 0x8110);
     return getSettingInt(settings, &kGrSizeKey, 0) == 63;
 }
@@ -165,21 +211,90 @@ uintptr_t processCore(void *object, void *input, void *output, void *parameters,
     return result;
 }
 
+// Points the object's LMT directory at the tree of the profile this frame belongs to. +0x008 is a
+// 256-byte path buffer and +0xeb0 a cache key the vendor never compares against the path, so the key
+// is invalidated to force a reload. Both offsets are the same on the X9 and X8 builds (same class).
+void applyProfilePath(void *object) {
+    if (activeProfile == kUnknown) return;
+    char *lmtPath = static_cast<char *>(object) + 0x008;
+    const char *desired = activeProfile == kGr ? kGrLmtPath
+                        : activeProfile == kMaster ? activeMasterDir.c_str() : kHostLmtPath;
+    if (std::strlen(desired) < 240 && std::strcmp(lmtPath, desired) != 0) {
+        std::strcpy(lmtPath, desired);
+        *reinterpret_cast<int *>(static_cast<char *>(object) + 0xeb0) = -1;
+        __android_log_print(ANDROID_LOG_INFO, kTag, "BasicTone profile=%s path=%s",
+                            activeProfile == kGr ? "GR" : activeProfile == kMaster ? "master-colour" : "host", desired);
+    }
+}
+
+// The loader the 7.006.103 build exports: loadLut(CamMode).
 uintptr_t loadLut(void *object, int mode) {
-    // Intermediate ODT passes carry no profile; they keep the object's current LUTs.
-    if (activeProfile != kUnknown) {
-        char *lmtPath = static_cast<char *>(object) + 0x008;  // 256-byte path buffer
-        const char *desired = activeProfile == kGr ? kGrLmtPath
-                            : activeProfile == kMaster ? activeMasterDir.c_str() : kHostLmtPath;
-        if (std::strlen(desired) < 240 && std::strcmp(lmtPath, desired) != 0) {
-            std::strcpy(lmtPath, desired);
-            // The path is not part of the vendor cache key, so a profile switch forces a reload.
-            *reinterpret_cast<int *>(static_cast<char *>(object) + 0xeb0) = -1;
-            __android_log_print(ANDROID_LOG_INFO, kTag, "BasicTone profile=%s path=%s",
-                                activeProfile == kGr ? "GR" : activeProfile == kMaster ? "master-colour" : "host", desired);
+    if (!originalLoadLut) return 0;
+    applyProfilePath(object);
+    return originalLoadLut(object, mode);
+}
+
+// The loader the X8 Ultra build exports: loadLut(CamMode, const char *settingPath, bool). The setting
+// path is only echoed by the caller's own ini lookups, so it is passed through untouched -- rewriting
+// it would break the TriggerBIN lookups that hang off it.
+uintptr_t loadLut3(void *object, int mode, const char *settingPath, bool flag) {
+    if (!originalLoadLut3) return 0;
+    applyProfilePath(object);
+    return originalLoadLut3(object, mode, settingPath, flag);
+}
+
+// Picks the setting accessor of this build out of kSettingIntLayouts. Returns null when no entry
+// matches, which is the safe answer: isGrFrame() then reports "not GR" and the camera keeps its own
+// tone path (a GR capture graded with the host LMT) instead of calling into an unknown function.
+//
+// The bytes are only compared when the address is inside one of the object's mapped segments: a
+// table entry for another build can point into a gap between segments, and reading there would
+// fault instead of failing safe.
+struct SegmentProbe {
+    uintptr_t base;
+    uintptr_t offset;
+    size_t length;
+    bool inside;
+};
+
+int probeSegment(dl_phdr_info *info, size_t, void *data) {
+    auto *probe = static_cast<SegmentProbe *>(data);
+    if (info->dlpi_addr != probe->base) return 0;
+    uintptr_t address = probe->base + probe->offset;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const auto &header = info->dlpi_phdr[i];
+        if (header.p_type != PT_LOAD) continue;
+        uintptr_t start = info->dlpi_addr + header.p_vaddr;
+        uintptr_t end = start + header.p_filesz;
+        if (address >= start && address + probe->length <= end) {
+            probe->inside = true;
+            return 1;
         }
     }
-    return originalLoadLut(object, mode);
+    return 0;
+}
+
+bool readableAt(uintptr_t base, uintptr_t offset, size_t length) {
+    SegmentProbe probe{base, offset, length, false};
+    dl_iterate_phdr(probeSegment, &probe);
+    return probe.inside;
+}
+
+void *resolveSettingInt(void *base) {
+    for (const auto &layout : kSettingIntLayouts) {
+        if (!readableAt(reinterpret_cast<uintptr_t>(base), layout.offset, sizeof(layout.prologue))) {
+            continue;
+        }
+        auto *candidate = static_cast<char *>(base) + layout.offset;
+        if (std::memcmp(candidate, layout.prologue, sizeof(layout.prologue)) == 0) {
+            __android_log_print(ANDROID_LOG_INFO, kTag, "getSettingInt layout=%s offset=%#lx",
+                                layout.build, static_cast<unsigned long>(layout.offset));
+            return candidate;
+        }
+    }
+    __android_log_print(ANDROID_LOG_ERROR, kTag,
+                        "getSettingInt: no known layout matched, GR frame detection disabled");
+    return nullptr;
 }
 
 void hookAlgoInterface(HookFunction hook, void *handle) {
@@ -189,9 +304,9 @@ void hookAlgoInterface(HookFunction hook, void *handle) {
     Dl_info info{};
     void *lmtAddress = dlsym(handle, lmtSymbol);
     if (!lmtAddress || !dladdr(lmtAddress, &info)) return;
-    // Same setting accessor that getLmtParamsV1 calls at 0x1fd438c.
-    getSettingInt = reinterpret_cast<decltype(getSettingInt)>(
-        static_cast<char *>(info.dli_fbase) + 0x15389cc);
+    // The setting accessor getLmtParamsV1 calls (0x1fd438c in the 7.006.103 build), by fingerprint:
+    // an unknown build leaves it null and only GR frame detection is lost.
+    getSettingInt = reinterpret_cast<decltype(getSettingInt)>(resolveSettingInt(info.dli_fbase));
     hookExport(hook, handle, lmtSymbol, reinterpret_cast<void *>(getLmtParams),
                reinterpret_cast<void **>(&originalGetLmtParams), kTag);
     filterProcessV1 = reinterpret_cast<decltype(filterProcessV1)>(
@@ -210,14 +325,27 @@ void hookAlgoInterface(HookFunction hook, void *handle) {
 }
 
 void hookBasicTone(HookFunction hook, void *handle) {
-    if (originalProcessCore && originalLoadLut) return;
+    if (originalProcessCore && (originalLoadLut || originalLoadLut3)) return;
     // The X10 router exports getAlgoAPI only; its X9 backend keeps these BasicTone_OGL entries.
     const char *coreSymbol = "_ZN13BasicTone_OGL11processCoreEP5ImageS1_PvS2_";
     if (!dlsym(handle, coreSymbol)) return;
     hookExport(hook, handle, coreSymbol, reinterpret_cast<void *>(processCore),
                reinterpret_cast<void **>(&originalProcessCore), kTag);
-    hookExport(hook, handle, "_ZN13BasicTone_OGL7loadLutE7CamMode",
-               reinterpret_cast<void *>(loadLut), reinterpret_cast<void **>(&originalLoadLut), kTag);
+    // Two loaders exist across builds: loadLut(CamMode) on the 7.006.103 engine, loadLut(CamMode,
+    // const char*, bool) on the X8 Ultra one. Hook whichever this library exports; a build with
+    // neither keeps its own tree.
+    static const char kLoadLut[] = "_ZN13BasicTone_OGL7loadLutE7CamMode";
+    static const char kLoadLut3[] = "_ZN13BasicTone_OGL7loadLutE7CamModePKcb";
+    if (dlsym(handle, kLoadLut)) {
+        hookExport(hook, handle, kLoadLut, reinterpret_cast<void *>(loadLut),
+                   reinterpret_cast<void **>(&originalLoadLut), kTag);
+    } else if (dlsym(handle, kLoadLut3)) {
+        hookExport(hook, handle, kLoadLut3, reinterpret_cast<void *>(loadLut3),
+                   reinterpret_cast<void **>(&originalLoadLut3), kTag);
+        __android_log_print(ANDROID_LOG_INFO, kTag, "loadLut3 loader (this build has no loadLut(CamMode))");
+    } else {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "no LMT loader found, LMT tree swap disabled");
+    }
 }
 
 }  // namespace

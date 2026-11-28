@@ -64,6 +64,11 @@ public final class Symbols {
         return symbols;
     }
 
+    /** The app class loader these symbols were resolved against. */
+    public ClassLoader loader() {
+        return loader;
+    }
+
     /** Resolves the symbols of one app section; never throws (missing symbols are logged). */
     public static Symbols install(String section, ClassLoader loader, String apkPath, String dataDir) {
         Symbols symbols = new Symbols(loader);
@@ -89,16 +94,19 @@ public final class Symbols {
         } catch (Throwable error) {
             Log.e(TAG, "symbol resolution failed", error);
         }
-        Log.i(TAG, section + ": " + symbols.resolved.size() + " resolved, " + symbols.failures.size() + " missing ("
-            + how + ", " + (System.currentTimeMillis() - start) + " ms)");
-        for (Map.Entry<String, String> failure : symbols.failures.entrySet()) {
-            Log.i(TAG, "  missing " + failure.getKey() + ": " + failure.getValue());
-        }
         // A symbol marked "optional" belongs to something only some camera builds have; its absence is not a mismatch.
         int missing = 0;
         for (String id : symbols.failures.keySet()) {
             JSONObject entry = spec == null ? null : spec.optJSONObject(id);
             if (entry == null || !entry.optBoolean("optional")) missing++;
+        }
+        Log.i(TAG, section + ": " + symbols.resolved.size() + " resolved, " + missing + " missing, "
+            + (symbols.failures.size() - missing) + " optional (" + how + ", "
+            + (System.currentTimeMillis() - start) + " ms)");
+        for (Map.Entry<String, String> failure : symbols.failures.entrySet()) {
+            JSONObject entry = spec == null ? null : spec.optJSONObject(failure.getKey());
+            boolean optional = entry != null && entry.optBoolean("optional");
+            Log.i(TAG, (optional ? "  optional " : "  MISSING ") + failure.getKey() + ": " + failure.getValue());
         }
         Diagnostics.begin(section, loader, apkPath, symbols.resolved.size(), missing);
         return symbols;
@@ -107,7 +115,7 @@ public final class Symbols {
     // --- lookups used by the hooks ------------------------------------------------------------
 
     public boolean has(String... ids) {
-        for (String id : ids) if (!resolved.containsKey(id)) return false;
+        for (String id : ids) if (!resolved.containsKey(strip(id))) return false;
         return true;
     }
 
@@ -125,8 +133,8 @@ public final class Symbols {
 
     @SuppressWarnings("unchecked")
     public <T> List<T> all(String id) {
-        List<Object> values = resolved.get(id);
-        if (values == null) throw new MissingSymbol(id, failures.get(id));
+        List<Object> values = resolved.get(strip(id));
+        if (values == null) throw new MissingSymbol(id, failures.get(strip(id)));
         return (List<T>) Collections.unmodifiableList(values);
     }
 
@@ -154,9 +162,14 @@ public final class Symbols {
     }
 
     private Object one(String id) {
-        List<Object> values = resolved.get(id);
-        if (values == null) throw new MissingSymbol(id, failures.get(id));
+        List<Object> values = resolved.get(strip(id));
+        if (values == null) throw new MissingSymbol(id, failures.get(strip(id)));
         return values.get(0);
+    }
+
+    /** Symbol ids are stored without the optional "@" decoration used at call sites. */
+    private static String strip(String id) {
+        return id.startsWith("@") ? id.substring(1) : id;
     }
 
     /** A feature asked for a symbol that did not resolve on this app build. */
@@ -277,12 +290,29 @@ public final class Symbols {
     private static String readSpec() throws Exception {
         InputStream in = Symbols.class.getClassLoader().getResourceAsStream(SPEC);
         if (in != null) return new String(readAll(in), "UTF-8");
-        String path = modulePath;
+        // The path recorded at zygote init goes stale when the module is reinstalled while the app
+        // process is alive (the old /data/app directory is deleted, and the app then resolves
+        // nothing at all). Our own code source always names the apk that is actually loaded.
+        String path = ownApk();
+        if (path == null) path = modulePath;
         if (path == null) throw new IllegalStateException(SPEC + " not readable (no module path)");
         try (java.util.zip.ZipFile apk = new java.util.zip.ZipFile(path)) {
             java.util.zip.ZipEntry entry = apk.getEntry(SPEC);
             if (entry == null) throw new IllegalStateException(SPEC + " missing from " + path);
             return new String(readAll(apk.getInputStream(entry)), "UTF-8");
+        }
+    }
+
+    /** The module apk this class was loaded from, or null when the runtime does not say. */
+    private static String ownApk() {
+        try {
+            java.security.CodeSource source = Symbols.class.getProtectionDomain().getCodeSource();
+            if (source == null || source.getLocation() == null) return null;
+            String path = source.getLocation().getPath();
+            if (path == null || !path.endsWith(".apk")) return null;
+            return new java.io.File(path).isFile() ? path : null;
+        } catch (Throwable error) {
+            return null;
         }
     }
 

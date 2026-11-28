@@ -1,5 +1,7 @@
 package local.jiege.settings;
 
+import local.jiege.hook.common.DeviceProfile;
+
 /**
  * Settings shared by the settings UI (writer) and the hooks (reader, via LSPosed's
  * xposedsharedprefs). Keys and defaults live only here.
@@ -95,6 +97,10 @@ public final class ModuleSettings {
     /** Normal video: keep face beauty at 4K / 60fps (stock turns them off or falls back to 1080p30). */
     public static final String VIDEO_BEAUTY_HIGH_SPEC = "video_beauty_high_spec";
     public static final String VIEWFINDER_HDR = "viewfinder_hdr";
+    /** Pro video: let the build's own Log LUT panel appear, and try to bake the LUT into the clip. */
+    public static final String LOG_LUT = "log_lut";
+    /** Pro video: put 片门全开 into the resolution row (PKJ110 only; PMA110 has its own rows). */
+    public static final String OPEN_GATE = "open_gate";
     /** Master Pro gear: focus peaking is drawn with autofocus too (stock: manual focus only). */
     public static final String PRO_PEAKING_AF = "pro_peaking_af";
 
@@ -181,6 +187,21 @@ public final class ModuleSettings {
 
     private ModuleSettings() {}
 
+    /**
+     * Whether this switch can do anything on the device we are running on. The module ships one APK
+     * for the Find X9 Ultra (PMA110) and the Find X8 Ultra (PKJ110); a switch whose data or
+     * libraries only exist on the X9 Ultra is hidden rather than left there doing nothing.
+     *
+     * <p>{@link #HIGH_PIXEL_200M_NO_FACE}: the 200MP readout does not exist on PKJ110 (OmniCam
+     * Muse's X8U port reached the same conclusion), and its decision copy is built from X9U's.
+     */
+    public static boolean available(String key) {
+        if (DeviceProfile.isPkj110()) {
+            return !HIGH_PIXEL_200M_NO_FACE.equals(key);
+        }
+        return true;
+    }
+
     public static String defaultString(String key) {
         if (MODEL_PRESET_ID.equals(key)) return ModelPresets.DEFAULT_ID;
         if (MODEL_CUSTOM_PRESETS.equals(key)) return "[]";
@@ -266,6 +287,8 @@ public final class ModuleSettings {
             case NATURAL_NO_TELE_SR:
             case PRO_PEAKING_AF:
             case QUICK_EV_RULER:
+            case LOG_LUT:
+            case OPEN_GATE:
                 return true;
             default:
                 throw new IllegalArgumentException("Unknown setting " + key);

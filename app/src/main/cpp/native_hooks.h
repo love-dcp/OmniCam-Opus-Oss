@@ -46,6 +46,10 @@ bool basicToneMasterFrame();
 
 // Master LUT slots (master_lut_slots.cpp): called for every library the camera process loads.
 void onLibraryLoadedForLutSlots(HookFunction hook, const char *name, void *handle);
+// True on the Find X8 Ultra (PKJ110). The X9 Ultra only hooks — the BasicTone LUT slots, whose field
+// offsets (+0xd48 / +0xd50 / +0xd58) belong to the X9 backend's class layout — are skipped there so
+// the stock backend cannot be written through a layout it does not have.
+bool deviceIsPkj110();
 // True while the selected master filter is MonoPan50, whose own vignette replaces the stock one.
 bool monoPanSelected();
 // 1 MonoPan50, 2 MonoPan50 Pro (the gallery's grain), 0 neither.

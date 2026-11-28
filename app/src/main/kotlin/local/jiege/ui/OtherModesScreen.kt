@@ -115,13 +115,15 @@ internal fun OtherModesScreen(
                     title = "哈苏超清滤镜与调色盘",
                     summary = "在取景框角落启用滤镜、调色盘与柔光",
                 )
-                UiDivider()
-                CouiSettingSwitch(
-                    store = store,
-                    key = ModuleSettings.HIGH_PIXEL_200M_NO_FACE,
-                    title = "解除 200MP 人脸识别门禁",
-                    summary = "无人脸场景也启用真 200MP 读出（限 1×、充足光线、非 HDR）",
-                )
+                if (ModuleSettings.available(ModuleSettings.HIGH_PIXEL_200M_NO_FACE)) {
+                    UiDivider()
+                    CouiSettingSwitch(
+                        store = store,
+                        key = ModuleSettings.HIGH_PIXEL_200M_NO_FACE,
+                        title = "解除 200MP 人脸识别门禁",
+                        summary = "无人脸场景也启用真 200MP 读出（限 1×、充足光线、非 HDR）",
+                    )
+                }
             }
         }
         item(key = "pop") {

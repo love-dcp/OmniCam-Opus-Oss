@@ -1,4 +1,4 @@
-"""Builds module/system/odm/lib64/libBasicTonePhoto.so from router.c with the Android NDK.
+"""Builds module/payload/lib64/libBasicTonePhoto.so from router.c with the Android NDK.
 
 The NDK is taken from ANDROID_NDK_HOME, else the newest one under the Android SDK (ANDROID_HOME, or the
 default SDK location). Usage: python tools/basictone_router/build.py [--output PATH]
@@ -12,7 +12,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parent.parent
-OUTPUT = PROJECT / "module/system/odm/lib64/libBasicTonePhoto.so"
+OUTPUT = PROJECT / "module/payload/lib64/libBasicTonePhoto.so"
 API_LEVEL = 29
 
 

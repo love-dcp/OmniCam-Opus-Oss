@@ -1,6 +1,8 @@
 # OmniCam Opus
 
-Find X9 Ultra（PMA110）的 KernelSU 模块与设置应用：理光 GR、POP、X10 滤镜与调色盘、大师色彩、自然模式、哈苏超清、移轴模式、柔光（弱 = HDF、中 = 1/4 黑柔、强 = 白柔）、XPAN 显影实况、XPan 取景净化、AI 灵感构图（云端建议）、专业视频 OpenGate（0.6x / 1x / 3x 全幅读出，SDR / HDR / O-Log2）。LSPosed 钩子加原生库在相机进程里工作，模块文件通过 KSU 绑定覆盖 `/odm` 配置。当前版本 **Opus 3.0.0（versionCode 525）**。
+Find X9 Ultra（PMA110）的 KernelSU 模块与设置应用：理光 GR、POP、X10 滤镜与调色盘、大师色彩、自然模式、哈苏超清、移轴模式、柔光（弱 = HDF、中 = 1/4 黑柔、强 = 白柔）、XPAN 显影实况、XPan 取景净化、AI 灵感构图（云端建议）、专业视频 OpenGate（0.6x / 1x / 3x 全幅读出，SDR / HDR / O-Log2）。LSPosed 钩子加原生库在相机进程里工作，模块文件通过 KSU 绑定覆盖 `/odm` 配置。
+
+同一套模块与 APK 也支持 **Find X8 Ultra（PKJ110）**：开机识别设备，X8U 用 Muse 移植的那套配置与原生补丁，X9 Ultra 专属的功能在那台机器上不加载。功能对照、payload 来源与上机验证清单见 [X8U.md](docs/X8U.md)。当前版本 **Opus 3.1.1（versionCode 527）**。
 
 ## 目录
 
@@ -9,7 +11,7 @@ Find X9 Ultra（PMA110）的 KernelSU 模块与设置应用：理光 GR、POP、
 | 路径 | 内容 |
 |---|---|
 | `app/` | 设置应用与钩子：Java（`hook/*`）、Kotlin（`ui/*`）、C++（`cpp/*`，大师色彩引擎 `master_*`） |
-| `module/` | KSU 模块：脚本、`payload/` 配置与资源、`system/odm/lib64/` 库 |
+| `module/` | KSU 模块：脚本、`payload/`（PMA110）与 `payload_pkj110*`（PKJ110）配置与资源、`payload/lib64/` 库 |
 | `stock/` | 模块里厂商文件的原件（`originals/`）、补丁（`diffs/`）与清单（来源、哈希），`tools/stock_diff.py` 由原件重建成品，见 [STOCK.md](docs/STOCK.md) |
 | `tools/` | 生成与离线测试：`mastercolor/`（大师色彩）、`softlight/`（柔光权重表）、`symbols/`（混淆符号特征）、`opengate/`（OpenGate 调校、菜单与 UI layer）、`basictone_router/`（X9/X10 BasicTone 路由库源码）、`stock_diff.py`、`patch_25mp.py`、`bake_master_luts.py`、`offline_tests/` |
 | `tools/refs.py` | 仓库外参考资料的位置（`MUSE_REFS` 可改根目录） |

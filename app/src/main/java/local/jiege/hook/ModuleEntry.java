@@ -4,6 +4,7 @@ import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.IXposedHookZygoteInit;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 import local.jiege.hook.common.CameraLogMirror;
+import local.jiege.hook.common.DeviceProfile;
 import local.jiege.hook.common.Log;
 import local.jiege.hook.common.Symbols;
 import local.jiege.hook.aicomposition.AiComposition;
@@ -27,6 +28,7 @@ import local.jiege.hook.preview.ViewfinderHdr;
 import local.jiege.hook.guard.UnmountedGuard;
 import local.jiege.hook.highpixel.HighPixel200mFace;
 import local.jiege.hook.highpixel.HighPixelEffects;
+import local.jiege.hook.highpixel.HighPixelSupport;
 import local.jiege.hook.launch.KeyLaunchMode;
 import local.jiege.hook.masterfilter.MasterFilterCompletion;
 import local.jiege.hook.mastercolor.MasterColor;
@@ -51,9 +53,12 @@ import local.jiege.hook.watermark.VideoWatermarkGuard;
 import local.jiege.hook.watermark.WatermarkHooks;
 import local.jiege.hook.xpan.XpanLivePhoto;
 import local.jiege.hook.xpan.XpanViewfinderClean;
+import local.jiege.hook.video.LogLut;
 import local.jiege.hook.video.OpenGateFps;
 import local.jiege.hook.video.OpenGateLenses;
+import local.jiege.hook.video.OpenGateX8u;
 import local.jiege.hook.video.VideoFilterHighSpec;
+import local.jiege.hook.x10.PaletteFeatureSwitch;
 import local.jiege.hook.x10.X10FilterPort;
 
 /**
@@ -128,6 +133,12 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
                 UnmountedGuard.installCamera(classLoader);
                 return;
             }
+            // Device specific subset: the tilt-shift rows, the OpenGate UI layer and the 200MP
+            // decision copy only exist on the X9 Ultra (see docs/X8U.md). Everything else installs
+            // on both, and the ones that cannot resolve their X9 Ultra library symbols leave a
+            // line in the log instead of taking the rest of the feature list down with them.
+            boolean x9u = DeviceProfile.isPma110();
+            Log.i("ModuleEntry", "device profile " + DeviceProfile.name() + (x9u ? ", full feature set" : ", X8U subset"));
             // LSPosed calls native_init when this library is loaded; it must be registered before
             // the camera loads libAlgoInterface / libBasicTone*, so it goes before the features.
             System.loadLibrary("jiege_native");
@@ -140,40 +151,61 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
             Log.guard("PhocusWatermark", "phocus watermark", () -> local.jiege.hook.watermark.PhocusWatermark.installCamera(
                     classLoader, local.jiege.hook.watermark.PhocusEngine.CAMERA_ASSET_DIR));
             FilterGroupInjector.installCamera(classLoader);
-            X10FilterPort.installCamera(classLoader);
+            Log.guard("X10FilterPort", "X10 filters", () -> X10FilterPort.installCamera(classLoader));
             Log.guard("LeicaWatermark", "leica watermark", () -> local.jiege.hook.watermark.LeicaWatermark.installCamera(
                     classLoader, local.jiege.hook.watermark.LeicaEngine.CAMERA_ASSET_DIR));
-            FilterCards.installCamera(classLoader);
+            Log.guard("FilterCards", "filter cards", () -> FilterCards.installCamera(classLoader));
             FilterLabels.installCamera(classLoader);
-            HighPixelEffects.installCamera(classLoader);
-            TiltShiftCapture.installCamera(classLoader);
+            // X8U: three feature keys the platform answers false, which is what keeps 哈苏超清 out
+            // of the mode grid and the palette panel out of every mode. Both answers are made at
+            // CameraConfig, the only place this build reads them (docs/X8U.md).
+            if (!x9u) {
+                PaletteFeatureSwitch.installCamera(classLoader);
+                HighPixelSupport.installCamera(classLoader);
+            }
+            Log.guard("HighPixelEffects", "high pixel filters", () -> HighPixelEffects.installCamera(classLoader));
+            if (x9u) TiltShiftCapture.installCamera(classLoader);
             SeamlessBlurGuard.installCamera(classLoader);
             KeyLaunchMode.installCamera(classLoader);
             Log.guard("CameraLog", "camera log mirror", () -> CameraLogMirror.install(classLoader));
             MasterFilterCompletion.installCamera(classLoader);
             LegacyFilterPanel.installCamera(classLoader);
-            GrPort.installCamera(classLoader);
+            Log.guard("GrPort", "Ricoh GR port", () -> GrPort.installCamera(classLoader));
             WatermarkHooks.installCamera(classLoader);
-            MasterColor.installCamera(classLoader);
+            Log.guard("MasterColor", "master colour", () -> MasterColor.installCamera(classLoader));
             ShutterSound.installCamera(classLoader);
             ShutterSoundChoice.installCamera(classLoader);
             local.jiege.hook.shutter.ShutterCount.installCamera();
             ModeStateSplit.installCamera(classLoader);
             ProParamsSplit.installCamera(classLoader);
             VideoFilterHighSpec.installCamera(classLoader);
-            OpenGateFps.installCamera(classLoader);
-            OpenGateLenses.installCamera(classLoader);
+            if (x9u) {
+                OpenGateFps.installCamera(classLoader);
+                OpenGateLenses.installCamera(classLoader);
+            } else {
+                // X8U: open gate is a feature-table answer here, not a sensor mode. Its rows and
+                // UI layer patch do not exist on this build; OpenGateX8u only appends the option
+                // to the resolution list and answers o9.h.p() true.
+                Log.guard("OpenGate", "open gate", () -> OpenGateX8u.installCamera(classLoader));
+                // Log LUT panel: the presenter's three gates all answer 0 on this build.
+                Log.guard("LogLut", "log lut", () -> LogLut.installCamera(classLoader));
+            }
             NaturalMode.installCamera(classLoader);
             Unlock25mp.installCamera(classLoader);
-            HighPixel200mFace.installCamera(classLoader);
+            if (x9u) HighPixel200mFace.installCamera(classLoader);
             ModelSpoof.installCamera(classLoader);
             XpanLivePhoto.installCamera(classLoader);
             XpanViewfinderClean.installCamera(classLoader);
             VideoWatermarkGuard.installCamera(classLoader);
-            SoftLight.installCamera(classLoader);
-            MasterLutSlots.installCamera(classLoader);
-            ModuleEffects.installCamera(classLoader);
-            MasterContrast.installCamera(classLoader);
+            Log.guard("SoftLight", "physical soft light", () -> SoftLight.installCamera(classLoader));
+            // The LUT slots live on the X9 BasicTone backend's class layout (+0xd48 / +0xd50 /
+            // +0xd58) and are composed into the stock merge; X8U keeps its own backend, so nothing
+            // is installed there — not even the native hooks (native_entry.cpp checks too).
+            if (x9u) {
+                Log.guard("MasterLutSlots", "master LUT slots", () -> MasterLutSlots.installCamera(classLoader));
+                Log.guard("ModuleEffects", "module effect values", () -> ModuleEffects.installCamera(classLoader));
+                Log.guard("MasterContrast", "master contrast", () -> MasterContrast.installCamera(classLoader));
+            }
             AiComposition.installCamera(classLoader);
             QuickRuler.installCamera(classLoader);
         }

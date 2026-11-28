@@ -14,6 +14,9 @@
 __pycache__/
 *.pyc
 
+# disassembly scratch (re-extractable from the APK / device)
+/work/
+
 # built straight into the module payload by CMake
 /module/payload/monopan/monopan_helper
 /module/payload/master_color/film_cache/

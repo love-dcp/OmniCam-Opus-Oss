@@ -1,6 +1,6 @@
 id=ricoh_pop_x9u
 name=OmniCam Opus
-version=Opus 3.0.0
-versionCode=525
+version=Opus 3.1.1
+versionCode=527
 author=local-port
-description=RICOH GR, POP, X10 and master filter features for PMA110, with a settings app.
+description=RICOH GR, POP, X10 and master filter features for PMA110 (Find X9 Ultra) and PKJ110 (Find X8 Ultra), with a settings app. The device profile is detected at boot (bind.log / mount.log); on PKJ110 the X8U payload from OmniCam Muse's port is used and the X9 Ultra only features stay off.

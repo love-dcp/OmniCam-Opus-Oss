@@ -26,6 +26,14 @@ static constexpr char kOdmRetro[] = "/odm/etc/camera/basictone/setting_Retro";
 static constexpr char kAppRetro[] = "/data/user/0/com.oplus.camera/files/pop_port/setting_Retro";
 static constexpr char kOdmLut[] = "/odm/etc/camera/meishe_lut/";
 static constexpr char kAppLut[] = "/data/user/0/com.oplus.camera/files/pop_port/meishe_lut/";
+// Find X8 Ultra only: X8U's /odm copy of the capture decision tree is an encrypted container, so
+// the POP BasicTone branches the sliders need are not in the file the engine reads. service.sh
+// stages X8U's own decoded text with those branches added (OmniCam Muse's
+// tools/patch_x8u_pop_decision.py) and it is served in place of the stock path whenever it exists.
+// On the X9 Ultra the staged file is never written: there the plaintext config is bind-mounted over
+// /odm by post-fs-data.sh, and serving a copy would bypass any later edit.
+static constexpr char kOdmDecision[] = "/odm/etc/camera/config/oplus_camera_preview_decision_config.json";
+static constexpr char kAppDecision[] = "/data/user/0/com.oplus.camera/files/pop_port/oplus_camera_preview_decision_config.json";
 // Master filters the user imported in the settings app (MasterFilterSync copies them here).
 static constexpr char kImportedLut[] = "/data/user/0/com.oplus.camera/files/jiege/lut/";
 
@@ -60,6 +68,11 @@ static const char *remap(const char *path, char *buf, size_t n) {
     }
     if (const char *mapped = unlock25mpRemapPath(path, buf, n)) {
         return mapped;
+    }
+    // Find X8 Ultra: the staged decision tree with the POP branches (see kAppDecision).
+    if (std::strcmp(path, kOdmDecision) == 0 && destExists(kAppDecision)) {
+        std::snprintf(buf, n, "%s", kAppDecision);
+        return buf;
     }
     if (std::strncmp(path, kOdmRetro, sizeof(kOdmRetro) - 1) == 0) {
         std::snprintf(buf, n, "%s%s", kAppRetro, path + sizeof(kOdmRetro) - 1);
