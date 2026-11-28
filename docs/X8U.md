@@ -76,7 +76,8 @@ setprop persist.omnicam.palettebt 1   # 重启相机；属性名必须 ≤31 字
 | 专业视频 OpenGate | 可用 | `OpenGateX8u`：`q9.g.p()` 恒答真让入口进配置，`getSupportedList` 在分辨率行末尾补 `video_size_open_gate`；实测 3072x4096，与 Log 可共存 |
 | 专业视频 Log LUT | 可用（含直出烧录） | `LogLut` / `LogLutDirect`（r580 版）：LUT 药丸、面板、自定义 cube 导入都在；直出开 → LUT 合进成片，直出关 → 平灰 Log，4K 与片门全开都一样。见下节 |
 | 快门声强制流 | 降级 | `audio_policy_volumes.xml` 按 PMA110 原件生成，X8U 用原厂响度 |
-| AI 构图、快启键、快捷 EV 尺、水印、相册 | 可用 | 纯 Java/Kotlin 与云端能力 |
+| AI 灵感构图 | 可用（要先开三道门） | 相机 7.006.352 的授权表里没有 `ai_composition` 这一行，模块不加载、入口不出现；`AiComposition.installGates` 补上后照片模式立即进入构图引导，云端建议已实机出框。见下节 |
+| 快启键、快捷 EV 尺、水印、相册 | 可用 | 纯 Java/Kotlin 与云端能力 |
 | 自然模式 | 可用 | 走符号/指令扫描，Muse 在 X8U 上另加属性镜像已验证 |
 
 ### 专业视频的「录制效果直出」：它决定的是烧不烧 LUT，不是能不能录
@@ -115,6 +116,39 @@ p3_srgb_to_bt2020_hlg_3dlut_light.cube        bt2020_hlg_to_p3_srgb_3dlut_light.
 绑定后实测 `/odm/etc/camera/filters_lut` 从 157 变 **161**，`bind.log` 记 `live_count=157 merged_count=161`；LUT 面板能列出并加载自定义 cube（日志 `LUT callback preview loaded index=4 size=17 floats=14739`）。
 
 X8U 上跳过的钩子在 `ModuleEntry` 里按 `DeviceProfile.isPkj110()` 判断，`Log.i("ModuleEntry", "device profile …")` 会打一行说明当前 profile。
+
+### AI 灵感构图：入口被三道门挡着，引擎是缺的
+
+功能本体在 X8U 的相机里是完整的——`com.oplus.camera.feature.aicomposition` 整包（取景引导、灵感卡片、图片选择器、提示气泡）、构图处理器 `xb.t`、状态机都在。缺两样：**授权表里的那一行**，和**真正算答案的类**。
+
+**三道门**（`AiComposition.installGates`，全部指向同一张 protobuf 特性表）：
+
+| 位置 | 方法 | 不加会怎样 |
+|---|---|---|
+| `com.oplus.ocs.camera.config.FeatureConfigureAdapter` | `getFeatureInfoList(int)` | 该 opmode 的特性名集合里没有 `com.oplus.camera.feature.ai_composition`，构图模块根本不实例化，快门左侧的入口图标不出现 |
+| 同上 | `hasConfigFeature(String)` | `…aicomposition.realscene.support` / `…inspiration.support` 答 false |
+| `com.oplus.camera.configure.CameraConfig` | `d(String, boolean, boolean)` | 同一对键。**极性有意义**：realscene 为 true 走"取景框打框 + 目标点"，false 会切到"灵感推荐"（上传静帧、等云端参考图），后者在 X8U 上返回 3111 并在界面上报"未识别到人像" |
+
+顺带一个坑：入口打开后进照片模式，相机**自己**就开始构图（顶部"请转动手机，对准目标点"，离得太近会提示"距离太近，移远一点再构图"），不需要点任何按钮。模块设置里的「AI 灵感构图」开关是总闸，关掉即恢复原样。
+
+**引擎**：`OplusAICompositionHelper` 的构造函数里 `new com.oplus.camera.aicomposition.OplusAIComposition()`，而这个类在 7.006.352 的 35 个 dex 里一个 class_def 都没有（`CompositionStateMachine` 同样没有）。构图处理器 `xb.t.f` 建 helper 时**没有 try/catch**，异常直接往上抛，构图线程就此断掉。所以 `installEngineBypass` 把构造失败吞掉、把 `initComposition` / `initTracker` / `setDumpEnabled` / `setUseGyro` / `release` / `runComposition` 全部短路，只留 `runCompositionStreaming` 这一条路给云端；它自己的方法体会在空引擎上抛错，`installStreaming` 的 after 里清掉异常后接管。
+
+**实测**（2026-11-28，11:04，PKJ110 / 7.006.352）：
+
+```
+AiComposition: composition gates installed
+AiComposition: composition feature added (opmode 1)
+AiComposition: gate opened CameraConfig.d com.oplus.feature.aicomposition.realscene.support
+AiComposition: cloud channel ready
+AiComposition: cloud request 0 took 3711 ms
+AiComposition: cloud 0: {"code":0,"data":{"zoom":2.3,"center":[384,409],…}}
+AiComposition: cloud 1: {"code":0,"data":{"zoom":2.8,"center":[384,399],…}}
+AiComposition: suggestion delivered {"outputNum":2,"crops":[…]}
+```
+
+取景器上出现白色建议框（框住红牛罐上部），倍率按建议推到 2.3× / 2.8×。云端一轮两个请求各约 3.7 秒，按 IoU ≥ 0.75 合并成最多两个框。
+
+**注意**：`cloud_ai_shot_suggestions` 会把取景帧上传，所以这个开关默认关；打开前先确认愿意让画面出网。
 
 
 
