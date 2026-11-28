@@ -485,3 +485,40 @@ MemGate: called m(...) -> true | heap 50745560/536870912, avail 1678450688,
 **没做到的**：没有实机把 avail 压到 648 MB 以下去跑 false 分支（需要把机器内存吃满，风险不值当），所以「放行」这一侧是字节码对照 + 读数一致推出来的，不是实测。要实测的话，`=2` 观察模式下开一堆占内存的应用即可看到 stock=false 的那一行。
 
 **旁注**：`in.f` 的存储字段 `c`/`d`/`e` 全仓只有 `in.f.a(J)`（更新统计）和 `in.d.m`（打日志）在用，没有任何 UI 或 capture 路径拿它否决快门。
+
+## GR 参数盘：GR 只有预设、调不了参数
+
+**现象**：理光 GR 页只有风格预设（影像控制），饱和度、影调、色相、对比度、锐度、暗角、颗粒这些参数没有入口。
+
+**数据在哪**：GR 的参数只活在相机 GR 菜单的行模型里。`GrStylePanel.effect()` 把每一行读成一个 float、编码进 63 字节结构，预览（`CombineLutHelper` 的 GR LMT 树）与成片（`GrEffectTransport` 塞进 capture stage 与 SDK request）都是从这个结构来的。所以写设置库、写 DataKey 都不算数，必须让**行**动起来。
+
+**Muse 的做法（已完成、已实测）**：自己不碰原厂参数区，画一个盘驱动那些行。
+
+| 类 | 作用 |
+|---|---|
+| `gr/GrEffectValues` | 运行时按**形状**绑到面板行表（不硬编码混淆名）：钩 `HSScaleBar`/`SoftLightScaleBar.setScaleBarValueChangeListener` → 拿到监听器 → 监听器的字段里找「装着带 `DataKey` 字段的行模型的 List」= 行表；行模型里既不是 label/icon 资源、各行取值又不同的 int = 值字段。`set(参数, 值)` = 先走相机自己的行选中点击，再把值交给条的 int 回调；失败退化成「写行模型 + 通知 owner」。参数名来自每行自己的 `camera_gr_*` 标签资源。 |
+| `gr/GrPanel` | 参数 chips + `PalettePanelView` 圆盘。两个轴（默认 `camera_gr_tone`/`camera_gr_saturation`），点 chip 换轴；拖动 → `set()`。 |
+| `gr/GrParamDock` | 宿主：GR 模式下每 350 ms 看一次相机自己的 GR 菜单（`gr_effect_menu_layout`）是否在屏，在就 `GrPanel.build()` 挂到 decor 上、锚在快门上沿；菜单收起或切模式立即移除。不隐藏、不挪动相机任何视图。 |
+
+**移植改动**：两个类照搬（`GrEffectValues` 的调试属性前缀从 `persist.omnicam.aura.*` 改为 `persist.omnicam.*`），`GrPort.installCamera` 里加一行 `GrParamDock.install()`。没有引入 Muse 的 `MasterPalette`（Opus 这条线没有调色盘那一整套），宿主是新写的 ~200 行。
+
+**开关 / 诊断**（都在相机进程，改完重开相机生效）：
+
+```
+persist.omnicam.grdial=0            # 关掉参数盘
+persist.omnicam.grdial.force=1      # 菜单判定不确定时强制显示
+persist.omnicam.grset=camera_gr_saturation=8   # 远程把一个参数推到第 8 档（验证驱动链）
+```
+
+日志 tag `GrParam` / `GrEffects`：
+
+```
+GrParam:  GR parameter dial installed
+GrEffects: gr panel bound: 11 rows, value=..., row list=..., drag=..., owners=...
+GrParam:  dial docked: 11 parameters, dial 360px, block at 1319
+GrEffects: set camera_gr_saturation = 8 (row 4 selected, then g); row now ...
+```
+
+没出现盘时会有 `GR views: ...`（每 8 秒一行，列出 `gr*`/`effect`/`seekbar`/`filter` 视图的尺寸与可见性）和 `GR menu up, waiting for the effect rows`，据此能分清「菜单没开」和「行表没建」。
+
+**未验证（手机已撤，本轮只构建）**：盘是否随菜单出现、锚点位置是否压在取景画面上、11 项是否齐全、拖动后预览与成片是否一致。实机步骤：进 GR → 点风格入口 → 看 `dial docked`；拖圆盘看预览变化与 `set ...` 日志；拍一张对预览与成片；若没出现，先看 `GR views:` 里 `gr_effect_menu_layout` 与参数行的状态。
