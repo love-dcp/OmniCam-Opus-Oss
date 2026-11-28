@@ -445,3 +445,43 @@ M0 的语义由 `openSoftLight(Z)`（= `z4`）与 `O4()` 给出：柔光入口 `
 
 - 有一类请求（当时是 `800t.bin`）出现 `palette=true`、`softLight=true/2`，算法列表里**没有** `aps_algo_filter`——这类走的是调色盘/meicam 管线，算法列表被那条管线自己改写，成片是否套滤镜**没有单独验证**。如果以后有人反馈「个别滤镜成片不带色」，先按这条查：palette 管线的请求要不要也补 `aps_algo_filter`（Muse 在 palette 路径上是靠 `HighPixelPaletteRoute` 送 identity LUT 解决的，那套 Opus 还没搬）。
 - 成片的分辨率、HDR/UltraHDR、连拍、关开关后的回归只做了抽查，没有逐项跑完。
+
+## 快门内存门禁：它到底判什么，以及为什么只放行内存
+
+**这道门禁的本体**（PKJ110 / 7.006.352，`MemoryGateClass` 解析到 `in.d`）：
+
+- `in.d.m(Activity, long): boolean`，唯一调用方是 `com.oplus.camera.module.BaseMode.Td(ZZZZ)Z`，也就是 **`isReadyToCapture`**。另一处 `gm.u0.l2()Z` 直接转发同一个结果。
+- 返回 false 时 `Td` 会：打 `isReadyToCapture, memory or storage is not enough`、弹提示、`DcsReporter.separateReminder(..., "memory_capture", ...)`、上报 `CF_MEMORY_OR_STORAGE_IS_NOT_ENOUGH`（`T1=5`），然后 `return false` —— 这就是用户看到的「快门按不动」。
+
+**它内部只判内存，三段**（dexdump 逐条读出来的）：
+
+| 段 | 内容 | 是否影响返回 |
+|---|---|---|
+| 1 | `runtime.totalMemory - freeMemory`（已用堆）与 `minLeftMemory` 比；而 `minLeftMemory` 在构造函数里被置成 `Runtime.maxMemory()` | **是** |
+| 2 | `ActivityManager.MemoryInfo`：`availMem > threshold && !lowMemory` | **是** |
+| 3 | 存储：`mUsedStorage < mLeftStorage`（`in.f.c` = 可用存储−50MB，`in.f.d` = 本次已用） | **否，只打日志** |
+
+第 3 段读完后直接 `return v11`，`v11` 只被第 1、2 段写过。所以「存储不足」从来不是关掉这道门的理由 —— 界面上的文案是 `memory or storage`，但代码里只有内存。
+
+**改法**（`hook/capture/MemoryGate.java`）：
+
+1. 不再 `hookAllMethods("m")` 无差别接管。只钩**返回 boolean** 的那一个（本次解析到 `m(Activity, long): boolean`，只剩 1 个），同类里其它同名方法一律不动 —— 对它们 `setResult(Boolean.TRUE)` 轻则无效，重则在快门路径里抛异常。
+2. 放行条件从「无脑答 true」改成「**确实是内存原因才答 true**」：`after` 里 stock=false 时，用与字节码完全相同的两个比较复算一遍（堆 `used >= maxMemory`；`lowMemory || availMem <= threshold`）。命中就放行，没命中就保留原厂的拒绝。这样「存储（或以后版本新增的其它否决）仍按原厂」是**由代码保证**的，不是靠「反正现在没有存储判定」。
+3. 装的时候把命中的签名写进日志（`hooked m(android.app.Activity, long): boolean`），前 5 次调用带读数与调用链（`readings` / `from`）。原来只有 `opened` 一种日志，内存够时什么都不打，「没触发」和「没钩上」分不开 —— 这也是之前误以为它没工作的原因。
+
+**开关**：`persist.omnicam.memgate=0` 回原厂；`=1`（默认）按上面放行；`=2` 只观察不改（`watch only`）。
+
+**实机（PKJ110 / 7.006.352）**：
+
+```
+MemGate: hooked m(android.app.Activity, long): boolean
+MemGate: installed on 1 method(s) of in.d
+MemGate: called m(...) -> true | heap 50745560/536870912, avail 1678450688,
+         threshold 679477248, low false | memory short=false | from ... BaseMode.Td
+```
+
+`threshold = 679477248` = **648 MB**，正是这个问题一开始的由来。原厂这次答 true，复算 `short=false`，两者一致 —— 说明复刻的比较与字节码对得上。avail 掉到 648 MB 以下时，原厂答 false、复算 `short=true`，快门就会被放行。
+
+**没做到的**：没有实机把 avail 压到 648 MB 以下去跑 false 分支（需要把机器内存吃满，风险不值当），所以「放行」这一侧是字节码对照 + 读数一致推出来的，不是实测。要实测的话，`=2` 观察模式下开一堆占内存的应用即可看到 stock=false 的那一行。
+
+**旁注**：`in.f` 的存储字段 `c`/`d`/`e` 全仓只有 `in.f.a(J)`（更新统计）和 `in.d.m`（打日志）在用，没有任何 UI 或 capture 路径拿它否决快门。
