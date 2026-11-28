@@ -103,6 +103,11 @@ public final class ModuleSettings {
     public static final String OPEN_GATE = "open_gate";
     /** Master Pro gear: focus peaking is drawn with autofocus too (stock: manual focus only). */
     public static final String PRO_PEAKING_AF = "pro_peaking_af";
+    /**
+     * Photo in-sensor zoom: put the HAL's EnableInsensorZoom session parameters into still capture
+     * sessions, so 2x-3x is read from the cropped sensor instead of upscaled. Ported from Muse r580.
+     */
+    public static final String PHOTO_IZOOM = "photo_izoom";
 
     /** Natural photo mode: master switch, the two features it turns off, and the extra softening (0-100 %). */
     public static final String NATURAL_MODE = "natural_mode";
@@ -289,6 +294,7 @@ public final class ModuleSettings {
             case QUICK_EV_RULER:
             case LOG_LUT:
             case OPEN_GATE:
+            case PHOTO_IZOOM:
                 return true;
             default:
                 throw new IllegalArgumentException("Unknown setting " + key);

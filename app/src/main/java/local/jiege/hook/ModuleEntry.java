@@ -9,6 +9,7 @@ import local.jiege.hook.common.Log;
 import local.jiege.hook.common.Symbols;
 import local.jiege.hook.aicomposition.AiComposition;
 import local.jiege.hook.capture.CaptureDumps;
+import local.jiege.hook.capture.MemoryGate;
 import local.jiege.hook.filterpanel.LegacyFilterPanel;
 import local.jiege.hook.filters.FilterGroupInjector;
 import local.jiege.hook.filters.FilterCards;
@@ -39,6 +40,7 @@ import local.jiege.hook.modestate.ModeStateSplit;
 import local.jiege.hook.modestate.ProParamsSplit;
 import local.jiege.hook.natural.NaturalMode;
 import local.jiege.hook.palette.GalleryColorPalette;
+import local.jiege.hook.photozoom.PhotoIzoom;
 import local.jiege.hook.pop.PopPort;
 import local.jiege.hook.quickruler.QuickRuler;
 import local.jiege.hook.seamless.SeamlessBlurGuard;
@@ -166,6 +168,9 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
             Log.guard("HighPixelEffects", "high pixel filters", () -> HighPixelEffects.installCamera(classLoader));
             if (x9u) TiltShiftCapture.installCamera(classLoader);
             SeamlessBlurGuard.installCamera(classLoader);
+            // The shutter's own 648 MB free-RAM floor, which this build sits under most of the
+            // time (the swap file alone holds 8 GB of the 12 GB). Ported from Muse r580.
+            MemoryGate.installCamera(classLoader);
             KeyLaunchMode.installCamera(classLoader);
             Log.guard("CameraLog", "camera log mirror", () -> CameraLogMirror.install(classLoader));
             MasterFilterCompletion.installCamera(classLoader);
@@ -192,6 +197,8 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
             }
             NaturalMode.installCamera(classLoader);
             Unlock25mp.installCamera(classLoader);
+            // Photo in-sensor zoom: the session parameter the app never sets (ported from Muse r580).
+            Log.guard("PhotoIzoom", "photo in-sensor zoom", () -> PhotoIzoom.installCamera(classLoader));
             if (x9u) HighPixel200mFace.installCamera(classLoader);
             ModelSpoof.installCamera(classLoader);
             XpanLivePhoto.installCamera(classLoader);

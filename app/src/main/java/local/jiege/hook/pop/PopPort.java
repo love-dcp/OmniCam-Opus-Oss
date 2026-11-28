@@ -45,5 +45,13 @@ public final class PopPort {
         } catch (Throwable error) {
             Log.e(TAG, "POP soft focus temperature hook unavailable", error);
         }
+        // PKJ110 has no fish-eye pipeline behind the stock tile: tapping it blocks ~28 s and then
+        // leaves the camera in whatever mode it was in. Answering the support keys false keeps the
+        // tile out of the panel; persist.omnicam.aura.fisheye=1 opts back in.
+        try {
+            PopFisheyeSupport.install(classLoader);
+        } catch (Throwable error) {
+            Log.e(TAG, "POP fish-eye guard unavailable", error);
+        }
     }
 }

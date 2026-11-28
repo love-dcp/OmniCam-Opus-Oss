@@ -56,6 +56,13 @@ internal fun OtherModesScreen(
                 UiDivider()
                 CouiSettingSwitch(
                     store = store,
+                    key = ModuleSettings.PHOTO_IZOOM,
+                    title = "拍照 ISZ 传感器内变焦",
+                    summary = "2×-3× 改由传感器裁切读出，不再整体放大",
+                )
+                UiDivider()
+                CouiSettingSwitch(
+                    store = store,
                     key = ModuleSettings.NATURAL_MODE,
                     title = "拍照模式自然化",
                     onChange = { natural = it },
@@ -196,6 +203,20 @@ internal fun OtherModesScreen(
                     key = ModuleSettings.VIDEO_BEAUTY_HIGH_SPEC,
                     title = "4K / 60fps 视频美颜",
                     summary = "开启美颜时不回退至 1080p 30fps",
+                )
+                UiDivider()
+                CouiSettingSwitch(
+                    store = store,
+                    key = ModuleSettings.LOG_LUT,
+                    title = "专业视频 Log 与 LUT",
+                    summary = "打开 LUT 面板；录制效果直出决定是否把 LUT 烧进成片",
+                )
+                UiDivider()
+                CouiSettingSwitch(
+                    store = store,
+                    key = ModuleSettings.OPEN_GATE,
+                    title = "专业视频片门全开",
+                    summary = "分辨率行加入片门全开（4:3 全像素读出）",
                 )
             }
             Spacer(Modifier.height(16.dp))
