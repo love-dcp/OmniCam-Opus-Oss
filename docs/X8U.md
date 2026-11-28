@@ -69,7 +69,7 @@ setprop persist.omnicam.palettebt 1   # 重启相机；属性名必须 ≤31 字
 | 大师色彩 | 可用 | 走原厂 LMT 读取路径；风格插件是纯计算，与设备无关 |
 | 大师 LUT 槽 / 对比度 / 颗粒 | **不提供** | 槽挂在 X9 后端的类布局上（`+0xd48` / `+0xd50` / `+0xd58`），X8U 用原厂后端，写错布局会改坏表；Java 与 native 两侧都按设备跳过 |
 | 物理柔光 | **待实机确认** | Muse 在 X8U 上走 `MsRenderHDRHostBuffer`（`SMsHostBufferInfo`）；`SMsEffectParam` 的 +0x48/+0x4c 两版一致 |
-| 哈苏超清模式 + 滤镜/调色盘 | 可用 | `HighPixelSupport` 答 `com.oplus.camera.hasselblad.super.definition.support=true` 把入口放出来（X8U 原厂是 false），`HighPixelEffects` / `PaletteFeatureSwitch` 补滤镜行与调色盘；实机模式栏出现「哈苏超清」并显示 5000 万像素 |
+| 哈苏超清模式 + 滤镜/调色盘 | **滤镜可用（照片模式式卡片），预览与成片都带色；调色盘暂无入口** | `HighPixelSupport` 答 `com.oplus.camera.hasselblad.super.definition.support=true` 把入口放出来（X8U 原厂是 false），`HighPixelEffects` / `PaletteFeatureSwitch` 补滤镜行与调色盘；实机模式栏出现「哈苏超清」并显示 5000 万像素。滤镜入口短按改为模块自绘行（卡片+五点，见文末第五轮），冷启首点即出、取景画面左右滑切换、点画面或再点入口收起；切模式再切回也能再打开。成片靠 `HighPixelCaptureFilter` 往请求 tag 写 `mbFilterOpen`/`mFilterType` 并补 `aps_algo_filter` 段（第七轮），实机确认黑白滤镜出的是真黑白、分辨率仍 8192×6144；调色盘（palette 管线）那条路径尚未验证 |
 | 放宽 25MP | 可用 | 只放决策树副本（两份 HybridRaw 计划去掉 ISO/温控/运动/连拍否决） |
 | 哈苏超清 200MP 门禁 | **不提供** | X8U 没有 200MP 读出；设置页已隐藏，`service.sh` 不投放 |
 | 移轴模式 | **不提供** | 需要 `camera_unit_config` / feature protobuf 的 `tilt_shift_mode` 行与决策节点，X8U 那套配置来自 Muse（不含移轴） |
@@ -158,6 +158,28 @@ AiComposition: suggestion delivered {"outputNum":2,"crops":[…]}
 
 实测（14:01，PKJ110 / 7.006.352）：POP 下 `moved -52 px onto the column`，入口 [884,1296]-[980,1392] 与柔光 [884,1458]-[980,1554] 同列；照片、大师两挡重算后 delta 为 0，位置不动。
 
+### 哈苏超清：有焦段，没有焦段盘，构图得自己点焦段
+
+照片、人像这些模式下，构图建议里的 zoom（云端给 2.2–3.0）能被相机自己落到预览上。哈苏超清不行：它没有焦段盘，只有 `0.6 / 1 / 3 / 6` 四挡（`ZoomSeekBar: clickValues: [0.6, 1.0, 3.0, 6.0], zoomPointMap: {ULTRA_WIDE=0.6, WIDE=1.0, DUAL=3.0, TELE=6.0}`），2.5 不是它的焦段。
+
+**现象**：`AICompositionPresenter: executeZoom, currentZoom: 1.0, targetZoom: 2.5` 之后就没了下文——照片模式同样的日志后面会跟一条 `tryDumpZoomReachedPreview, currentZoom: 2.5`，哈苏超清永远等不到；倍率条还是 1×，但构图框和提示正常显示，两者对不上。
+
+**为什么不靠「试一下看有没有生效」**：试过三个信号，都不可信。
+
+| 信号 | 实测 |
+|---|---|
+| `ZoomSeekBar.getCurrentZoom()` | 构图变焦**不更新它**。照片模式画面已经到 2.5×，它仍返回 1.0，据此判「没动」会把照片模式的 2.5 误降成 3.0 |
+| `lo.a.E5(float, boolean)` | 是 zoom 下发出口，哈苏超清传 2.5 时**照样被调用**，但镜头没动，所以「被调用」不等于「生效」 |
+| `ZoomPresenter.commit(float, boolean)` | 哈苏超清下调用只刷新倍率点（`initZoomPointMap` 重跑一遍），预览不动 |
+
+手动点 3× 是有效的，而且走的就是 `ZoomUIManager.onZoomClick`（`o2.Y(FZ)Z`，实测参数 `(3.0, true)`）。所以 `CompositionZoom` 只对 `highPixel` 生效：建议先 snap 到最近焦段（跳过 <1 的 0.6 档），crop 也按这个焦段算，再调 `onZoomClick` 下发——和用户点焦段完全同一条路径。
+
+代价是变焦本身被相机判成「画面变化较大」，当前这轮构图直接结束（手动点也一样）。所以 `click` 成功后 1.6 秒自动点一次入口，在新焦段上重进一轮；这一轮建议本来就等于在用焦段，不会再动镜头，构图就稳住了。
+
+实测（15:14，PKJ110 / 7.006.352）：`no zoom ring here, suggestions go to the focal lengths [0.6, 1.0, 3.0, 6.0]` → `suggestion delivered {"zoom":3,…}` → `focal length 3.0 tapped, taken: true` → `round ended by the zoom, entering composition again` → 第二轮 `{"zoom":3,"srcCrop":[501,115,757,457]}`（crop 已按 3× 画面算），界面 `Zoom: 3.00`、3× 高亮、提示与追踪圈都在。
+
+云端建议封顶 3.0，正好落在哈苏超清的 3× 档，不会出现「建议 5.0 而它只有 6」的错位映射。其它模式一律不介入——它们本来就能自己变焦，多下一次请求反而是第二次互相打架的变焦。
+
 ### 拍照 ISZ 只能用「逐帧标签」这一层，会话参数会让每次快门崩掉
 
 Muse 的 `PhotoIzoom` 有两条通道：把 `enableIzoom` 等厂商标签写进每一个静态请求（request 层），以及把 `EnableInsensorZoom` / `EnableSnapshotOnlyInsensorZoom` 写进**会话参数**（session 层）。X9 Ultra 上两条都开，PKJ110 上 session 层是致命的。
@@ -236,3 +258,190 @@ signal 11 (SIGSEGV), code 2 (SEGV_ACCERR), fault addr 0x00000071b60103ef (read)
 5. 设置页主页状态卡应为绿色；灰/红时导出日志。
 6. 逐项过：GR 拍摄 → POP 拍摄（看 `PopPort` 的 `decision remap` 日志）→ 相册调色盘 → 大师色彩选一个 look 拍一张 → 25MP 开关 → 6X 预览（竖条纹是否消失）。
 7. 想试调色盘成片：`setprop persist.omnicam.palettebt 1`，重启相机，对比大师成片是否还保留 look。
+
+## 哈苏超清的滤镜：presenter 是配置+工厂两道门
+
+哈苏超清（`high_pixel_mode`）原厂没有滤镜，不是因为缺入口，而是因为链条上有两道独立的门，缺一道就什么都不出：
+
+1. **feature 图里没有 filter**。`camera_unit_feature_config.protobuf` 中 `high_pixel_mode` 的五个 unit
+   （`common` / `rear_main` / `rear_wide` / `rear_tele` / `rear_ultra_tele`）只列了 15 / 3 / 2 / 2 / 2 个
+   feature，`com.oplus.camera.feature.filter` 不在其中。补上之后，可以看到相机自己的
+   `FeatureManager` 组的清单里出现了 filter（用 hook `createFeatures` 的入参确认）。
+   补丁形状：照抄 `xpan_mode` 的 `common` 那一条 12 字节 entry
+   （`08 61 10 6a 18 66 20 6b 28 04 30 2e`，即 name / `feature_filter_index` / `[0~100]` / 0 /
+   `main_menu,…` / `int`），追加到上面五个 unit 的末尾。字符串池不动，只改 `high_pixel_mode` 这一段。
+
+2. **工厂的模式白名单**。`FeatureFactory.d(cameraId, mode, feature)` 的答案来自编译进 app 的
+   mode/feature 表，哈苏超清不在 filter 那一格里，所以即便 feature 进了清单，`FilterPresenter` 也
+   不会被采纳。答案在 `hasselblad` 之外要单独放行这一对。
+
+即使两道门都打开，`FilterPresenter` 也是在**模式已经进入之后**才被注册进 feature manager 的，
+它自己的 `create(Bundle)` 没有跑过，`FilterPresenter.menus` 是空的 —— `FilterMenuHolder.menu()`
+因此返回 null，入口点下去没有面板可显示。从人像切过来能用，用的是人像那个**已经 create 过**的
+presenter（旧对象残留），跟哈苏超清自己的例子无关。
+
+因此判断某个模式是否有滤镜能力，不能只看 `BaseMode.Hi()` 或 `getSupportFunction("pref_filter_menu")`
+——那两个只决定按钮显不显示；能不能开面板取决于 `FilterPresenter.menus` 里有没有 menu。
+
+## 哈苏超清：入口点开是「风格/柔光」而不是滤镜
+
+现象：冷启动进哈苏超清，点右侧效果入口，弹出的是「风格」页（无 / 柔美 / 朦胧），不是 52 个滤镜；
+同时日志里是 `NullPointerException: Attempt to invoke virtual method 'void eg.m.t(boolean)' on a null`。
+
+反编译确认（`Lcg/v;` = FilterPresenter，`Leg/m;` = FilterMenuListener）：
+
+- `FilterPresenter.showMenu(Z)`（`U4`）的顺序是
+  `menu.setPaletteMode(a4())` → `menu.k6(modeName, z)` 显示菜单 → `F2()` → … →
+  最后 `this.M.t(true)`。`M` 是 `Leg/m`（菜单监听器），只在 `create`（`N1`）里
+  `new Leg/m(ui, ah/a, this); menu.setFilterEffectMenuListener(M)` 时建立。
+- 哈苏超清的 presenter 由工厂建出来，但 `create` 在 `P`（`Leg/l` 菜单持有者）建好之后、
+  `M` 赋值之前就中断了（相机侧被吞掉，日志无异常）。于是 `menus` 有值、`M` 为 null：
+  面板能显示，但内容落在模式的「风格/柔光」列表上，且 `showMenu` 末尾那句 `M.t(true)` 必抛 NPE。
+- 所以判断「presenter 是否可用」不能看 `menus` 是否为 null，要看 `Leg/m` 监听器有没有建出来。
+
+修复方向（本轮已改）：入口点击时若监听器缺失，按签名反射调用 presenter 的生命周期分发
+`Q(int what, Bundle, boolean)`，`what=30001` 即 create，让 presenter 自己把 `M` 建起来；
+建不起来就直接返回，不再进 `showMenu` 撞 NPE。
+
+## 右侧效果按钮是共用的，模式判定要看当前模式实例
+
+`camera_menu_right_enter_button` 只有一个对象，切模式复用。用「presenter 的 modeName」判断
+当前模式会失效（哈苏超清的 presenter 是相机最后留下的那个，切到别的模式它照样回答 highPixel），
+于是专业视频也冒出了滤镜图标。改成：hook `BaseMode.Hi()`（任何模式都会问）记下最后一个来问的
+模式实例，只有它是哈苏超清的模式类（`Lgm/a0;`）时才显示按钮、才接管点击。
+
+## 哈苏超清滤镜（第三轮）：列表选源与 Presenter 归属
+
+短按入口（`LegacyFilterPanel.openEntry`）原先复用了长按的整套路径，并且从「最近构造的 presenter」里取实例，
+所以 1) 拿到的是上一个模式留下的 presenter，2) 弹出的列表来自柔光分支。
+
+### 列表有两条分支（`FilterPresenter.T2()` = 短按重新灌条的那次调用）
+
+`cg.v.T2()` 里按 presenter 自己的 `M0` 字段选源，两分支返回的都是 `ArrayList<FilterBean>`：
+
+| 分支 | 调用 | 组 | 实际 mType（前几个） |
+|---|---|---|---|
+| 柔光 | `bg.c.q(cameraId, ctx, modeName, z)`（静态） | `sSoftLightFilterGroup` | `default`、`portrait.softlight.menglong`、`portrait.softlight.roumei`、`portrait.softlight.menghuan`（4 条） |
+| 普通滤镜 | `bg.c.k(cameraId, ctx, mode, modeName, z)`（实例，presenter.R） | `sFilterGroup` | `default`、`qing_tou.bin`、`hu_po.bin`、`portra400_normal.bin`、`800t.bin`、`fuji_cc.bin`、`fuji-nc.bin`、`fuji-proNegHi.bin` …（52 条） |
+
+M0 的语义由 `openSoftLight(Z)`（= `z4`）与 `O4()` 给出：柔光入口 `M0=0, N0=1`，滤镜 `M0=1, N0=0`。
+哈苏超清的 presenter 是工厂建的，M0 保持 0，所以短按走了柔光分支。
+
+处理：`hookListSource` 在**仅哈苏超清 + 功能开关打开 + 本次是我们打开的滤镜面板**时，
+把 `bg.c.q` 的返回换成同参数的 `bg.c.k(...)`（mode 取 presenter 自己的 `ah.a`，与相机原生路径一致），
+柔光入口本身不经过这里（`open` 为空），保持独立。
+
+### Presenter 只接受本模式的实例
+
+`openEntry(button, mode)` 现在要求 presenter 的 `ah.a` **就是**当前模式实例（`BaseMode` 实现了 `ah.a`，
+`Lgm/a0` 继承它）：`of(presenters, activity)` 命中后要过这一步，`cameraPresenter(activity)` 同样；
+原来「取最近构造的 presenter」的兜底已删除。共用按钮的自定义点击在 `lastMode` 不是哈苏超清时直接交给原厂监听。
+
+### 交接：滤镜列表已显示，成片未测（2026-11-28 20:40 收尾）
+
+**结论**：哈苏超清短按滤镜入口，现在能列出 52 条具名滤镜卡片（大师童话、大师风光等），能关闭、能重开；冷启直接进该模式也成立。修复由另一次会话（用户称「国际版 WorkBuddy」）完成，代码留在工作树里，**未提交**。用户 20:38 明确：这次「只做好了滤镜列表显示，成片没有测试」，所以对外只能说列表可用，不要说滤镜可用。
+
+**本轮的修法**：已有 52 条正确的 `FilterBean`，但 `cg.v$a.imageReady(GLModelParam)` 读取 `cg.v.X`；`X=false` 就直接返回，不把现成的绘制模型送到横条 GL 队列。原厂在 `cg.v.k2(Z)` 置 `X=true`，而点击时补的 `Q(30001, …)` 只完成创建，不能代替进入阶段。补丁只在本机型、本相机版本、当前 `highPixel` 短按打开的 Presenter 所持有的原厂回调里，临时放行这个字段；回调退出恢复原值。不补跑整段生命周期，不修改其他模式。
+
+**真机已确认**：`work/highpixel-image-ready.log:5369` 记录 `X=false`，`:7173` 记录正确模型到达横条渲染器、有纹理且无异常。`work/shots/highpixel-cold-first-tap.png` 显示冷启首点已有大师童话、大师风光等具名缩略图，`work/shots/highpixel-cold-reopened.png` 是关闭重开记录；`work/shots/highpixel-preview-amber.png` 显示琥珀成功高亮。与 `highpixel-preview-standard.png` 对照，取景画面有色值差异。签名测试 APK `work/highpixel-image-ready.apk` 已覆盖安装验证；未提交、未更新仓库根目录的 KSU ZIP。
+
+**未关闭的问题**：成片还没测。本轮已有 8192×6144 测试照片落盘，但 `work/highpixel-live-evidence.log` 中的几次拍摄请求仍显示 `filterOpen=false, filter=default`，不能据此宣布成片套了滤镜。继续时先用同机位拍「标准 / 大师风光」对照，并核对 UI 的 type、预览实际参数和成片请求是否一致。若确认请求回到默认，优先查 `FilterPresenter.select/u4` 的 `M0` 普通滤镜分支是否写入 `bg.c.x`，以及 `p3/d3` 读回的滤镜类型；UI 的当前高亮和横条缩略图不代表成片选择已写入。选择读写一致后，再判断 APS 算法是否需要接续；不要先改 HAL/APS 或硬塞滤镜参数。焦段切换、开关关闭、多模式回归未完整覆盖。
+
+### 为「哈苏超清滤镜」加过的全部改动（归档）
+
+这一块功能是分四轮叠出来的，任何一条撤掉都会退回某一个已知故障。接手动代码前先看这张表，别把某一条当成"多余的兼容"删掉；也不要在它之上再叠一层新方案。
+
+| # | 层 | 位置 | 作用 | 撤掉后的表现 |
+|---|---|---|---|---|
+| 1 | 配置 | `module/payload_pkj110/camera_unit_feature_config.protobuf`，`high_pixel_mode` 五个 unit 末尾各加一条 12 字节 filter entry（`08 61 10 6a 18 66 20 6b 28 04 30 2e`，照抄 `xpan_mode`） | 让相机认为该模式有 filter feature | feature 清单里没有 filter，整条链不启动 |
+| 2 | 工厂 | `HighPixelEffects.hookPresenterGate`（`FeatureFactory.d`） | 对 `highPixel + filter` 这一对放行，其他 feature 仍用原厂表 | presenter 不构造，入口点开无面板 |
+| 3 | 入口按钮 | `HighPixelEffects.hookEffectPanelEntry`（`BaseMode.Hi` 记当前模式实例）、`hookEntryVisibility`、共用按钮的点击分流 | 只在哈苏超清显示按钮；非该模式把点击交还原厂 | 按钮不显示；或专业视频冒滤镜图标、点开是柔光 |
+| 4 | Presenter 生命周期 | `LegacyFilterPanel.ensureCreated`（反射 `Q(30001, Bundle, false)`）、`listenerOf` 判 `Leg/m` | 补跑 create，把 `FilterMenuListener` 建起来；建不起来就不进 `showMenu` | `menus` 有值但 `M` 为 null，`showMenu` 末尾 NPE，面板落到风格页 |
+| 5 | 列表选源 | `LegacyFilterPanel.hookListSource` | 仅哈苏超清 + 开关开 + 本面板打开时，把 `bg.c.q` 换成同参 `bg.c.k` | 出 4 条 `portrait.softlight.*`（无/柔美/朦胧） |
+| 6 | Presenter 归属 | `LegacyFilterPanel.openEntry(button, mode)` 要求 `modeOf(presenter) == 当前 mode` 同一实例，已删「最近构造」兜底 | 禁止借用别的模式残留的 presenter | 冷启无反应，只有「人像→哈苏超清」能用 |
+| 7 | 页面接管 | `LegacyFilterPanel.hookSoftLightPage` + `paletteList=false` / `softLightMenu=false` | 面板打开期间把 `setIsSoftLight` / `setPaletteMode` 压成 false | 弹出的是柔光档位，不是滤镜 |
+| 8 | 帧推入 | `LegacyFilterPanel.hookHighPixelImageReady` | 只在本次短按打开的 presenter 的原厂回调里，`imageReady` 前把 `cg.v.X` 临时置真、退出还原 | 52 条数据正确，但横条空白（模型不进 GL 队列） |
+| 9 | 展开/收起 | `ExpandedFilterMenu.expand/collapse` 接入 `openEntry` | 接管无美颜菜单时的展开与「点预览收起」 | 面板能开不能收，控件不隐藏 |
+| 10 | 观测 | `HighPixelDiagnostics`、`LegacyFilterPanel` 里各处 `answered` 日志 | 记录门、列表来源、模型、成片请求 | 只影响排障，不影响功能 |
+
+第 1–3 条是第一、二轮（配置 + 工厂 + 按钮），第 4–7 条是第二轮末到第三轮（生命周期 + 选源 + 归属 + 页面），第 8–9 条是本次（帧推入 + 展开收起）。第 8 条是这次真正把空白滤条修好的那一条，也是唯一必须跟着相机版本走的一条：它按 `PKJ110` + 相机 `7.006.352` + `cg.v` 内部字段形状（`X`、`H1`、`cg.v$a.a`）逐项校验，形状不对就整段不装，不会写坏别的构建。
+
+**接手限制**：已按用户要求停止测试。重新开始前保留未提交改动与现有证据；测试机是临时 root，**不要硬重启或重启系统**。需要重载时只重启相机进程。`work/` 在 Git 忽略范围，不要指望从仓库历史找回其中的 APK、截图和日志。
+
+## 哈苏超清滤镜（第五轮）：改用照片模式的卡片行，不再打开原厂面板
+
+**为什么改**：第三、四轮修好的原厂横条虽然能出 52 条卡片，但它是**风格/柔光那套容器**（标题是「风格」、点预览会收起、没有滑动手势），而且横条的 GL 表面要等几帧才建纹理，冷启第一次点开是空的、要再点一次（`strip draw window` 之前没有任何模型到达）。用户判断「是柔光的框架装进了滤镜」，并要求改用 Muse 版那种照片模式的显示方式。
+
+**做法**（照搬 `E:\OmniCam-Muse-main`，该工程**已适配相机 7.006.352**，不是 7.006.317，类名与资源可直接对照）：
+
+- 新文件 `app/src/main/java/local/jiege/hook/filterpanel/HighPixelFilterRow.java`：**不打开原厂面板**，在 activity 的 decor 上自绘照片模式那一行——一张固定卡片（上半黑条白字=滤镜名，下半白条=类别）+ 五个圆点；预览卡片**上半部**左右滑切换（第六轮改成整块预览都能滑，见下一节），点取景画面或再点入口收起。卡片位置取自入口按钮的上沿（`camera_menu_right_enter_button.top - 行高 - 10dp`），不覆盖入口，所以入口还能当开关。
+- 列表用 presenter 自己的 `FilterPresenter.types`（= `bg.c.o(mode, modeName, z)`，本模式落到 `sFilterGroup`，52 条）；选中走 `FilterPresenter.select(index)` + `apply(index, softLightIndex, styleIndex, groupIndex)` + `FeaturePresenter.resetState`，与原厂横条点一下的调用完全一致，不加任何队列/后处理。**不用** `applyFilter`（会二次进入原厂横条处理，第二次把 look 丢掉，Muse 也踩过）。
+- `LegacyFilterPanel.readyPresenter(activity, mode)`（新增，包内可见）：复用既有的「presenter 必须属于当前模式实例」匹配 + `ensureCreated` 补 create。
+- `HighPixelEffects.tapFallback`：先试行窗口，失败才回退原厂面板；`showEntry` 在「当前不是哈苏超清」或开关关闭时调 `HighPixelFilterRow.hide()`（行挂在 decor 上，不自己收就会跟到别的模式）。
+
+**期间修掉的两个真机问题**：
+
+1. **切走再切回没反应**（用户报）：相机每次进模式都会重设入口按钮的 `OnClickListener`，把模块的点击顶掉，而模块只在 `clickable` 里记一次按钮、不再重绑。改为在 `View.setOnClickListener` 的 after 钩子里，凡是相机绑了非模块的监听，就 `view.post(showEntry)` 重新绑回（`clickable.remove` 后再 `add`）。日志 `entry tap: module tap bound`。
+2. **关闭再打开显示第一个滤镜**：presenter 的 `currentIndex` 在本模式不跟随我们选的值，改成模块自己按 presenter 记住 `current`（`driven`）。
+
+**实机（PKJ110 / 7.006.352）**：冷启首点即出「标准」（不再需要点两次）；上半部左滑两次到「清透」→「琥珀」，预览色值确实变化（同一区域 原图 R125/G89/B60 → 清透 136/101/74 → 琥珀 150/106/68）；点画面收起、再点入口收起、切人像/理光/专业视频/XPAN 行都会收起，切回哈苏超清再点能打开。
+
+**已知缺口**：
+
+- **调色盘暂无入口**。原厂面板里那张调色盘卡片随面板一起去掉了；要恢复得单独接（Muse 是 `MasterPalette` + `HighPixelPaletteRoute` + `PaletteCaptureExport` 一整套）。别为了它把原厂面板重新接回短按。
+- **成片仍未测**。预览已确认套上滤镜，拍摄请求是否带 `mbFilterOpen/mFilterType` 没验；Muse 那边是靠 `HighPixelFilters.hookCaptureTag` 往请求里写这两个字段，Opus 还没搬这段。要验就按第四轮那条走：同机位「标准 / 琥珀」对照，看请求里的 filter 字段。
+- 名字来源：`sFilterGroup` 把 none 叫「原图」，照片模式卡片印「标准」，行里按 `camera_filter_none → effect_style_standard` 改名（与 `LegacyFilterPanel.cardNames` 同一规则）。
+
+
+## 哈苏超清滤镜（第六轮）：划几次之后变成切模式
+
+**症状**：第五轮的行窗口能开、能滑，但连着滑三五次后，再滑就变成**切换相机模式**（日志 `Watermark: DBG switch highPixel->portrait`），行窗口随之收起；冷启第一次点开的行窗口还出现过「日志说建好了、屏幕上却没有卡片」。
+
+**两个根因**：
+
+1. **滑动区域只有预览的上一半**。第五轮把触摸层做成 `frame_layout.top .. top + height/2`（本机 330–1050），而原厂「在取景画面左右拖 = 切模式」的手势监听的是一整块预览（330–1770）。手指稍往下（1100 以下）就漏过去，被相机当成切模式。日志上表现为 `selected` 连续几条之后突然 `DBG switch`。
+2. **Presenter 首次 create 会把我们的视图压到下面**。冷启第一次点入口时 `readyPresenter` 会补跑 `Q(30001, Bundle, false)`，这次 create 重建了模式的控制器，相机自己的视图被抬到 decor 顶层，行窗口与触摸层被压在下面——于是「日志有、画面没有、点击全给相机」。
+
+**改法**（`HighPixelFilterRow`）：
+
+- **触摸改从 `Activity.dispatchTouchEvent` 拦**（`HighPixelFilterRow.install()`，由 `HighPixelEffects.installCamera` 调一次）：行窗口打开时，`ACTION_DOWN` 落在取景区内就把整串事件接管（`setResult(true)`），UP 时按位移判滑动/点击。这样不再依赖视图层级，相机之后抬多少视图都盖不掉。多指（缩放）不拦。
+- **取景区按用户要求取整块预览**（`frame_layout` 全高，本机 330–1770），不再分上下半：只要在取景画面上划就切滤镜，和照片模式一致。快门（1839–2037）、入口按钮之外的底部模式栏（2121–）不在取景区内，仍归相机；入口按钮虽然落在取景区里，点它同样是「收起行窗口」，行为不变。
+- 视图层级仍保留兜底：`raiseLater(...250ms)` 与 `raiseLater(...900ms)` 在 create 重建之后再 `bringChildToFront` 一次，修掉「日志说建好但看不见」。
+- 顶部控件（闪光灯、JPG、设置，y≈180–240）在 `frame_layout` 之上，不受拦截，行窗口打开时仍可点。
+
+**实机（PKJ110 / 7.006.352）**：
+
+- 冷启首点 0.7s 后卡片「标准/原生质感」可见，3s 后仍在（不再出现建好却看不见）。
+- 连续 12 次滑动，y 分别取 600 / 700 / 800 / 900 / 1000 / 1100 / 1250 / 1400 / 1450 / 1550 / 1650 / 1750，全部切滤镜（`selected` 12 条），期间**没有** `DBG switch`。
+- 原来必炸的区域 y≈1600（行窗口下方、快门上方）现在也能切；y=1750（取景区最下沿）同样可以。
+- 切理光 GR 再切回哈苏超清，点入口能开、能滑；关闭行窗口后滑模式栏仍正常切模式。
+
+**副作用（可接受，写清楚免得被当 bug）**：行窗口打开期间，取景区内的点击一律变成「收起」（包括右侧景深/人像圆钮、变焦数字），这是接管整块取景区的必然代价；关掉行窗口就恢复。若以后要保留变焦点击，得改成「横向位移超过阈值才接管」，但那样相机自己也会先收到前几帧、可能同时切模式，不划算。
+
+## 哈苏超清滤镜（第七轮）：成片不带滤镜颜色
+
+**症状**：卡片行能选、预览即时变色，但拍出来的 8192×6144 是标准色。
+
+**根因**：卡片行只驱动 `FilterPresenter`，那是**预览**通道。照片模式横条除了驱动 presenter，还在构建拍摄请求时往请求 tag 上填 `mbFilterOpen` / `mFilterType`，SDK 的滤镜段是照那里选的。哈苏超清原本没有滤镜特性，没人填这两个字段，请求一路是 `filterOpen=false, filter=default`，所以取景有颜色、成片没有。
+
+**改法**：新增 `app/src/main/java/local/jiege/hook/highpixel/HighPixelCaptureFilter.java`（照 Muse 的 `hookCaptureTag`，只留模式限定的部分）：
+
+1. **构建请求时写字段**。`ApsProcessor` 里所有首参是 `CameraRequestTag` 的方法都 hook（本次 35 个），before 时把选中的 type 写进 `mbFilterOpen=true` / `mFilterType=type`，并同步写 `mApsRequestTag` 上的同名字段——算法段是从 APS 那个 tag 选的。只 hook `createMetaItemInfo` 不够：算法列表在它之前就被读走了。
+2. **把滤镜段加进算法列表**。`createMetaItemInfo` 的 after 里，如果列表还没有 `aps_algo_filter` 就追加。哈苏超清自己的列表是 `[aps_algo_hybridraw, aps_algo_rotate_mirror, aps_algo_upscale, aps_algo_hdr_transform]`，没有滤镜段；只填字段不选段，成片照样是原色。
+
+**生效范围**：只有 `mCaptureMode == high_pixel_mode`、`HIGH_PIXEL_EFFECTS` 开关打开、且当前不是 `default` 时才写。其余模式、以及哈苏超清下选「标准」，请求与原厂逐字节相同。
+
+**类型从哪来**：`HighPixelFilterRow.currentType()`。行窗口原来只存 `types` + 索引，关掉时把列表清空了，成片侧拿不到名字，所以单独加了 `selected`（type 字符串），`hide()` 不清——关掉行窗口后预览仍带着滤镜，此时拍照必须还能拿到。`show()` 也改成优先按 `selected` 找回索引。
+
+**过滤无成片 ID 的滤镜**：照 Muse 的做法查 `FilterHelper.sFilterPathConvertMap`，没有 ID 的滤镜只留预览（硬发会让请求失败或出坏图）。查表失败时保守放行，不静默丢滤镜。
+
+**实机验证（PKJ110 / 7.006.352）**：
+
+- 请求日志 `HighPixelRequest`：`palette=false filterOpen=true filter=hu_po.bin algorithms=[aps_algo_hybridraw, aps_algo_filter, aps_algo_rotate_mirror, aps_algo_upscale, aps_algo_hdr_transform]`——字段和滤镜段都在了；不选滤镜时列表里没有 `aps_algo_filter`，与原厂一致。
+- 成片颜色（同机位、同画面）：基线 R98.5/G94.2/B81.2 → 琥珀 R103.9/G97.6/B80.3（偏暖）→ fuji-nc 平均饱和度 60.5→54.8（褪色）；**blackandwhite_HC 那一张 R=G=B=88.2、平均饱和度 0.0，是纯黑白**，说明滤镜真的进了成片管线，而不只是改了个字段。
+- 分辨率仍是 8192×6144，加滤镜段没有掉 50MP 放大。用户实机确认「成片已经带滤镜颜色了」。
+
+**未覆盖 / 待观察**：
+
+- 有一类请求（当时是 `800t.bin`）出现 `palette=true`、`softLight=true/2`，算法列表里**没有** `aps_algo_filter`——这类走的是调色盘/meicam 管线，算法列表被那条管线自己改写，成片是否套滤镜**没有单独验证**。如果以后有人反馈「个别滤镜成片不带色」，先按这条查：palette 管线的请求要不要也补 `aps_algo_filter`（Muse 在 palette 路径上是靠 `HighPixelPaletteRoute` 送 identity LUT 解决的，那套 Opus 还没搬）。
+- 成片的分辨率、HDR/UltraHDR、连拍、关开关后的回归只做了抽查，没有逐项跑完。

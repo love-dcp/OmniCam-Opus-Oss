@@ -81,8 +81,10 @@ public final class HighPixelEffects {
         Log.guard(TAG, "beauty model", () -> hookBeautyModel(symbols.cls("BeautyModel")));
         Log.guard(TAG, "entry button", () -> hookEntryButton(symbols.method("Mode.effectEntry"), symbols.cls("HighPixelMode")));
         Log.guard(TAG, "effect panel entry", () -> hookEffectPanelEntry(symbols.method("Mode.effectPanelEntry"), symbols.cls("HighPixelMode")));
+        Log.guard(TAG, "filter row swipe guard", () -> local.jiege.hook.filterpanel.HighPixelFilterRow.install());
         Log.guard(TAG, "entry visibility", () -> hookEntryVisibility(classLoader));
         Log.guard(TAG, "request log", () -> HighPixelDiagnostics.install(classLoader));
+        Log.guard(TAG, "capture filter", () -> HighPixelCaptureFilter.install(classLoader));
         Log.guard(TAG, "presenter gate", () -> hookPresenterGate(symbols.cls("FeatureFactory")));
         Log.guard(TAG, "presenter list", () -> hookPresenterList(symbols.cls("FeatureManager"), symbols.cls("FeatureFactory")));
     }
@@ -326,7 +328,19 @@ public final class HighPixelEffects {
                 Object listener = param.args[0];
                 if (listener == null || ours.contains(listener)) return;
                 stockClicks.put(view, (View.OnClickListener) listener);
+                // The camera wires its own tap again on every mode entry, and that replaces the module's. The
+                // button would keep the camera's tap for good (the module binds once), which is why the entry went
+                // dead after leaving 哈苏超清 and coming back. The binding is redone right after this call.
+                clickable.remove(view);
                 if (answered.add("stockClick")) Log.i(TAG, "camera tap kept: " + listener.getClass().getName());
+            }
+
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                View view = (View) param.thisObject;
+                if (!ENTRY.equals(nameOf(view))) return;
+                Object listener = param.args[0];
+                if (listener != null && ours.contains(listener)) return;
+                view.post(HighPixelEffects::showEntry);
             }
         });
         Log.i(TAG, "entry visibility installed");
@@ -341,7 +355,10 @@ public final class HighPixelEffects {
             try {
                 View button = entry.get();
                 if (button == null) return;
-                if (!Settings.get(ModuleSettings.HIGH_PIXEL_EFFECTS)) return;
+                if (!Settings.get(ModuleSettings.HIGH_PIXEL_EFFECTS)) {
+                    local.jiege.hook.filterpanel.HighPixelFilterRow.hide();
+                    return;
+                }
                 Activity activity = activityOf(button.getContext());
                 if (activity == null) return;
                 // The button is one object for every mode, so it is only taken over while 哈苏超清 is the mode that
@@ -350,6 +367,9 @@ public final class HighPixelEffects {
                 Object current = lastMode.get();
                 boolean mine = current != null && (highPixelClass == null || highPixelClass.isInstance(current));
                 if (!mine) {
+                    // Leaving the mode takes the module's filter row with it: it sits on the activity's decor, not
+                    // in the camera's layout, so nothing else would take it down.
+                    local.jiege.hook.filterpanel.HighPixelFilterRow.hide();
                     if (answered.add("otherMode=" + (current == null ? "none" : current.getClass().getName()))) {
                         Log.i(TAG, "entry left to the mode in charge (" + (current == null ? "none" : current.getClass().getName()) + ")");
                     }
@@ -379,6 +399,7 @@ public final class HighPixelEffects {
                     };
                     ours.add(listener);
                     button.setOnClickListener(listener);
+                    Log.i(TAG, "entry tap: module tap bound");
                 }
                 if (button.getVisibility() != View.VISIBLE) {
                     button.setAlpha(1f);
@@ -403,11 +424,23 @@ public final class HighPixelEffects {
         });
     }
 
-    /** Opens the filter cards and the palette for the mode; false when the presenter had nothing to show. */
+    /**
+     * Opens the filter row for the mode; false when the presenter had nothing to show. The row is this module's
+     * own (photo mode's card and dots, swipes on the picture to switch) - the camera's strip in this mode is the
+     * style/soft light page, whose GL surface comes up frames late, so its first tap opened an empty page. The
+     * stock panel is only the fallback for a mode the row cannot drive.
+     */
     private static boolean tapFallback(View view) {
         try {
-            if (local.jiege.hook.filterpanel.LegacyFilterPanel.openEntry(view, lastMode.get())) {
-                if (answered.add("tapFallback")) Log.i(TAG, "entry tap: filter panel opened here");
+            Object mode = lastMode.get();
+            Activity activity = activityOf(view.getContext());
+            if (activity != null
+                && local.jiege.hook.filterpanel.HighPixelFilterRow.toggle(activity, mode)) {
+                if (answered.add("rowTap")) Log.i(TAG, "entry tap: filter row opened here");
+                return true;
+            }
+            if (local.jiege.hook.filterpanel.LegacyFilterPanel.openEntry(view, mode)) {
+                if (answered.add("tapFallback")) Log.i(TAG, "entry tap: stock filter panel opened");
                 return true;
             }
             Log.i(TAG, "entry tap opened nothing");

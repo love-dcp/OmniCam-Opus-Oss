@@ -113,6 +113,8 @@ public final class LegacyFilterPanel {
     private static final java.util.Set<Object> ownItems = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private static final Handler main = new Handler(Looper.getMainLooper());
     private static int pendingPage = -1;
+    /** Uptime of the strip's last draw, 0 until it has drawn once in this process. */
+    private static volatile long lastDrawn;
 
     private LegacyFilterPanel() {}
 
@@ -273,6 +275,46 @@ public final class LegacyFilterPanel {
         }
     }
 
+    /**
+     * The presenter built for exactly this mode instance, with its create step run when the camera never ran it:
+     * 哈苏超清 gets its filter presenter after the mode is already up, so nothing built its menu, its group or its
+     * soft light controller, and its own calls throw on those. Null when the mode has none.
+     *
+     * <p>The camera builds one filter presenter per process and re-points it at the mode on screen
+     * ({@code FeaturePresenter.R(cameraId, modeName)}) when it enters a mode that has the filter feature. Leaving
+     * 哈苏超清 points that presenter at the mode entered next, and coming back does not point it here again - the
+     * mode's own feature list is the module's doing, not the camera's - so the entry went dead after one round
+     * trip. When no presenter is bound to this mode instance, the camera's is pointed here the same way it points
+     * it itself, and only then used. Driven by the mode that is on screen, never another mode's.
+     */
+    static Object readyPresenter(Activity activity, Object mode) {
+        Object presenter = matching(of(presenters, activity), mode);
+        if (presenter == null) presenter = matching(cameraPresenter(activity), mode);
+        Symbols symbols = Symbols.get();
+        if (presenter == null) {
+            Object shared = cameraPresenter(activity);
+            if (shared == null) {
+                synchronized (lastPresenters) {
+                    shared = lastPresenters.isEmpty() ? null : lastPresenters.get(lastPresenters.size() - 1);
+                }
+            }
+            if (shared == null) return null;
+            try {
+                Integer cameraId = cameraIds.get(shared);
+                if (cameraId == null) cameraId = XposedHelpers.getIntField(shared, "m");
+                XposedHelpers.callMethod(shared, "R", cameraId, MODE);
+                presenter = shared;
+                Log.i(TAG, "row presenter: re-pointed to " + MODE + " (camera " + cameraId + ", was "
+                    + symbols.get("FeaturePresenter.modeName", shared) + ")");
+            } catch (Throwable error) {
+                Log.i(TAG, "row presenter: re-point failed (" + error + ")");
+                return null;
+            }
+        }
+        if (listenerOf(symbols, presenter) == null) ensureCreated(symbols, presenter);
+        return presenter;
+    }
+
     /** The menu classes whose soft light page switch is already taken over. */
     private static final java.util.Set<Class<?>> softLightPages =
         Collections.synchronizedSet(new java.util.HashSet<Class<?>>());
@@ -396,6 +438,21 @@ public final class LegacyFilterPanel {
                 XposedHelpers.findAndHookMethod(horizontal, "createTextures", modelType, boolean.class, new XC_MethodHook() {
                     @Override protected void afterHookedMethod(MethodHookParam param) {
                         Object active = open;
+                        // The renderer builds its textures on the first frame after the panel shows; the model the
+                        // presenter pushed before that never reaches it, so the first tap shows the empty page. The
+                        // reload below is what fills the strip on that first tap.
+                        if (active != null && highPixelEntryMode != null && lastDrawn == 0 && answered.add("rendererRetry")) {
+                            final Object retry = active;
+                            main.post(() -> {
+                                if (open != retry) return;
+                                try {
+                                    Symbols.get().call("FilterPresenter.reloadStrip", retry);
+                                    Log.i(TAG, "renderer ready: strip reloaded before the first draw");
+                                } catch (Throwable error) {
+                                    Log.e(TAG, "renderer reload", error);
+                                }
+                            });
+                        }
                         if (active == null || highPixelEntryMode == null || answered.contains("highPixelRenderer")) return;
                         try {
                             Object strip = symbols.get("FilterMenu.strip", menuOf(symbols, active));
@@ -575,6 +632,7 @@ public final class LegacyFilterPanel {
      * list) in this mode.
      */
     public static boolean openEntry(View button, Object mode) {
+        final long tapped = android.os.SystemClock.uptimeMillis();
         try {
             Activity activity = activityOf(button.getContext());
             String source = "of this activity";
@@ -594,6 +652,8 @@ public final class LegacyFilterPanel {
             Log.i(TAG, "entry tap: presenter " + source + ", mode "
                 + symbols.get("FeaturePresenter.modeName", presenter));
             ensureCreated(symbols, presenter);
+            final long created = android.os.SystemClock.uptimeMillis();
+            Log.i(TAG, "entry tap: create took " + (created - tapped) + " ms");
             final Object menu = menuOrNull(symbols, presenter);
             if (menu == null || listenerOf(symbols, presenter) == null) {
                 // Without its create step the presenter has no menu to show, and its own showMenu would throw.
@@ -631,10 +691,14 @@ public final class LegacyFilterPanel {
             opening = true;
             try {
                 hookListSource(symbols, presenter);
+                final long showing = android.os.SystemClock.uptimeMillis();
                 symbols.call("FilterPresenter.showMenu", presenter, Boolean.TRUE);
+                final long shownAt = android.os.SystemClock.uptimeMillis();
+                Log.i(TAG, "entry tap: showMenu took " + (shownAt - showing) + " ms");
                 // The menu was just built (or rebuilt on demand) and its strip has nothing in it yet; the presenter's
                 // own reload fills it - through the list source above, which is where the filter branch is taken.
                 symbols.call("FilterPresenter.reloadStrip", presenter);
+                Log.i(TAG, "entry tap: reloadStrip took " + (android.os.SystemClock.uptimeMillis() - shownAt) + " ms");
             } finally {
                 opening = false;
             }
@@ -647,7 +711,9 @@ public final class LegacyFilterPanel {
             }
             ExpandedFilterMenu.expand(symbols, activity, FILTER_MENU, () -> hideStrip(symbols, presenter));
             shown = true;
+            scheduleFirstDraw(symbols, presenter);
             button.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+            Log.i(TAG, "entry tap: total " + (android.os.SystemClock.uptimeMillis() - tapped) + " ms");
             Log.i(TAG, "strip opened from the entry tap (" + symbols.call("FilterPresenter.styleCount", presenter)
                 + " filters, current " + currentPage(symbols, presenter) + ")");
             return true;
@@ -655,6 +721,28 @@ public final class LegacyFilterPanel {
             Log.e(TAG, "entry tap failed", error);
             return false;
         }
+    }
+
+    /**
+     * The strip's GL surface comes up a few frames after the panel shows. On a cold camera the presenter's own model
+     * push lands before that, so the first tap leaves the page empty and the cards only appear on the next tap. Reload
+     * the strip once the surface has had time to come up, unless the strip has drawn by then. Two tries: the first
+     * lands right after the panel animation, the second covers a slower cold start.
+     */
+    private static void scheduleFirstDraw(final Symbols symbols, final Object presenter) {
+        Runnable retry = new Runnable() {
+            @Override public void run() {
+                if (open != presenter || lastDrawn != 0) return;
+                try {
+                    symbols.call("FilterPresenter.reloadStrip", presenter);
+                    Log.i(TAG, "first open: strip reloaded after the panel came up");
+                } catch (Throwable error) {
+                    Log.e(TAG, "first open reload", error);
+                }
+            }
+        };
+        main.postDelayed(retry, 500);
+        main.postDelayed(retry, 1500);
     }
 
     private static boolean open(View button) {
@@ -792,6 +880,7 @@ public final class LegacyFilterPanel {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
                     Object presenter = open;
                     if (presenter == null || param.args.length < 5 || !(param.args[0] instanceof List) || !(param.args[4] instanceof Float)) return;
+                    lastDrawn = android.os.SystemClock.uptimeMillis();
                     try {
                         int size = ((List<?>) param.args[0]).size();
                         if (answered.add("drawWindow")) Log.i(TAG, "strip draw window called, " + size + " items");
