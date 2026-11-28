@@ -26,10 +26,13 @@ import local.jiege.hook.filterpanel.LegacyFilterPanel;
 import local.jiege.settings.ModuleSettings;
 
 /**
- * The quick ruler of the master viewfinder: a ruler right above the filter entry button, centred on it, for the
+ * The quick ruler of the master viewfinder: a ruler above the filter entry button, centred on it, for the
  * exposure compensation of the gear in use. It is a child of the activity's content and is shown only while the
  * viewfinder is the whole screen: the master mode, the entry button fully shown, and no panel open. Every frame the
  * check runs before drawing, so the ruler is gone in the frame a panel starts to open, with no transition.
+ *
+ * <p>The AI composition entry takes the place right above the filter entry, so when it is there the ruler stands
+ * above that one instead: the column reads EV ruler, composition entry, filter entry from the top down.
  *
  * The camera keeps its controls where they are on the phone's body and turns only their icons when the screen
  * turns; the ruler does the same. Its place, its drags and its lanes are worked out in the phone's natural
@@ -46,6 +49,8 @@ public final class QuickRuler {
     private static final String ENTRY = "camera_menu_right_enter_button";
     /** Gap between the unit label under the spread ruler and the entry button. */
     private static final float GAP_DP = 8f;
+    /** How often a missing composition entry is looked for, in ms. */
+    private static final long LOOK_MS = 500;
     private static final long SNAP_MS = 260;
     private static final long SYNC_MS = 150;
     /** The camera's own preferences file holding where the ruler was put. */
@@ -129,6 +134,11 @@ public final class QuickRuler {
         private long syncedAt;
         /** Where the filter entry button stands (centre x, centre y, size) in the natural frame; null while unknown. */
         private float[] entry;
+        /** The AI composition entry, which stands between the ruler and the filter entry; looked up again when lost. */
+        private View composition;
+        private int compositionId;
+        private boolean compositionIdLooked;
+        private long compositionLookedAt;
         /** Height moved from the place above the button, in dp (down is positive in the natural frame), upright and sideways. */
         private float portraitOffset;
         private float landscapeOffset;
@@ -338,12 +348,40 @@ public final class QuickRuler {
             return left ? naturalWidth() - entry[0] : entry[0];
         }
 
-        /** The top of the ruler where it stands above the button, before any move. */
+        /** The top of the ruler where it stands above the buttons, before any move. */
         private float homeY() {
-            // The pointer stays put; the unit label under the spread ruler ends GAP_DP above the button.
+            // The pointer stays put; the unit label under the spread ruler ends GAP_DP above whatever is below it.
             float labelBottom = QuickRulerView.HEIGHT_DP / 2f + QuickRulerView.ACTIVE_HALF_DP
                 + QuickRulerView.LABEL_GAP_DP + QuickRulerView.LABEL_HEIGHT_DP;
-            return entry[1] - entry[2] / 2f - (GAP_DP + labelBottom) * density;
+            // The filter entry's top is the anchor; the AI composition entry sits right above it, so when it is
+            // shown the ruler leaves it that slot instead of covering half of it with its lower ticks and labels.
+            float anchor = entry[1] - entry[2] / 2f;
+            float composition = compositionTop(anchor);
+            if (composition < anchor) anchor = composition;
+            return anchor - (GAP_DP + labelBottom) * density;
+        }
+
+        /**
+         * The top of the AI composition entry in the natural frame while it stands above the filter entry, and the
+         * filter entry's own top otherwise. The entry is the camera's view: it exists only while the composition
+         * feature is loaded and is hidden in the modes that have no room for it.
+         */
+        private float compositionTop(float fallback) {
+            long now = System.currentTimeMillis();
+            // The camera inflates the entry with the master layout and throws it away when the mode changes, so a
+            // reference outlives its window and a missing one is looked for again, slowly enough to stay cheap.
+            if (composition != null && !composition.isAttachedToWindow()) composition = null;
+            if (composition == null && now - compositionLookedAt >= LOOK_MS) {
+                compositionLookedAt = now;
+                if (!compositionIdLooked) {
+                    compositionIdLooked = true;
+                    String pack = content.getContext().getPackageName();
+                    compositionId = content.getResources().getIdentifier("ai_composition_switch_button", "id", pack);
+                }
+                composition = compositionId == 0 ? null : content.findViewById(compositionId);
+            }
+            if (composition == null || composition.getWidth() <= 0 || !composition.isShown()) return fallback;
+            return centerOf(composition)[1] - composition.getHeight() / 2f;
         }
 
         /** The ruler stays inside the screen however far it was moved. */

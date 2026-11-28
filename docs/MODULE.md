@@ -201,7 +201,7 @@ otes.md`。
 
 - 开关：设置页“拍摄 → 取景 → EV 快捷滑条”（`ModuleSettings.QUICK_EV_RULER`，默认开）；关闭后相机打开时不创建这把尺，改设置会重启相机。
 - 显示条件：模式为大师（`professional`）或理光（`gr`），入口按钮完全显示（自身与各级父级透明度乘积大于 0.99），`ExpandedFilterMenu.expanded()` 为假。每帧在 `onPreDraw` 里判断，面板一开始展开的那一帧尺就隐藏，没有过渡。
-- 位置：机身自然坐标里，入口按钮正上方居中，不随屏幕旋转改变物理位置，旋转时整把尺随屏幕转，只有数值与“EV”两处文字反向转回正读。原厂在横屏下把入口按钮自身旋转了，`getLocationInWindow` 只带动左上角，所以按钮中心沿各级父级的矩阵逐级换算（`QuickRuler.centerOf`）。理光模式隐藏右入口按钮，位置由左入口按钮推算：左按钮外缘与右按钮外缘左右镜像，右按钮中心 x = 自然宽 − 左按钮左缘 − 按钮边长/2，与大师模式一致。
+- 位置：机身自然坐标里，入口按钮正上方居中，不随屏幕旋转改变物理位置，旋转时整把尺随屏幕转，只有数值与“EV”两处文字反向转回正读。原厂在横屏下把入口按钮自身旋转了，`getLocationInWindow` 只带动左上角，所以按钮中心沿各级父级的矩阵逐级换算（`QuickRuler.centerOf`）。理光模式隐藏右入口按钮，位置由左入口按钮推算：左按钮外缘与右按钮外缘左右镜像，右按钮中心 x = 自然宽 − 左按钮左缘 − 按钮边长/2，与大师模式一致。**AI 灵感构图入口（`ai_composition_switch_button`）显示时，它正占着滤镜入口上方那一格，尺改以它为锚整体上移**，右栏自上而下读作 EV 尺 / 构图入口 / 滤镜入口；这个入口随模式增删，尺按帧读它的位置，参考视图被销毁就每 500 ms 重新找一次，找不到就退回原来的滤镜入口锚点。
 - 拖动：长按“EV”约 0.45 秒（震动，“EV”变橙）后可自由拖动，松手按中心所在半边吸附到入口按钮那一列或它的镜像列（`OvershootInterpolator`，260 ms）。左右列与高度偏移竖屏、横屏各记一份，存在相机自己的 `jiege_quick_ruler` 偏好里。双击数值回到 0。尺所在区域申请系统返回手势排除。
 - 值与相机同步：不自写存储，调用相机自带的不混淆类 `com.oplus.camera.util.AndroidTestAdapter`（用 `Activity` 与 `CameraManager` 实例化）。Auto 挡（`key_master_mode_auto_option` 为真）：`getSupportedGlobalEvList` 取选项表（`-3.0` … `+3.0`），`setGlobalEvValue` 写（相机按当前模式名分开存，所以大师与理光数值独立、实时生效），`getCurrentGlobalEvValue` 读；写入后用符号 `TopLeftMenu.updateEv`（`CameraMenuContainerTopLeft` 里按文字更新顶栏 EV 条目的方法）刷新顶栏读数。Pro 挡：`getProfessionalList` 取 EV 选项（整数 −18…18，按 Auto 挡选项表最大值除以最后一个序号换算成 EV，即每档 1/6），`setProfessionalParameter` 写，`getProfessionalExposureCompensation` 读，写入后 `ProParamStore.refreshPanel` 刷新原厂 Pro 条。选项表按“模式 + 挡位”各读一次；尺的刻度按选项序号计，文字用相机的写法（Auto 挡原样，Pro 挡为换算后的 EV），每 `round(1/EV 步长)` 档一根长线。
 - 每 150 ms 读一次相机当前值显示在尺上，原厂控件改 EV 时尺跟着变。
