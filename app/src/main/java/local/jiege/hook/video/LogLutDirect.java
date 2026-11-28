@@ -135,6 +135,13 @@ public final class LogLutDirect {
     private static final int DEFAULT_EV_FIX_120 = 231;
     private static final int MAX_AE_EV_UNITS = 990;
 
+    /**
+     * What the viewfinder does with the LUT while the direct-output switch is off. {@code monitor}
+     * (default) keeps it -- compose in colour, record plain Log, which is how the X9 Ultra behaves.
+     * {@code switch} / {@code off} bring the old X8U behaviour back without a rebuild.
+     */
+    private static final String PREVIEW_POLICY_PROPERTY = "persist.omnicam.loglut.preview";
+
     /** Pro video module. Declares its own final getSupportFunction, so BaseMode alone is not enough. */
     private static final String MODE_PRO_VIDEO = "@ProVideoMode";
     /**
@@ -302,6 +309,7 @@ public final class LogLutDirect {
     private static volatile String lastSurfaceAssignment = "";
     private static volatile String lastOrientationFix = "";
     private static volatile String lastEvFixProbe = "";
+    private static volatile String lastEvSkipProbe = "";
     private static volatile String lastPreviewEffectFlagsProbe = "";
     private static volatile String lastPreviewEffectProbe = "";
     private static volatile String lastPreviewCacheProbe = "";
@@ -701,7 +709,10 @@ public final class LogLutDirect {
                     }
 
                     int fix = exposureCompensationUnits(classLoader);
-                    if (fix == 0) return;
+                    if (fix == 0) {
+                        logExposureCompensationSkip(classLoader);
+                        return;
+                    }
                     int original = ((Number) param.args[1]).intValue();
                     int effective = clamp(
                             original + fix, -MAX_AE_EV_UNITS, MAX_AE_EV_UNITS);
@@ -717,10 +728,14 @@ public final class LogLutDirect {
 
     private static int exposureCompensationUnits(ClassLoader classLoader) {
         Object mode = activeMode.get();
+        String size = mode == null ? "" : videoSize(mode);
         if (!proVideoModeActive || mode == null
                 || !"log".equalsIgnoreCase(logFormat(classLoader))
                 || !hasExplicitLutSelection()
-                || !"video_size_4kuhd".equals(videoSize(mode))) {
+                // An unknown size must not veto the correction: h7() answers "" on 7.006.352 for
+                // the pro video mode, and the empty string silently skipped every +EV correction
+                // (AE then exposed the direct-output take a stop darker: ISO 1770 vs 3493).
+                || (!size.isEmpty() && !is4kUhd(size))) {
             return 0;
         }
 
@@ -735,6 +750,16 @@ public final class LogLutDirect {
             return property(EV_FIX_60_PROPERTY, DEFAULT_EV_FIX_60);
         }
         return 0;
+    }
+
+    /**
+     * 4K UHD, whatever suffix this build uses. The Muse gate compared against the bare
+     * {@code video_size_4kuhd}; on PKJ110 the size key can carry the frame rate, which made the
+     * whole +EV correction silently skip -- the direct-output clip then came out a stop dark
+     * (measured: ISO 3493 / mean luma 109 with the switch off against ISO 1770 / 63 with it on).
+     */
+    private static boolean is4kUhd(String size) {
+        return size != null && size.startsWith("video_size_4kuhd");
     }
 
     private static String videoSize(Object mode) {
@@ -763,6 +788,29 @@ public final class LogLutDirect {
         } catch (Throwable error) {
             return -1;
         }
+    }
+
+    /**
+     * Why the +EV correction was not applied. Without this the only symptom is a recording that
+     * comes out a stop dark, and the three gates (size, fps, direct) all have to be guessed at.
+     */
+    private static void logExposureCompensationSkip(ClassLoader classLoader) {
+        Object mode = activeMode.get();
+        int fps = videoFps(classLoader, mode);
+        int direct = currentDirectMode(classLoader);
+        String size = mode == null ? "" : videoSize(mode);
+        String signature = sessionSerial + "|" + fps + "|" + direct + "|" + size
+                + "|" + proVideoModeActive + "|" + logFormat(classLoader)
+                + "|" + hasExplicitLutSelection();
+        if (signature.equals(lastEvSkipProbe)) return;
+        lastEvSkipProbe = signature;
+        Log.i(TAG, "AE exposure compensation skipped fps=" + fps
+                + " direct=" + direct
+                + " size=" + size
+                + " proVideo=" + proVideoModeActive
+                + " format=" + logFormat(classLoader)
+                + " lutSelected=" + hasExplicitLutSelection()
+                + " selectedLutIndex=" + selectedLutIndex);
     }
 
     private static void logExposureCompensationFix(
@@ -1069,18 +1117,30 @@ public final class LogLutDirect {
      * consulted as a fallback because d7() can run before some DataManager readers are warm.
      */
     /**
-     * Preview LUT index, decided by the direct-output preference alone.
+     * Preview LUT index, decided by {@code persist.omnicam.loglut.preview} (default
+     * {@code monitor}).
      *
-     * <p>The fallback to {@code mode.decision()}'s own field is deliberately not used here: that
-     * field keeps reporting "on" after the switch is turned off, so the preview kept its LUT and
-     * the open-gate recording -- which taps the preview pipeline instead of a separate encoder
-     * feed -- came out graded while the switch promised plain Log. Preference off must mean no
-     * preview LUT, whatever the stale decision object says.
+     * <p>Two different questions, and they must not share an answer:
+     * <ul>
+     *   <li>what the viewfinder shows -- the monitoring LUT. On the X9 Ultra the monitor keeps the
+     *       filter colour with the direct-output switch off, and that is the whole point of
+     *       Log + LUT: compose in colour, record plain Log.</li>
+     *   <li>what the encoder is handed -- {@code @OutputRenderer.lutIndex}, clamped separately in
+     *       {@code onDrawFrame}. That index is the one that leaked the grade into the clip; the
+     *       preview index never was.</li>
+     * </ul>
+     *
+     * <p>{@code monitor} keeps the LUT on the viewfinder whatever the switch says; {@code switch}
+     * is the old X8U behaviour (direct off also drops the viewfinder LUT); {@code off} always
+     * clears it. The extra values exist so this can be bisected on the device:
+     * {@code setprop persist.omnicam.loglut.preview switch}, then force-stop the camera.
      */
     private static int requestedPreviewLutIndex(ClassLoader classLoader, Object mode) {
         if (!proVideoModeActive) return NO_LUT_INDEX;
         if (!"log".equals(logFormat(classLoader))) return NO_LUT_INDEX;
-        if (!directOutputEnabled(currentDirectMode(classLoader))) {
+        if ("off".equals(previewPolicy(classLoader))) return NO_LUT_INDEX;
+        if ("switch".equals(previewPolicy(classLoader))
+                && !directOutputEnabled(currentDirectMode(classLoader))) {
             return NO_LUT_INDEX;
         }
         if (selectedLutPosition < 0) {
@@ -1090,13 +1150,29 @@ public final class LogLutDirect {
     }
 
     /**
-     * True in Pro Video + Log with the direct-output switch off: the monitor must show plain Log,
-     * otherwise the open-gate recording (which taps the monitor feed) keeps the LUT.
+     * True when the stock answer must lose the viewfinder LUT: only under the {@code off} policy,
+     * or under {@code switch} with the direct-output switch off. Under the default {@code monitor}
+     * policy this never fires -- the monitor keeps the filter colour, and the encoder side is
+     * cleared through {@code @OutputRenderer.lutIndex} instead.
      */
     private static boolean previewLutMustBeOff(ClassLoader classLoader) {
-        return proVideoModeActive
-                && "log".equals(logFormat(classLoader))
+        if (!proVideoModeActive || !"log".equals(logFormat(classLoader))) return false;
+        String policy = previewPolicy(classLoader);
+        if ("off".equals(policy)) return true;
+        return "switch".equals(policy)
                 && !directOutputEnabled(currentDirectMode(classLoader));
+    }
+
+    /**
+     * How the viewfinder treats the LUT while the direct-output switch is off:
+     * {@code monitor} (default, LUT stays on), {@code switch} (LUT follows the switch),
+     * {@code off} (LUT never shows).
+     */
+    private static String previewPolicy(ClassLoader classLoader) {
+        String value = local.jiege.hook.common.Props.get(PREVIEW_POLICY_PROPERTY, "monitor");
+        if (value == null) return "monitor";
+        value = value.trim().toLowerCase(java.util.Locale.ROOT);
+        return value.isEmpty() ? "monitor" : value;
     }
 
     private static int effectiveDirectMode(ClassLoader classLoader, Object mode) {
@@ -1118,10 +1194,12 @@ public final class LogLutDirect {
                 + "|position=" + selectedLutPosition
                 + "|index=" + selectedLutIndex
                 + "|custom=" + customLutActive
-                + "|direct=" + currentDirectMode(classLoader);
+                + "|direct=" + currentDirectMode(classLoader)
+                + "|policy=" + previewPolicy(classLoader);
         if (!previewLutContractKeys.add(signature)) return;
         Log.i(TAG, "preview LUT contract " + message
                 + " direct=" + currentDirectMode(classLoader)
+                + " policy=" + previewPolicy(classLoader)
                 + " format=" + logFormat(classLoader)
                 + " position=" + selectedLutPosition
                 + " selectedLutIndex=" + selectedLutIndex
@@ -1351,9 +1429,12 @@ public final class LogLutDirect {
                                         + error);
                             }
                         }
-                    } else if (previewLutMustBeOff(classLoader)) {
-                        // The renderer keeps the LUT it was handed when the LUT was picked; with
-                        // the switch off it must go back to passing frames through untouched.
+                    } else if (!directOutputEnabled(currentDirectMode(classLoader))) {
+                        // Encoder side, independent of the viewfinder policy: the renderer keeps
+                        // the LUT it was handed when the LUT was picked, and with the switch off it
+                        // must go back to passing frames through untouched. This clamp -- not the
+                        // preview index -- is what keeps a Log clip ungraded while the monitor
+                        // still shows the filter.
                         try {
                             int current = XposedHelpers.getIntField(param.thisObject,
                                     member("@OutputRenderer.lutIndex"));

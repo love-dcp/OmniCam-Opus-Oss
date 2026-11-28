@@ -95,8 +95,9 @@ setprop persist.omnicam.palettebt 1   # 重启相机；属性名必须 ≤31 字
 挡住这件事的有三处，都是实测出来的：
 
 1. **原厂 type1 录制器存不出 Log 视频。** 把整个 LogLut 钩子关掉（`persist.omnicam.loglut=0`）再录 Log，取景器跑满全程，停录后 `DCIM/Camera` 什么都没有；换成钩子强制走的 type2（App MediaCodec）就正常落盘。因此 `LogLutDirect.wantsDirectAppCodec()` 不再把"直出开"和"选了 LUT"作为前置条件——**只要 pro video + Log，就走 type2**，直出只决定要不要把 LUT 合进帧。
-2. **预览 LUT 会漏进片门全开的成片。** 片门全开没有独立编码器输入，录的就是监看那条 4:3 流。`requestedPreviewLutIndex()` 原先在开关关闭时会回退去读 `mode.decision()` 里的字段，那个字段一直是 2，于是监看保持调色、成片跟着变彩色。现在只认开关本身；`BaseMode.si()` / `d7(0)` 在关闭时把索引显式压成 0（原来是"不改就等于保留原厂值"）。
-3. **编码器渲染器手里握着上一次的 LUT。** `VideoOutputRenderer` 的 LUT 索引是选 LUT 时推给它的，拨开关不会清。`onDrawFrame` 里补了一条：直出关时把索引打回 0 并让 `Lut3dDataManager` 清表。这条是最后一块拼图——前两条都改完、监看已经变灰，成片仍是 65 饱和度，就是它。
+2. **监看与成片必须分成两件事。** 一开始把「直出关」当成「预览也不许有 LUT」，于是拨掉直出预览就变平灰——但 X9U 上的语义是**取景器照样显示滤镜颜色、只有成片是灰的**，否则 Log + LUT 就没有监看意义了。现在 `requestedPreviewLutIndex()` 由 `persist.omnicam.loglut.preview` 决定：默认 `monitor` 不管开关都返回索引；`switch` / `off` 是旧行为和全关，实机二分用，改完 `setprop` 再 force-stop 相机即可。片门全开录的确实是监看那条 4:3 流，但真正把颜色带进成片的是下一条。
+3. **编码器渲染器手里握着上一次的 LUT。** `VideoOutputRenderer` 的 LUT 索引是选 LUT 时推给它的，拨开关不会清。`onDrawFrame` 里补了一条：直出关时把索引打回 0 并让 `Lut3dDataManager` 清表，而且这条**不再和预览策略共用判断**——之前两者共用一个谓词，正是"一关直出预览就变灰"的来由。
+4. **直出开时成片比 Log 暗一档，是 AE 补偿没生效。** Muse 给 60fps 直出补了 +330 个 AE 单位（= +1.0 EV），X8U 上这段一直没跑起来：`exposureCompensationUnits()` 用 `"video_size_4kuhd".equals(videoSize(mode))` 当门槛，而 7.006.352 的 pro video 模式 `h7()` 返回**空串**，门槛永远不通过。实测对照：直出关 ISO 3493 / 平均亮度 109，直出开 ISO 1770 / 平均亮度 63，正好一档。改成"尺寸未知不否决"之后，日志出现 `AE exposure compensation fix fps=60 direct=2 ... fix=330`，同机位成片平均亮度回到 120.8（离线用同一颗 cube 单次映射的期望值是 103）。补偿量可用 `persist.omnicam.loglut.evfix60` 微调，33 = 0.1 EV。
 
 顺带：`KEY_CONFIGURE_LOG_VIDEO_MODE` 这条 HAL 会话参数在直出关时发的是 `mode=0`（原厂就算过），把 `KEY_CONFIGURE_MASTER_VIDEO_CUSTOM_LUT_NAME` 里的 LUT 名一起清空也不影响结果——说明 HAL 这两条参数不是上面那个 65 的来源，真正在合 LUT 的是 App 侧渲染器。
 
