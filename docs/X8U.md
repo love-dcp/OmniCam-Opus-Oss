@@ -522,3 +522,46 @@ GrEffects: set camera_gr_saturation = 8 (row 4 selected, then g); row now ...
 没出现盘时会有 `GR views: ...`（每 8 秒一行，列出 `gr*`/`effect`/`seekbar`/`filter` 视图的尺寸与可见性）和 `GR menu up, waiting for the effect rows`，据此能分清「菜单没开」和「行表没建」。
 
 **未验证（手机已撤，本轮只构建）**：盘是否随菜单出现、锚点位置是否压在取景画面上、11 项是否齐全、拖动后预览与成片是否一致。实机步骤：进 GR → 点风格入口 → 看 `dial docked`；拖圆盘看预览变化与 `set ...` 日志；拍一张对预览与成片；若没出现，先看 `GR views:` 里 `gr_effect_menu_layout` 与参数行的状态。
+
+## GR 参数盘的归属与退回（实机复核 2026-11-29）
+
+**结论：那套盘是 Muse 的，Opus 原本没有。已默认关闭。**
+
+判断依据：
+
+- Opus 的 `hook/palette/` 只有相册侧 `GalleryColorPalette` / `GalleryFilters` / `GalleryPaletteScope`，`mastercolor/` 只有 `MasterColor`；全项目除 `GrPanel` 自身外没有任何 `PalettePanelView` 引用
+- 实机上那排参数 chip 用的是橙 `0xFF8A5A00` / 蓝 `0xFF14506E`，正是 `GrPanel.highlightChip()` 里的常量；中间那块方形点阵是 `PalettePanelView` 被 `newInstance` 后没拿到尺寸/配色
+- Muse 侧 `GrPanel` 只由 `MasterPalette.openGrPalette` 调用，而它由 `persist.omnicam.aura.grpalette` 控制、**默认关闭**（源码注释：「Turn it on with setprop … and reopen」）
+
+改动：`GrPort.installCamera` 不再无条件装 `GrParamDock`，改为只有 `persist.omnicam.grpalette=1` 时才装。默认路径下 `GrEffectValues` 的 `HSScaleBar` 钩子也不装，相机进程里不再出现 `GrParam` / `GrEffects`（实机确认：新进程 3827 行日志中零命中）。
+
+**关闭后复核原厂参数面板，发现它是好的。** GR 页的完整路径：
+
+```
+理光GR 模式 → 右下「Post / 风格」按钮 → 风格条（Std/Posi/Nega/BW/Hi BW）
+          → 风格条最左侧小图标（id: gr_edit，[51,1434][147,1530]）
+          → 参数面板（gr_effect_menu_layout 上半部）
+```
+
+参数面板内容（`scrollView` 里 7 个 `jellyLayout`，各带 `valueTextView` + `nameTextView`）：
+
+```
+保存预设  重置  饱和度  色相  影调  对比度  对比度(亮部)  对比度(暗部)  锐度  明暗  清晰度  颗粒量  颗粒大小
+```
+
+点任一参数块 → `master_effect_menu_seekbar` 出现（[108,1290][972,1530]）+ 上方大数字 `master_effect_menu_value_text`，所选块出现 `selectView`。
+
+实测三条链路都通：
+
+| 检查 | 数据 |
+|---|---|
+| 数值会变 | 影调 -4 → +3；饱和度 0 → +3 → -4；色相 0 → -3 → 0 |
+| 预览跟随 | 影调 +4 预览平均亮度 148.44，影调 -4 为 62.95 |
+| 成片跟随 | 影调 -4 成片 52.67，影调 +3 成片 134.42（同一取景） |
+
+**两个手感问题（原厂行为，不是这次改动引入）**：
+
+1. 刻度只画在屏幕左侧一段（约 x 228–512），而 seekbar 自身宽 864；手指落在中间/右侧拖不动，观感就是「调不了」
+2. 方向与直觉相反：向左拖增大、向右拖减小（值 +4 的游标在左，-4 在右）
+
+进参数条后风格条会收起，`gr_filter_view` 消失；退出参数条即恢复。

@@ -1,6 +1,7 @@
 package local.jiege.hook.gr;
 
 import local.jiege.hook.common.Log;
+import local.jiege.hook.common.Props;
 
 /**
  * Ricoh GR port: the realme GR mode with GR image settings, focal-length zoom bar, snap focus and
@@ -8,6 +9,14 @@ import local.jiege.hook.common.Log;
  */
 public final class GrPort {
     private static final String TAG = "RicohGrPort";
+    /**
+     * Muse's self-drawn parameter dial ({@code GrPanel} + {@code PalettePanelView} driving the GR
+     * rows). Muse keeps it behind {@code persist.omnicam.aura.grpalette}, off by default, and it is
+     * off here as well: on this port the camera builds its own parameter bar
+     * ({@code master_effect_menu_seekbar}), which is the thing to fix instead of drawing over it.
+     * Kept behind the same kind of switch so the block can still be brought up if it is ever wanted.
+     */
+    private static final String PALETTE_PROP = "persist.omnicam.grpalette";
 
     private GrPort() {}
 
@@ -20,7 +29,10 @@ public final class GrPort {
             return;
         }
         install("effect transport", () -> GrEffectTransport.install(classLoader));
-        install("parameter dial", () -> GrParamDock.install(classLoader));
+        // Off by default: this is Muse's dial, and Muse does not use it either.
+        if ("1".equals(Props.get(PALETTE_PROP, "0"))) {
+            install("parameter dial", () -> GrParamDock.install(classLoader));
+        }
         install("focal length", () -> GrFocalLength.install(classLoader));
         install("snap focus", () -> GrSnapFocus.install(classLoader));
         install("ratio guard", () -> GrRatioGuard.install(classLoader));
