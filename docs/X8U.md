@@ -150,6 +150,14 @@ AiComposition: suggestion delivered {"outputNum":2,"crops":[…]}
 
 **注意**：`cloud_ai_shot_suggestions` 会把取景帧上传，所以这个开关默认关；打开前先确认愿意让画面出网。
 
+### 入口的竖列：POP 模式的右栏比标准列靠里 52 px
+
+`ai_composition_switch_button` 是按绝对位置挂在 `camera` 那层 `ScreenRelativeLayout` 上的，标准列（大师、照片）的右入口正好也在同一个位置，两者天然对齐。POP 模式不一样：它的两颗侧边按钮由效果容器自己摆位，柔光入口被平移成 884–980，入口却留在 936–1032，于是比脚下那颗图标贴边 52 px。
+
+`CompositionEntryColumn` 不写死这个 52：每帧量一次「离入口最近的那颗可见右栏按钮」的中心，把自己平移过去，换机型、换 DPI 都跟得上。只在双方都不动的时候动手——列正在动（面板滑出）或入口自己被动过（显隐动画）就跳一帧重新对准，两套动画不打架。
+
+实测（14:01，PKJ110 / 7.006.352）：POP 下 `moved -52 px onto the column`，入口 [884,1296]-[980,1392] 与柔光 [884,1458]-[980,1554] 同列；照片、大师两挡重算后 delta 为 0，位置不动。
+
 ### 拍照 ISZ 只能用「逐帧标签」这一层，会话参数会让每次快门崩掉
 
 Muse 的 `PhotoIzoom` 有两条通道：把 `enableIzoom` 等厂商标签写进每一个静态请求（request 层），以及把 `EnableInsensorZoom` / `EnableSnapshotOnlyInsensorZoom` 写进**会话参数**（session 层）。X9 Ultra 上两条都开，PKJ110 上 session 层是致命的。

@@ -8,6 +8,7 @@ import local.jiege.hook.common.DeviceProfile;
 import local.jiege.hook.common.Log;
 import local.jiege.hook.common.Symbols;
 import local.jiege.hook.aicomposition.AiComposition;
+import local.jiege.hook.aicomposition.CompositionEntryColumn;
 import local.jiege.hook.capture.CaptureDumps;
 import local.jiege.hook.capture.MemoryGate;
 import local.jiege.hook.filterpanel.LegacyFilterPanel;
@@ -214,6 +215,7 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
                 Log.guard("MasterContrast", "master contrast", () -> MasterContrast.installCamera(classLoader));
             }
             AiComposition.installCamera(classLoader);
+            CompositionEntryColumn.installCamera(classLoader);
             QuickRuler.installCamera(classLoader);
         }
     }
