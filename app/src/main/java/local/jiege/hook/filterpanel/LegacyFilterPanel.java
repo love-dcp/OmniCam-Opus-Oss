@@ -9,6 +9,9 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -71,6 +74,8 @@ import local.jiege.settings.ModuleSettings;
 public final class LegacyFilterPanel {
     private static final String TAG = "LegacyFilterPanel";
     private static final String MASTER = "professional";
+    /** 哈苏超清's mode name, as the presenter reports it. */
+    private static final String MODE = "highPixel";
     private static final String CAPTURE_PARAMS = "com.oplus.camera.feature.capture_params";
     private static final String EFFECT_STYLE = "com.oplus.feature.effect.style.support";
     private static final String FILTER_BEAN = "com.oplus.camera.filter.FilterBean";
@@ -79,8 +84,21 @@ public final class LegacyFilterPanel {
     private static final Map<Object, WeakReference<Object>> presenters = Collections.synchronizedMap(new WeakHashMap<>());
     private static final Map<Object, WeakReference<Object>> beautyUis = Collections.synchronizedMap(new WeakHashMap<>());
     private static final String FILTER_MENU = "pref_filter_menu";
+    /** The presenter lifecycle dispatcher's "create" step (FeaturePresenter.Q). */
+    private static final int CREATE = 30001;
     /** The presenter whose strip is open from a long press, or null. */
-    private static Object open;
+    private static volatile Object open;
+    private static Object highPixelEntryMode;
+    private static final String IMAGE_GATE_OWNER = "legacyFilterPanel.imageGateOwner";
+    /**
+     * The FilterPresenters built last, held strongly. The camera builds one for a mode it later drops (哈苏超清 gets
+     * one from the factory and keeps no reference to it), and a weak reference is gone by the time the entry is
+     * tapped - the object itself still works, so the last few are kept.
+     */
+    private static final java.util.List<Object> lastPresenters = new java.util.ArrayList<>();
+    /** The camera id each presenter was built for (its constructor's first argument). */
+    private static final Map<Object, Integer> cameraIds =
+        Collections.synchronizedMap(new WeakHashMap<Object, Integer>());
     private static boolean openMaster;
     private static FilterChoices masterPages;
     private static boolean savedPaletteList;
@@ -89,6 +107,8 @@ public final class LegacyFilterPanel {
     /** True while FilterPresenter.showMenu runs for the long press. */
     private static boolean stripOnly;
     private static boolean shown;
+    /** Things already logged once (presenters per mode, ...). */
+    private static final java.util.Set<String> answered = Collections.synchronizedSet(new java.util.HashSet<>());
     /** Custom preset items of the current strip, named by their preset names. */
     private static final java.util.Set<Object> ownItems = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private static final Handler main = new Handler(Looper.getMainLooper());
@@ -128,6 +148,24 @@ public final class LegacyFilterPanel {
     private static void trackInstances(Symbols symbols) {
         trackByActivity(symbols.cls("FilterPresenter"), presenters);
         trackByActivity(symbols.cls("BeautyUi"), beautyUis);
+        // The activity a presenter was built for is not always reachable from its constructor, so the latest one
+        // is kept as well: one camera activity at a time, and the mode-entry tap only needs the current presenter.
+        XposedBridge.hookAllConstructors(symbols.cls("FilterPresenter"), new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                synchronized (lastPresenters) {
+                    lastPresenters.remove(param.thisObject);
+                    lastPresenters.add(param.thisObject);
+                    while (lastPresenters.size() > 3) lastPresenters.remove(0);
+                }
+                // The create call needs the camera id, which the constructor is given first (int cameraId, ...).
+                if (param.args.length > 0 && param.args[0] instanceof Integer) {
+                    cameraIds.put(param.thisObject, (Integer) param.args[0]);
+                }
+                if (answered.add("built=" + param.args[param.args.length - 1])) {
+                    Log.i(TAG, "filter presenter built for " + param.args[param.args.length - 1]);
+                }
+            }
+        });
     }
 
     private static void trackByActivity(Class<?> type, final Map<Object, WeakReference<Object>> instances) {
@@ -152,8 +190,317 @@ public final class LegacyFilterPanel {
         });
     }
 
-    private static Object of(Map<Object, WeakReference<Object>> instances, Activity activity) {
-        WeakReference<Object> reference = activity == null ? null : instances.get(activity);
+    /**
+     * The presenter's create step when the mode registered it too late for its own entry (哈苏超清 gets its filter
+     * presenter while the mode is already up, so the lifecycle never ran on it: no menu holder, no filter group, no
+     * soft light controller - its own showMenu throws on the last one). The presenter's lifecycle is one dispatcher,
+     * {@code Q(int what, Bundle, boolean)}, where 30001 is create; it is called by signature, since the name is
+     * obfuscated and the signature is what the app keeps.
+     */
+    private static void ensureCreated(Symbols symbols, Object presenter) {
+        try {
+            Object listener = listenerOf(symbols, presenter);
+            Log.i(TAG, "entry tap: create check, listener " + (listener != null));
+            if (listener != null) return;
+            Integer cameraId = cameraIds.get(presenter);
+            String made = "";
+            outer:
+            for (Class<?> type = presenter.getClass(); type != null && type != Object.class; type = type.getSuperclass()) {
+                for (java.lang.reflect.Method method : type.getDeclaredMethods()) {
+                    Class<?>[] types = method.getParameterTypes();
+                    if (method.getReturnType() != void.class || types.length != 3
+                        || types[0] != int.class || types[1] != android.os.Bundle.class || types[2] != boolean.class) continue;
+                    method.setAccessible(true);
+                    method.invoke(presenter, CREATE, new android.os.Bundle(), Boolean.FALSE);
+                    made = " (" + type.getSimpleName() + "." + method.getName() + ")";
+                    break outer;
+                }
+            }
+            Log.i(TAG, "entry tap: presenter created" + made + ", camera " + cameraId + ", listener "
+                + (listenerOf(symbols, presenter) != null));
+        } catch (Throwable error) {
+            Log.e(TAG, "entry tap: presenter create failed at " + frame(error), error);
+        }
+    }
+
+    /** The presenter's menu listener, which its create step builds and attaches; null until then. */
+    private static Object listenerOf(Symbols symbols, Object presenter) {
+        try {
+            Class<?> listener = symbols.cls("FilterMenuListener");
+            for (Class<?> type = presenter.getClass(); type != null; type = type.getSuperclass()) {
+                for (java.lang.reflect.Field field : type.getDeclaredFields()) {
+                    if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) continue;
+                    if (!listener.isAssignableFrom(field.getType())) continue;
+                    field.setAccessible(true);
+                    Object value = field.get(presenter);
+                    if (value != null) return value;
+                }
+            }
+        } catch (Throwable error) {
+            // no listener field on this build
+        }
+        return null;
+    }
+
+    /** The first stack frames of an error, for a one line log. */
+    private static String frame(Throwable error) {
+        StackTraceElement[] trace = error.getStackTrace();
+        return (error.getClass().getSimpleName() + ": " + error.getMessage())
+            + (trace.length == 0 ? "" : " at " + trace[0]);
+    }
+
+    /** The presenter's menu, or null when it has none yet (the holder itself may be missing). */
+    private static Object menuOrNull(Symbols symbols, Object presenter) {
+        try {
+            return menuOf(symbols, presenter);
+        } catch (Throwable error) {
+            return null;
+        }
+    }
+
+    /**
+     * The filter presenter the mode's feature manager holds (FilterManager.y(activity).r()): the instance the mode
+     * itself created and entered with. Null when the mode has no filter feature.
+     */
+    private static Object cameraPresenter(Activity activity) {
+        try {
+            Symbols symbols = Symbols.get();
+            Object manager = XposedHelpers.callStaticMethod(symbols.cls("FeatureManager"), "y", activity);
+            return manager == null ? null : XposedHelpers.callMethod(manager, "r");
+        } catch (Throwable error) {
+            Log.i(TAG, "entry tap: mode features unreadable (" + error + ")");
+            return null;
+        }
+    }
+
+    /** The menu classes whose soft light page switch is already taken over. */
+    private static final java.util.Set<Class<?>> softLightPages =
+        Collections.synchronizedSet(new java.util.HashSet<Class<?>>());
+
+    /**
+     * The menu has two pages: the filter cards and the soft light cards. The mode's own soft light state turns the
+     * second one on while the filter entry opens (the presenter applies it as it builds the menu), so the switch is
+     * taken over while the filter entry runs: 哈苏超清's filter tap shows the filter page. The mode's own soft light
+     * entry does not go through here ({@link #opening} is false), so that entry keeps its own page.
+     */
+    private static void hookSoftLightPage(Object menu) {
+        final Class<?> type = menu.getClass();
+        if (!softLightPages.add(type)) return;
+        XposedBridge.hookAllMethods(type, "setIsSoftLight", new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam param) {
+                if (param.args.length != 1) return;
+                Object presenter = open;
+                try {
+                    if (presenter != null && answered.add("softLightCall=" + param.args[0])) {
+                        Log.i(TAG, "soft light page called with " + param.args[0]);
+                    }
+                    if (presenter == null || !Settings.get(ModuleSettings.HIGH_PIXEL_EFFECTS)) return;
+                    if (!MODE.equalsIgnoreCase((String) Symbols.get().get("FeaturePresenter.modeName", presenter))) return;
+                    if (!Boolean.TRUE.equals(param.args[0])) return;
+                    param.args[0] = Boolean.FALSE;
+                    if (answered.add("softLightPageOff")) Log.i(TAG, "soft light page: kept off for the filter tap");
+                } catch (Throwable ignored) {
+                    // leave the call as it is
+                }
+            }
+        });
+        // The same for the palette page: this mode answers "palette supported", so the menu would open on the
+        // palette instead of the cards. The palette card itself is among the cards, and opens it from there.
+        XposedBridge.hookAllMethods(type, "setPaletteMode", new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam param) {
+                if (param.args.length != 1) return;
+                Object presenter = open;
+                try {
+                    if (presenter != null && answered.add("paletteCall=" + param.args[0])) {
+                        Log.i(TAG, "palette page called with " + param.args[0]);
+                    }
+                    if (presenter == null || !Settings.get(ModuleSettings.HIGH_PIXEL_EFFECTS)) return;
+                    if (!MODE.equalsIgnoreCase((String) Symbols.get().get("FeaturePresenter.modeName", presenter))) return;
+                    if (!Boolean.TRUE.equals(param.args[0])) return;
+                    param.args[0] = Boolean.FALSE;
+                    if (answered.add("palettePageOff")) Log.i(TAG, "palette page: kept off for the filter tap");
+                } catch (Throwable ignored) {
+                    // leave the call as it is
+                }
+            }
+        });
+        Log.i(TAG, "soft light page: switch taken over on " + type.getName());
+    }
+
+    /** The mode the presenter was built for (its {@code ah.a}), by identity: the same object the button's mode is. */
+    private static Object modeOf(Object presenter) {
+        try {
+            return Reflection.findFieldByType(presenter, "ah.a");
+        } catch (Throwable error) {
+            return null;
+        }
+    }
+
+    /** The presenter, when it was built for exactly this mode instance; null otherwise. */
+    private static Object matching(Object presenter, Object mode) {
+        if (presenter == null || mode == null) return null;
+        return modeOf(presenter) == mode ? presenter : null;
+    }
+
+    /** 仅放行 PKJ110 相机 7.006.352 的超清短按回调，不补跑 presenter 的进入生命周期。 */
+    private static void hookHighPixelImageReady(Symbols symbols, Activity activity, Object presenter) {
+        if (activity == null || !local.jiege.hook.common.DeviceProfile.PKJ110.equals(android.os.Build.MODEL)
+            || !"cg.v".equals(presenter.getClass().getName()) || answered.contains("highPixelImageHook")) return;
+        Log.guard(TAG, "highPixel imageReady", () -> {
+            if (!"7.006.352".equals(activity.getPackageManager().getPackageInfo(CAMERA, 0).versionName)) return;
+            ClassLoader loader = symbols.loader();
+            Class<?> ownerType = symbols.cls("FilterPresenter");
+            Class<?> modelType = XposedHelpers.findClass("com.oplus.camera.filter.GLModelParam", loader);
+            Class<?> callbackType = XposedHelpers.findClass("cg.v$a", loader);
+            Class<?> callbackInterface = XposedHelpers.findClass("com.oplus.camera.filter.FilterHelper$ImageCallback", loader);
+            Field gate = ownerType.getDeclaredField("X");
+            Field stockCallback = ownerType.getDeclaredField("H1");
+            Field owner = callbackType.getDeclaredField("a");
+            Method imageReady = callbackType.getDeclaredMethod("imageReady", modelType);
+            if (presenter.getClass() != ownerType || !callbackInterface.isAssignableFrom(callbackType)
+                || owner.getType() != ownerType || !owner.isSynthetic() || !Modifier.isFinal(owner.getModifiers())
+                || stockCallback.getType() != callbackType || Modifier.isStatic(stockCallback.getModifiers())
+                || gate.getType() != boolean.class || Modifier.isStatic(gate.getModifiers())
+                || imageReady.getReturnType() != void.class || !Modifier.isFinal(imageReady.getModifiers())) return;
+            gate.setAccessible(true);
+            stockCallback.setAccessible(true);
+            owner.setAccessible(true);
+            XposedBridge.hookMethod(imageReady, new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    Object active = open;
+                    Object mode = highPixelEntryMode;
+                    if (active == null || mode == null || Looper.myLooper() != Looper.getMainLooper()
+                        || owner.get(param.thisObject) != active || stockCallback.get(active) != param.thisObject
+                        || modeOf(active) != mode || !Settings.get(ModuleSettings.HIGH_PIXEL_EFFECTS)
+                        || param.args[0] == null || !MODE.equals(XposedHelpers.callMethod(param.args[0], "getCameraModeName"))
+                        || !MODE.equals(symbols.get("FeaturePresenter.modeName", active))
+                        || Boolean.TRUE.equals(symbols.get("FilterPresenter.softLightMenu", active))) return;
+                    boolean wasReady = gate.getBoolean(active);
+                    if (answered.add("highPixelImageReady=" + wasReady)) {
+                        Log.i(TAG, "highPixel imageReady: X=" + wasReady + ", branch=normal, fromSurface="
+                            + XposedHelpers.callMethod(param.args[0], "isFromSurfaceTexture"));
+                    }
+                    if (wasReady) return;
+                    param.setObjectExtra(IMAGE_GATE_OWNER, active);
+                    gate.setBoolean(active, true);
+                }
+
+                @Override protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    Object active = param.getObjectExtra(IMAGE_GATE_OWNER);
+                    if (active != null) gate.setBoolean(active, false);
+                }
+            });
+            answered.add("highPixelImageHook");
+            Log.guard(TAG, "highPixel renderer observation", () -> {
+                Class<?> horizontal = XposedHelpers.findClass("com.oplus.camera.filter.GLProducerRender2DHorizontal", loader);
+                XposedHelpers.findAndHookMethod(horizontal, "createTextures", modelType, boolean.class, new XC_MethodHook() {
+                    @Override protected void afterHookedMethod(MethodHookParam param) {
+                        Object active = open;
+                        if (active == null || highPixelEntryMode == null || answered.contains("highPixelRenderer")) return;
+                        try {
+                            Object strip = symbols.get("FilterMenu.strip", menuOf(symbols, active));
+                            Object model = param.args[0];
+                            if (param.thisObject != Reflection.findFieldByType(strip, horizontal.getName())
+                                || !MODE.equals(XposedHelpers.callMethod(model, "getCameraModeName"))) return;
+                            if (answered.add("highPixelRenderer")) {
+                                Log.i(TAG, "highPixel renderer: model=" + (model == XposedHelpers.getObjectField(param.thisObject, "mGLModelParam"))
+                                    + ", surfaceChanged=" + XposedHelpers.getBooleanField(param.thisObject, "mbSurfaceChanged")
+                                    + ", texture=" + (XposedHelpers.getObjectField(param.thisObject, "mFilterTexture") != null)
+                                    + ", failed=" + param.hasThrowable());
+                            }
+                        } catch (Throwable error) {
+                            if (answered.add("highPixelRendererError")) Log.e(TAG, "highPixel renderer observation", error);
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    /** The list source of the presenter's strip: the stock normal-filter builder, next to the soft light one. */
+    private static boolean listSourceHooked;
+
+    /**
+     * The presenter fills its strip from one of two stock lists, picked by its own soft light flag: the soft light
+     * list (无/柔美/朦胧) or the normal filters. 哈苏超清's presenter carries the soft light flag, so the strip would
+     * show that list. Its own soft light entry keeps that path; the filter tap asks for the normal list here, with
+     * the very same call the camera makes for photo mode (same camera, context and mode), so the beans, their mType
+     * and the filter index all come from the one place.
+     */
+    private static void hookListSource(final Symbols symbols, Object presenter) {
+        if (listSourceHooked) return;
+        Class<?> groups = null;
+        java.lang.reflect.Field holder = null;
+        for (Class<?> type = presenter.getClass(); type != null && type != Object.class && groups == null; type = type.getSuperclass()) {
+            for (java.lang.reflect.Field field : type.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) continue;
+                if (hasStatic(field.getType(), "q", int.class, Context.class, String.class, boolean.class)) {
+                    groups = field.getType();
+                    holder = field;
+                    break;
+                }
+            }
+        }
+        if (groups == null) {
+            Log.i(TAG, "list source: not found on " + presenter.getClass().getName());
+            return;
+        }
+        listSourceHooked = true;
+        final Class<?> cls = groups;
+        final java.lang.reflect.Field source = holder;
+        source.setAccessible(true);
+        XposedBridge.hookAllMethods(cls, "q", new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam param) {
+                Object presenter = open;
+                if (presenter == null) return;
+                try {
+                    String name = (String) symbols.get("FeaturePresenter.modeName", presenter);
+                    if (!MODE.equalsIgnoreCase(name)) return;
+                    if (!Settings.get(ModuleSettings.HIGH_PIXEL_EFFECTS)) {
+                        Log.i(TAG, "list source: soft light branch kept (feature off)");
+                        return;
+                    }
+                    Object mode = modeOf(presenter);
+                    Object lists = mode == null ? null : source.get(presenter);
+                    if (lists == null) return;
+                    Object list = XposedHelpers.callMethod(lists, "k",
+                        param.args[0], param.args[1], mode, param.args[2], param.args[3]);
+                    param.setResult(list);
+                    if (answered.add("filterList")) Log.i(TAG, "list source: normal filters -> " + typesOf(list));
+                } catch (Throwable error) {
+                    Log.e(TAG, "list source", error);
+                }
+            }
+        });
+        Log.i(TAG, "list source: hooked on " + cls.getName() + " via " + source.getName());
+    }
+
+    /** True when the class declares that static method. */
+    private static boolean hasStatic(Class<?> type, String name, Class<?>... params) {
+        for (java.lang.reflect.Method method : type.getDeclaredMethods()) {
+            if (!java.lang.reflect.Modifier.isStatic(method.getModifiers())) continue;
+            if (!method.getName().equals(name) || !java.util.Arrays.equals(method.getParameterTypes(), params)) continue;
+            return true;
+        }
+        return false;
+    }
+
+    /** The mType of the first beans of a filter list, for the log. */
+    private static String typesOf(Object list) {
+        if (!(list instanceof List)) return String.valueOf(list);
+        List<?> beans = (List<?>) list;
+        StringBuilder line = new StringBuilder(beans.size() + " beans:");
+        for (int i = 0; i < Math.min(8, beans.size()); i++) {
+            try {
+                line.append(' ').append(XposedHelpers.getObjectField(beans.get(i), "mType"));
+            } catch (Throwable error) {
+                line.append(" ?");
+            }
+        }
+        return line.toString();
+    }
+
+    private static Object of(Map<Object, WeakReference<Object>> instances, Activity activity) {        WeakReference<Object> reference = activity == null ? null : instances.get(activity);
         return reference == null ? null : reference.get();
     }
 
@@ -202,6 +549,8 @@ public final class LegacyFilterPanel {
                     button.onTouchEvent(cancel);
                     cancel.recycle();
                     return true;
+                case android.view.MotionEvent.ACTION_UP:
+                    return opened;
                 default:
                     return opened;
             }
@@ -219,13 +568,105 @@ public final class LegacyFilterPanel {
         }
     }
 
+    /**
+     * Open the filter cards for the mode whose button was tapped. Only a presenter built for that very mode is
+     * taken: the button is one object shared by every mode, and the presenters left behind by the mode before it
+     * answer their own mode name for a while - opening one of those shows another mode's filters (or its soft light
+     * list) in this mode.
+     */
+    public static boolean openEntry(View button, Object mode) {
+        try {
+            Activity activity = activityOf(button.getContext());
+            String source = "of this activity";
+            Object found = matching(of(presenters, activity), mode);
+            if (found == null) {
+                // The camera's own lookup: the mode's feature manager keeps its presenters by feature name, and the
+                // filter one is what the mode entered with (the constructor may not have been seen by the map above).
+                found = matching(cameraPresenter(activity), mode);
+                source = "from the mode's features";
+            }
+            final Object presenter = found;
+            if (presenter == null) {
+                Log.i(TAG, "entry tap: no presenter built for " + (mode == null ? "?" : mode.getClass().getName()));
+                return false;
+            }
+            Symbols symbols = Symbols.get();
+            Log.i(TAG, "entry tap: presenter " + source + ", mode "
+                + symbols.get("FeaturePresenter.modeName", presenter));
+            ensureCreated(symbols, presenter);
+            final Object menu = menuOrNull(symbols, presenter);
+            if (menu == null || listenerOf(symbols, presenter) == null) {
+                // Without its create step the presenter has no menu to show, and its own showMenu would throw.
+                Log.i(TAG, "entry tap: no menu to show");
+                return false;
+            }
+            if (!Boolean.TRUE.equals(symbols.call("FilterPresenter.styleMode", presenter))) {
+                Log.i(TAG, "entry tap: no style list in this mode");
+                return false;
+            }
+            // The mode builds no beauty menu, which is what the long press opens the strip through. The strip
+            // itself is the presenter's own menu - the same one photo mode's entry opens: its cards are the
+            // filters, the palette among them. paletteList stays off so the cards are the plain filter list.
+            if (open == null) savedPaletteList = (Boolean) symbols.get("FilterPresenter.paletteList", presenter);
+            hookHighPixelImageReady(symbols, activity, presenter);
+            highPixelEntryMode = mode;
+            open = presenter;
+            openMaster = false;
+            masterPages = null;
+            symbols.set("FilterPresenter.paletteList", presenter, Boolean.FALSE);
+            // The presenter's soft light flag decides both the list source and the page; the filter tap wants neither.
+            symbols.set("FilterPresenter.softLightMenu", presenter, Boolean.FALSE);
+            try {
+                XposedHelpers.callMethod(menu, "setIsSoftLight", Boolean.FALSE);
+            } catch (Throwable error) {
+                Log.i(TAG, "entry tap: soft light page " + error);
+            }
+            Log.i(TAG, "entry tap: soft light " + symbols.get("FilterPresenter.softLightMenu", presenter)
+                + ", group " + symbols.call("FilterPresenter.groupIndex", presenter));
+            // The menu carries both the filter cards and the soft light ones. 哈苏超清's own entry leaves it on the
+            // soft light page (无/柔美/朦胧); the presenter's list source is put on the filter branch in
+            // hookListSource, so the cards here are the filters.
+            hookSoftLightPage(menu);
+            shown = false;
+            opening = true;
+            try {
+                hookListSource(symbols, presenter);
+                symbols.call("FilterPresenter.showMenu", presenter, Boolean.TRUE);
+                // The menu was just built (or rebuilt on demand) and its strip has nothing in it yet; the presenter's
+                // own reload fills it - through the list source above, which is where the filter branch is taken.
+                symbols.call("FilterPresenter.reloadStrip", presenter);
+            } finally {
+                opening = false;
+            }
+            if (!shown) {
+                // The presenter's menu did not take (no beauty path in this mode): draw it here.
+                XposedHelpers.callMethod(menu, "setPaletteMode", Boolean.FALSE);
+                symbols.call("FilterMenu.show", menu, "common", Boolean.TRUE);
+                symbols.call("FilterPresenter.reloadStrip", presenter);
+                shown = true;
+            }
+            ExpandedFilterMenu.expand(symbols, activity, FILTER_MENU, () -> hideStrip(symbols, presenter));
+            shown = true;
+            button.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+            Log.i(TAG, "strip opened from the entry tap (" + symbols.call("FilterPresenter.styleCount", presenter)
+                + " filters, current " + currentPage(symbols, presenter) + ")");
+            return true;
+        } catch (Throwable error) {
+            Log.e(TAG, "entry tap failed", error);
+            return false;
+        }
+    }
+
     private static boolean open(View button) {
         try {
             Activity activity = activityOf(button.getContext());
             Object presenter = of(presenters, activity);
             Object beautyUi = of(beautyUis, activity);
             Object effectPanel = ExpandedFilterMenu.effectPanel(activity);
-            if (presenter == null) return false;
+            if (presenter == null) {
+                Log.i(TAG, "no filter presenter for " + (activity == null ? "?" : activity.getClass().getSimpleName()));
+                return false;
+            }
             Symbols symbols = Symbols.get();
             boolean master = MASTER.equals(symbols.get("FeaturePresenter.modeName", presenter));
             // The beauty menu object of an earlier mode may outlive that mode: the path follows the mode.
@@ -235,8 +676,14 @@ public final class LegacyFilterPanel {
                 return false;
             }
             if (master && CameraFilterPresets.visibleCount() <= 0) return false;
-            if (!master && !Boolean.TRUE.equals(symbols.call("FilterPresenter.palette", presenter))) return false;
-            if (!Boolean.TRUE.equals(symbols.call("FilterPresenter.styleMode", presenter))) return false;
+            if (!master && !Boolean.TRUE.equals(symbols.call("FilterPresenter.palette", presenter))) {
+                Log.i(TAG, "entry tap: palette off in this mode");
+                return false;
+            }
+            if (!Boolean.TRUE.equals(symbols.call("FilterPresenter.styleMode", presenter))) {
+                Log.i(TAG, "entry tap: no style list in this mode");
+                return false;
+            }
             if (!show(symbols, activity, presenter, beautyUi, master)) return false;
             button.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
             return true;
@@ -248,6 +695,7 @@ public final class LegacyFilterPanel {
 
     private static boolean show(Symbols symbols, Activity activity, Object presenter, Object beautyUi, boolean master) throws Throwable {
         if (open == null) savedPaletteList = (Boolean) symbols.get("FilterPresenter.paletteList", presenter);
+        highPixelEntryMode = null;
         open = presenter;
         openMaster = master;
         masterPages = null;
@@ -346,6 +794,7 @@ public final class LegacyFilterPanel {
                     if (presenter == null || param.args.length < 5 || !(param.args[0] instanceof List) || !(param.args[4] instanceof Float)) return;
                     try {
                         int size = ((List<?>) param.args[0]).size();
+                        if (answered.add("drawWindow")) Log.i(TAG, "strip draw window called, " + size + " items");
                         if (size <= 2 * DRAWN_AROUND_CENTRE + 1) return;
                         Object strip = symbols.get("FilterMenu.strip", menuOf(symbols, presenter));
                         int centre = Math.max(0, Math.min(size - 1, (Integer) symbols.call("FilterStrip.indexAt", strip, param.args[4])));
@@ -421,6 +870,7 @@ public final class LegacyFilterPanel {
         } catch (Throwable error) {
             Log.e(TAG, "strip close failed", error);
         }
+        highPixelEntryMode = null;
         open = null;
         masterPages = null;
         pendingPage = -1;
@@ -462,6 +912,17 @@ public final class LegacyFilterPanel {
                         pages = new ArrayList<>(items);
                     }
                     cardNames(pages, openMaster ? FilterScope.MASTER : FilterScope.NORMAL, (android.content.res.Resources) param.args[0], classLoader);
+                    if (answered.add("stripItems")) {
+                        StringBuilder line = new StringBuilder("strip items (" + pages.size() + "):");
+                        for (int i = 0; i < Math.min(6, pages.size()); i++) line.append(' ').append(pages.get(i));
+                        Log.i(TAG, line.toString());
+                    }
+                    if (pages.size() < 12 && answered.add("stripWho")) {
+                        StringBuilder who = new StringBuilder("strip caller:");
+                        StackTraceElement[] frames = new Throwable().getStackTrace();
+                        for (int i = 1; i < Math.min(8, frames.length); i++) who.append(' ').append(frames[i].getClassName()).append('.').append(frames[i].getMethodName());
+                        Log.i(TAG, who.toString());
+                    }
                     param.args[listArg] = pages;
                     param.args[2] = currentPage(symbols, presenter);
                 } catch (Throwable error) {

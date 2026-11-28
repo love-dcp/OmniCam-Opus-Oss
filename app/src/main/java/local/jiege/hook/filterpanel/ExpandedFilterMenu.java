@@ -55,13 +55,16 @@ public final class ExpandedFilterMenu {
         trackByActivity(symbols.cls("ControlUi"), controlUis);
         XposedHelpers.findAndHookMethod(symbols.cls("EffectPanelBase"), "isExpanded", new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
-                if (hideMenu != null && param.thisObject == expandedPanel.get()) param.setResult(Boolean.TRUE);
+                // Whatever panel the touch handler asks: while a menu is expanded this way, the panel counts as
+                // expanded, which is what makes a tap on the preview revoke it. (In 哈苏超清 the panel the touch
+                // handler holds is not the one expand() was called on.)
+                if (hideMenu != null && !Boolean.TRUE.equals(param.getResult())) param.setResult(Boolean.TRUE);
             }
         });
         XposedBridge.hookMethod(symbols.method("EffectPanelBase.revoke"), new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
                 Runnable hide = hideMenu;
-                if (hide == null || param.thisObject != expandedPanel.get()) return;
+                if (hide == null) return;
                 try {
                     hide.run();
                 } catch (Throwable error) {

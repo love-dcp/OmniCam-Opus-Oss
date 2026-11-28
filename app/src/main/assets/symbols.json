@@ -1014,6 +1014,13 @@
         "Lcom/oplus/camera/module/BaseMode;->getSupportFunction(Ljava/lang/String;)Z"
       ]
     },
+    "Mode.effectPanelEntry": {
+      "kind": "method",
+      "in": "@BaseMode",
+      "name": "Hi",
+      "params": [],
+      "ret": "boolean"
+    },
     "BeautyModel": {
       "kind": "class",
       "strings": [

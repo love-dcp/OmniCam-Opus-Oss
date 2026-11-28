@@ -1,8 +1,14 @@
 package local.jiege.hook.highpixel;
 
+import android.app.Activity;
+import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.View;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.HashSet;
@@ -33,8 +39,32 @@ public final class HighPixelEffects {
     private static final String FILTER_PROCESS = "pref_filter_process_key";
     private static final String FILTER_MENU = "pref_filter_menu";
     private static final String PALETTE = "key_support_palette";
+    /** The feature the filter presenter is built for. */
+    private static final String FILTER_FEATURE = "com.oplus.camera.feature.filter";
+    /** The right-hand effect entry (filter and palette) button. */
+    private static final String ENTRY = "camera_menu_right_enter_button";
+    /** The drawable the layout gives that button (android:src). */
+    private static final String ICON = "face_beauty_menu_effect_button";
 
     private static final Set<String> answered = Collections.synchronizedSet(new HashSet<>());
+    private static final Handler main = new Handler(Looper.getMainLooper());
+    /** The right-hand effect entry button, kept from its constructor. */
+    private static volatile WeakReference<View> entry = new WeakReference<>(null);
+    /** The mode instance that last asked about the effect entry (any mode: the button is shared). */
+    private static volatile WeakReference<Object> lastMode = new WeakReference<>(null);
+    /** The 哈苏超清 mode class, the only mode the entry is taken over in. */
+    private static volatile Class<?> highPixelClass;
+    /** One pending show at a time, whatever number of condition calls arrive first. */
+    private static volatile boolean showPending;
+    /** Buttons whose tap was already taken over. */
+    private static final java.util.Set<View> clickable =
+        java.util.Collections.newSetFromMap(new java.util.WeakHashMap<View, Boolean>());
+    /** Listeners we set ourselves, kept out of {@link #stockClicks}. */
+    private static final java.util.Set<Object> ours =
+        java.util.Collections.newSetFromMap(new java.util.WeakHashMap<Object, Boolean>());
+    /** The camera's own tap for the button, kept from setOnClickListener. */
+    private static final java.util.Map<View, View.OnClickListener> stockClicks =
+        java.util.Collections.synchronizedMap(new java.util.WeakHashMap<View, View.OnClickListener>());
 
     private HighPixelEffects() {}
 
@@ -50,11 +80,85 @@ public final class HighPixelEffects {
         Log.guard(TAG, "soft light capture", () -> StockSoftLight.installCapture(symbols, MODE, () -> Settings.get(ModuleSettings.HIGH_PIXEL_EFFECTS)));
         Log.guard(TAG, "beauty model", () -> hookBeautyModel(symbols.cls("BeautyModel")));
         Log.guard(TAG, "entry button", () -> hookEntryButton(symbols.method("Mode.effectEntry"), symbols.cls("HighPixelMode")));
+        Log.guard(TAG, "effect panel entry", () -> hookEffectPanelEntry(symbols.method("Mode.effectPanelEntry"), symbols.cls("HighPixelMode")));
+        Log.guard(TAG, "entry visibility", () -> hookEntryVisibility(classLoader));
         Log.guard(TAG, "request log", () -> HighPixelDiagnostics.install(classLoader));
+        Log.guard(TAG, "presenter gate", () -> hookPresenterGate(symbols.cls("FeatureFactory")));
+        Log.guard(TAG, "presenter list", () -> hookPresenterList(symbols.cls("FeatureManager"), symbols.cls("FeatureFactory")));
     }
 
-    /** The photo mode's answer to "palette supported" without the mode restriction (the config flag). */
-    private static boolean paletteConfigured(Method paletteMode) throws Throwable {
+    /**
+     * The gate the presenter factory asks before it builds one: {@code featureFactory.d(cameraId, mode, feature)}. Its
+     * answer comes from a table of mode/feature pairs compiled into the app, and 哈苏超清 is not in it for the filter -
+     * so even with the feature in the mode's config (module/payload_pkj110/camera_unit_feature_config.protobuf) no
+     * filter presenter was ever built for the mode, which is why the effect entry had nothing to open. The answer is
+     * taken for the filter alone; every other feature keeps the stock table's word.
+     */
+    private static void hookPresenterGate(Class<?> factory) {
+        int hooked = 0;
+        for (Method method : factory.getDeclaredMethods()) {
+            Class<?>[] types = method.getParameterTypes();
+            if (method.getReturnType() != boolean.class || types.length != 3
+                || types[0] != int.class || types[1] != String.class || types[2] != String.class) continue;
+            XposedBridge.hookMethod(method, new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    String mode = (String) param.args[1];
+                    String feature = (String) param.args[2];
+                    if (!MODE.equals(mode)) return;
+                    if (answered.add("gate:" + feature + "=" + param.getResult())) {
+                        Log.i(TAG, "presenter gate " + feature + " = " + param.getResult());
+                    }
+                    if (!FILTER_FEATURE.equals(feature) || !Settings.get(ModuleSettings.HIGH_PIXEL_EFFECTS)) return;
+                    if (Boolean.FALSE.equals(param.getResult())) {
+                        param.setResult(Boolean.TRUE);
+                        if (answered.add("gateFilter")) Log.i(TAG, "filter presenter allowed for the mode");
+                    }
+                }
+            });
+            hooked++;
+        }
+        if (hooked == 0) throw new IllegalStateException("presenter gate: no method");
+        Log.i(TAG, "presenter gate installed (" + hooked + ")");
+    }
+
+    /**
+     * Diagnostic: what the mode's feature list actually holds and what the factory is asked to build. Logged once per
+     * (mode, feature) pair, so it says both whether the config reaches the camera and whether the factory is called.
+     */
+    private static void hookPresenterList(Class<?> manager, Class<?> factory) {
+        for (Method method : manager.getDeclaredMethods()) {
+            Class<?>[] types = method.getParameterTypes();
+            if (method.getReturnType() != void.class || types.length != 2
+                || !java.util.List.class.isAssignableFrom(types[1])) continue;
+            XposedBridge.hookMethod(method, new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        java.util.List<?> list = (java.util.List<?>) param.args[1];
+                        if (list == null) return;
+                        StringBuilder line = new StringBuilder("feature list (" + list.size() + "):");
+                        for (Object item : list) line.append(' ').append(String.valueOf(item));
+                        if (answered.add("list=" + line)) Log.i(TAG, line.toString());
+                    } catch (Throwable error) {
+                        Log.e(TAG, "feature list", error);
+                    }
+                }
+            });
+            Log.i(TAG, "presenter list installed on " + method.getName());
+        }
+        for (Method method : factory.getDeclaredMethods()) {
+            Class<?>[] types = method.getParameterTypes();
+            if (types.length != 5 || types[0] != int.class || types[3] != String.class || types[4] != String.class) continue;
+            XposedBridge.hookMethod(method, new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    String feature = (String) param.args[3];
+                    String mode = (String) param.args[4];
+                    if (answered.add("build:" + mode + "/" + feature)) Log.i(TAG, "factory asked: " + mode + " / " + feature);
+                }
+            });
+        }
+    }
+
+    /** The photo mode's answer to "palette supported" without the mode restriction (the config flag). */    private static boolean paletteConfigured(Method paletteMode) throws Throwable {
         return (Boolean) XposedBridge.invokeOriginalMethod(paletteMode, null, new Object[] {"common"});
     }
 
@@ -159,6 +263,184 @@ public final class HighPixelEffects {
             }
         });
         Log.i(TAG, "entry button installed");
+    }
+
+    /**
+     * The right-hand effect entry - the button that opens the filter and palette panel - is shown when the mode
+     * answers one of five conditions (BaseMode.Hi). 哈苏超清 answers none of them: its filter condition also wants
+     * the beauty presenter's filter menu state, which the mode never reaches, so the button stayed hidden and its
+     * click was never wired (it only showed up when the previous mode had left it visible). Answering the whole
+     * condition for this mode gives it the photo mode's button, and with the button its click.
+     */
+    private static void hookEffectPanelEntry(Method shown, final Class<?> mode) {
+        highPixelClass = mode;
+        XposedBridge.hookMethod(shown, new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                // Every mode asks this when its controls are built, so the instance kept says which mode is up.
+                lastMode = new WeakReference<>(param.thisObject);
+                if (!mode.isInstance(param.thisObject) || !Settings.get(ModuleSettings.HIGH_PIXEL_EFFECTS)) return;
+                if (Boolean.TRUE.equals(param.getResult())) return;
+                param.setResult(Boolean.TRUE);
+                // Once the mode's frame is laid out: the mode bar is still building at this point.
+                if (!showPending) {
+                    showPending = true;
+                    main.postDelayed(() -> {
+                        showPending = false;
+                        showEntry();
+                    }, 500);
+                }
+                if (answered.add("effectPanelEntry")) Log.i(TAG, "effect entry taken for the mode");
+            }
+        });
+        Log.i(TAG, "effect panel entry installed");
+    }
+
+    /**
+     * The button itself, not just the condition: even with the condition answered the button stayed hidden here,
+     * because the mode has no beauty filter-menu state for the refresh to build it from, and a mode switch reuses
+     * the same button instead of building a new one. The button is kept from its constructor and shown wherever the
+     * condition is answered below (i.e. exactly where the camera decided against it).
+     */
+    private static void hookEntryVisibility(ClassLoader classLoader) {
+        Class<?> button = XposedHelpers.findClass("com.oplus.camera.ui.effectcontainer.MenuRightButton", classLoader);
+        XposedBridge.hookAllConstructors(button, new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                View view = (View) param.thisObject;
+                if (ENTRY.equals(nameOf(view))) entry = new WeakReference<>(view);
+            }
+        });
+        // Closing the panel hides the button again; in this mode nothing shows it back.
+        XposedBridge.hookAllMethods(button, "setVisibility", new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                View view = (View) param.thisObject;
+                if (!ENTRY.equals(nameOf(view)) || (Integer) param.args[0] != View.GONE) return;
+                view.postDelayed(() -> showEntry(), 600);
+            }
+        });
+        // The camera's own tap. It opens nothing while the mode has no filter presenter; with one it should open
+        // the stock effect panel (filter cards, palette among them), so it is kept and tried first.
+        XposedHelpers.findAndHookMethod(View.class, "setOnClickListener", View.OnClickListener.class, new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam param) {
+                View view = (View) param.thisObject;
+                if (!ENTRY.equals(nameOf(view))) return;
+                Object listener = param.args[0];
+                if (listener == null || ours.contains(listener)) return;
+                stockClicks.put(view, (View.OnClickListener) listener);
+                if (answered.add("stockClick")) Log.i(TAG, "camera tap kept: " + listener.getClass().getName());
+            }
+        });
+        Log.i(TAG, "entry visibility installed");
+    }
+
+    /**
+     * Show the effect entry the camera left hidden, once the frame it belongs to is laid out - only while the mode
+     * asking about it is 哈苏超清 (see {@link #lastMode}).
+     */
+    private static void showEntry() {
+        main.post(() -> {
+            try {
+                View button = entry.get();
+                if (button == null) return;
+                if (!Settings.get(ModuleSettings.HIGH_PIXEL_EFFECTS)) return;
+                Activity activity = activityOf(button.getContext());
+                if (activity == null) return;
+                // The button is one object for every mode, so it is only taken over while 哈苏超清 is the mode that
+                // asked about it last. The presenter's mode name cannot stand in for that: the 哈苏超清 presenter is
+                // the one the camera kept, and it answers "highPixel" long after another mode took the button.
+                Object current = lastMode.get();
+                boolean mine = current != null && (highPixelClass == null || highPixelClass.isInstance(current));
+                if (!mine) {
+                    if (answered.add("otherMode=" + (current == null ? "none" : current.getClass().getName()))) {
+                        Log.i(TAG, "entry left to the mode in charge (" + (current == null ? "none" : current.getClass().getName()) + ")");
+                    }
+                    return;
+                }
+                // While the effect panel is open the mode bar is away, and the button belongs hidden with it.
+                if (!modeBarVisible(activity)) return;
+                // Opened here rather than through the camera's own tap: that one runs the mode's effect panel, which
+                // in this mode is the soft light one (its filter group holds no filters). This opens the filter
+                // cards, the palette among them - the panel photo mode's entry opens.
+                if (clickable.add(button)) {
+                    final View.OnClickListener stock = stockClicks.get(button);
+                    View.OnClickListener listener = view -> {
+                        try {
+                            // The button is one object for every mode: once another mode took it, its own tap is
+                            // what must run - this hook only owns the tap while 哈苏超清 is the mode in charge.
+                            Object mode = lastMode.get();
+                            if (highPixelClass == null || mode == null || !highPixelClass.isInstance(mode)) {
+                                if (stock != null) stock.onClick(view);
+                                return;
+                            }
+                            if (tapFallback(view)) return;
+                            if (stock != null) stock.onClick(view);
+                        } catch (Throwable error) {
+                            Log.e(TAG, "entry tap", error);
+                        }
+                    };
+                    ours.add(listener);
+                    button.setOnClickListener(listener);
+                }
+                if (button.getVisibility() != View.VISIBLE) {
+                    button.setAlpha(1f);
+                    button.setVisibility(View.VISIBLE);
+                    if (answered.add("entryShown")) Log.i(TAG, "entry button shown for the mode");
+                }
+                if (button instanceof android.widget.ImageView) {
+                    android.widget.ImageView icon = (android.widget.ImageView) button;
+                    if (icon.getDrawable() == null) {
+                        // The layout's own icon (android:src), which the camera keeps only for its own modes.
+                        int id = button.getResources().getIdentifier(ICON, "drawable", "com.oplus.camera");
+                        if (id != 0) icon.setImageResource(id);
+                        if (answered.add("entryIcon=" + (icon.getDrawable() != null))) {
+                            Log.i(TAG, "entry icon " + (icon.getDrawable() != null ? "restored" : "missing")
+                                + " (resource " + id + ")");
+                        }
+                    }
+                }
+            } catch (Throwable error) {
+                Log.e(TAG, "entry button", error);
+            }
+        });
+    }
+
+    /** Opens the filter cards and the palette for the mode; false when the presenter had nothing to show. */
+    private static boolean tapFallback(View view) {
+        try {
+            if (local.jiege.hook.filterpanel.LegacyFilterPanel.openEntry(view, lastMode.get())) {
+                if (answered.add("tapFallback")) Log.i(TAG, "entry tap: filter panel opened here");
+                return true;
+            }
+            Log.i(TAG, "entry tap opened nothing");
+            return false;
+        } catch (Throwable error) {
+            Log.e(TAG, "entry tap", error);
+            return false;
+        }
+    }
+
+    /** The mode bar (hidden together with the controls while an effect panel is open). */
+    private static boolean modeBarVisible(Activity activity) {
+        int id = activity.getResources().getIdentifier("headline_view", "id", "com.oplus.camera");
+        View bar = id == 0 ? null : activity.findViewById(id);
+        return bar == null || bar.getVisibility() == View.VISIBLE;
+    }
+
+    private static Activity activityOf(Context context) {
+        while (context instanceof android.content.ContextWrapper) {
+            if (context instanceof Activity) return (Activity) context;
+            Context base = ((android.content.ContextWrapper) context).getBaseContext();
+            if (base == context) break;
+            context = base;
+        }
+        return context instanceof Activity ? (Activity) context : null;
+    }
+
+    private static String nameOf(View view) {
+        try {
+            return view.getId() <= 0 ? null : view.getResources().getResourceEntryName(view.getId());
+        } catch (Throwable error) {
+            return null;
+        }
     }
 
     /** The hard-coded list of modes that use the normal filter (and its palette): photo mode's, plus 哈苏超清. */
