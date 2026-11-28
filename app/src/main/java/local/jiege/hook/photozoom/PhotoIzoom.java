@@ -20,6 +20,7 @@ import java.util.Set;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
+import local.jiege.hook.common.DeviceProfile;
 import local.jiege.hook.common.Log;
 import local.jiege.hook.common.Settings;
 import local.jiege.hook.common.Symbols;
@@ -52,9 +53,13 @@ import local.jiege.settings.ModuleSettings;
  * the per-request tags in place for the ask-the-camera path to have both channels covered.
  *
  * <p>Scope is switchable at runtime through {@code persist.omnicam.photoisz.layer}
- * ({@code both} default, {@code session}, {@code request}) and {@code ...photoisz.mode}
- * ({@code still} default, {@code preview}, {@code all}) so the two channels can be told apart
- * without a rebuild.
+ * ({@code request} on PKJ110, {@code both} elsewhere, {@code session}) and
+ * {@code ...photoisz.mode} ({@code still} default, {@code preview}, {@code all}) so the two
+ * channels can be told apart without a rebuild.
+ *
+ * <p>On PKJ110 the session channel cannot be used at all: see {@link #layer()} - it makes every
+ * shutter press crash the camera in the APS picture-metadata reader, so the default there is the
+ * per-request channel only.
  */
 public final class PhotoIzoom {
     private static final String TAG = "PhotoIzoom";
@@ -579,12 +584,29 @@ public final class PhotoIzoom {
         return currentMode;
     }
 
+    /**
+     * Which channel the tags go into. {@code both} on the X9 Ultra, {@code request} on PKJ110.
+     *
+     * <p>The session channel is fatal there: with {@code EnableInsensorZoom} in the session
+     * parameters every shutter press crashes the camera a second later in
+     * {@code ApsTotalResult.getMetaValue} (native {@code find_camera_metadata_entry} over the
+     * picture metadata, SIGSEGV, thread {@code CaptureImageThr}), and no photo is written. The HAL
+     * switches its snapshot path to the cropped readout and hands back a total result the camera's
+     * own APS adapter cannot read. Measured 2026-11-28: session only -> crash, request only -> photo
+     * saved, both -> crash, and the four-camera array shape {@code 0,1,0,0} -> crash as well, so it
+     * is the session parameter itself and not the value. {@code persist.omnicam.photoisz.layer}
+     * still forces either channel, {@code both} included, for experiments.
+     */
     private static String layer() {
         long now = System.currentTimeMillis();
         if (now - layerReadAt >= PROP_TTL_MS) {
             layerReadAt = now;
             String value = prop(LAYER_PROP).trim().toLowerCase(Locale.ROOT);
-            currentLayer = "request".equals(value) || "session".equals(value) ? value : "both";
+            if ("request".equals(value) || "session".equals(value) || "both".equals(value)) {
+                currentLayer = value;
+            } else {
+                currentLayer = DeviceProfile.isPkj110() ? "request" : "both";
+            }
         }
         return currentLayer;
     }

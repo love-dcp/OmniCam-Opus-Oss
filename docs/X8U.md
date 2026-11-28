@@ -150,6 +150,39 @@ AiComposition: suggestion delivered {"outputNum":2,"crops":[…]}
 
 **注意**：`cloud_ai_shot_suggestions` 会把取景帧上传，所以这个开关默认关；打开前先确认愿意让画面出网。
 
+### 拍照 ISZ 只能用「逐帧标签」这一层，会话参数会让每次快门崩掉
+
+Muse 的 `PhotoIzoom` 有两条通道：把 `enableIzoom` 等厂商标签写进每一个静态请求（request 层），以及把 `EnableInsensorZoom` / `EnableSnapshotOnlyInsensorZoom` 写进**会话参数**（session 层）。X9 Ultra 上两条都开，PKJ110 上 session 层是致命的。
+
+**现象**：按下快门约 1 秒后相机进程 SIGSEGV，照片一张都不落盘；连拍就是连崩。墓碑每次同一个签名：
+
+```
+signal 11 (SIGSEGV), code 2 (SEGV_ACCERR), fault addr 0x00000071b60103ef (read)
+#00 …/libJniMetaTransform.so (find_camera_metadata_entry+72)
+#01 …/libJniMetaTransform.so (Java_…_ApsTotalResult_getMetaValue+60)
+#06 …com.oplus.camera.unit.sdk.jar (ApsTotalResult$CaptureResultWrapper.get+180)
+#08 …com.oplus.camera.unit.sdk.jar (ApsCaptureResult.<init>+98)
+#10 …com.oplus.camera.unit.sdk.jar (ApsProcessor.addPictureMeta+68)
+#12 …com.oplus.camera.unit.sdk.jar (ConsumerImpl.lambda$metaBufferProcess$32)
+```
+
+线程 `CaptureImageThr`，`ConsumerImpl` 的拍照元数据回调里，拿到的 `TotalResult` 指针是坏的。
+
+**定位**（2026-11-28，全部只用 setprop 二分，不重编）：
+
+| 条件 | 结果 |
+|---|---|
+| 全开（session + request） | 崩 |
+| `persist.omnicam.photoisz.tags=-`（两通道都停） | 存片正常 |
+| `persist.omnicam.photoisz.layer=request`（只留逐帧标签） | 存片正常 |
+| `persist.omnicam.photoisz.layer=session`（只留会话参数） | **崩** |
+| 会话参数换成四摄数组 `array=0,1,0,0` | 仍崩 |
+
+所以不是取值形状的问题，是**会话参数本身**：HAL 拿到 `EnableInsensorZoom` 后把 snapshot 切到裁切读出（`OemLayer::FeatureRDISnap` 那条路），回给应用的 total result 元数据应用自己读不了。顺带解释了同一天更早的两次崩溃——09:43 的 `FeatureRDISnap::CopyRDIBufferToHAL`（HAL 侧）和 09:54 的 `libAlgoProcess app_cmd_addFrameBuff`（同一个 RDI 拍摄路径）。
+
+**改法**：`PhotoIzoom.layer()` 在 PKJ110 上默认 `request`，其余机型仍 `both`；显式 `setprop persist.omnicam.photoisz.layer both` 可以把 session 层打开做实验。逐帧标签本身不会触发这条路径，1× 下 HAL 自己的 `IsIZoomRequireForCamera` 会按变焦比否决，所以留在默认开。
+
+
 
 
 ## GR 的设置读取器：按构建选偏移
