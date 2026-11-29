@@ -662,3 +662,62 @@ setprop persist.omnicam.aura.fisheye 1     # 打开鱼眼入口
 也就是说：X8U 的鱼眼开关是 `retro_ccd_fisheye_open` 这套，预览生效靠模块直接给美摄设值，而成片走 APS，写的却是 X9U 的 key —— X8U 的 APS 不认。下一步要么把 X8U 的 capture key 找出来写进去，要么在 `libAlgoInterface` 里补上读取。
 
 **不要再换 `libAlgoInterface.so`**：把 X9U 的 78 MB 版本 bind 上去后，相机能起、预览正常，但**快门完全不出图**（连拍两张都没有新文件）。杀掉占用进程回滚到原库后拍照立刻恢复。占用者是 `cameraserver` 和 `com.coloros.gallery3d`，回滚要先 `am force-stop` 相机、再 kill 这两个进程才 umount 得掉。
+
+## 鱼眼"成片"的真相：成片被换成了"原片+滤镜表"容器（2026-11-29）
+
+用户给的两个文件信息是判断入口：
+
+| | 鱼眼成片 | 普通照片 |
+|---|---|---|
+| 相册信息 | `1P · -1 × -1 · 118 MB · JPEG`（无相机信息，预览黑） | `18 MP · 3408 × 5488 · 4.2 MB · JPEG` |
+
+把 118 MB 那个文件拆开，它不是 JPEG：
+
+```
+0x00000000  16 bit 平面数据（111,814,676 B）—— 常量 0xd200/0x007f 交替，不是图像头
+118,370,803 FF D8 FF ...                       —— 里面才是一张 5888×4416(26 MP) 的 JPEG
+124,926,7xx polaroid_sdr.mslut  （约 6.5 MB 的滤镜表）
+文件尾       [{"length":228,"name":"filter.info","offset":228,...},
+             {"length":6555899,"name":"src.image","offset":6556127,...},
+             {"name":"watermark.params"...}] + 魔数 jxrs + 版本
+```
+
+也就是 POP 的**非破坏性格式**：`filter.info`（滤镜配方）+ `polaroid_sdr.mslut`（滤镜表）+
+`src.image`（**未滤镜的 26 MP 原片**）+ `watermark.*`。相册读不懂这个容器头，只能报
+`1P / -1×-1 / 118 MB`。容器里的 `src.image` 是**没有鱼眼、也没有 LUT 的原片**——所以
+"鱼眼成片没效果"不是渲染没生效，而是**滤波后的像素从来没有写进这个文件**。
+
+对同一场景、同一风格（POP / Inst 胶片 / 0.6x）做的对照：
+
+| 时间 | 鱼眼 | 快门后立即 | 30 s 后 |
+|---|---|---|---|
+| 09:34:08 | 开 | — | 124,927,421 B（容器） |
+| 09:37:43 | 开 | 4,440,165 B（正常 18 MP JPEG） | 124,860,393 B（容器） |
+| 09:39:34 | 关 | 4,390,174 B | 4,390,174 B（不变） |
+| 09:40:55 | 开 | 4,358,587 B | 4,358,587 B（不变） |
+| 09:42:27 | 开 | 4,342,466 B | 4,342,466 B（不变） |
+
+结论：相机先写一张正常的 18 MP JPEG，**之后**才在某个分支把文件回写成 118 MB 容器；
+回写不是每次鱼眼拍摄都发生（5 次里 2 次），但一旦回写，成片就是那份"原片+滤镜表"。
+容器里的原片是 5888×4416 = 26 MP，与模块的 25 MP 解锁档一致，所以触发点大概率是
+26 MP/高像素分支，而不是鱼眼本身——鱼眼只是把拍摄带上了那条分支。
+
+### 顺带核清的静态链路（X8U 相机 7.006.352）
+
+- 鱼眼开关是 `p9/e.x0`（`key_retro_ccd_fisheye_open`），开关可用性由
+  `cg.v.i4()` 决定：`retroCamera` 模式 **且** `CameraConfig.d("com.oplus.camera.retro.fisheye.enable", false, true)`。
+  所以模块把这条 key 答 true 之后，POP 页的鱼眼按钮是**原厂 UI**，模块没有再画。
+- 拍照元数据里写 `meta_retro_ccd_fisheye_open` 的只有 `hh.z2.r(ImageData)`（实时照片/成片帧），
+  值来自 `hh.p1.A0`，而 `A0 = hh.e2.x(p1.z0)`，`e2.x` 要求 config + `ka.l0.C()` + `p1.z0`。
+- 另一处 `setRetroCcdFisheyeOpen` 在 `FilterIpuAdapter.drawFrame`，参数是
+  `IpuFilterSdk.mRetroFishEyeOpen`。实测**成片根本不进这个 IPU 单元**：
+  `logcat` 里 `is_image_mode, true` 一条都没有，`IPU_FilterProcessUnitSDK.processImage`
+  全是 `is_image_mode, false` 的预览帧。所以给 `FilterProcessParameter.setRetroCcdFisheyeOpen`
+  强制 true（本次已加，日志 `IPU still fish-eye flag false -> true`）对成片无效。
+- 真正的成片鱼眼在 `libAlgoInterface` 里：它有一套完整的 `AlgoFisheye`
+  （`fisheyeRegister/fisheyeProcess/AlgoFisheye::init`），参数名是
+  `Fish Eye Enable` 和 `Fish Eye Layer File Path`（和 `LightFlow Ratio`、
+  `Neutral CCD ProMist Lut Path` 同一张表）。这两个名字是**引擎自己按字符串比对的**，
+  相机 dex 里没有对应常量（APS SDK 在 dex 之外的容器里）。
+  已经加了按名字造 `ApsParameters$Key` 再 `setParameter` 的注入，但 X8U 的
+  `ApsParameters$Key` 构造器第 2 个参数是 `int`（类型码），当前注入还差这个类型码。
