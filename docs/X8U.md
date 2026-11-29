@@ -630,3 +630,35 @@ X8U 的库能不能打同一套补丁 —— 两个库同源：
 5. 底座 `payload/meishe_lut/fisheyelayer.rgba.bin` 已有，`libAlgoInterface` 的 `Fish Eye Layer File Path` 可用
 
 风险两条：X8U 的 `libAlgoInterface` 有字符串但未必真下发（要实测 `Fish Eye Enable` 的值），以及 X8U 的 `MsRenderHardwareBuffer` 调用链是否与 X9U 一致（决定预览与成片是否都走同一条鱼眼路径）。
+
+### 实机验证（2026-11-29）：预览直接可用，成片仍不带鱼眼
+
+库里没有鱼眼不代表要重打补丁 —— X9U 那个打好补丁的库**可以直接用在 X8U 上**，接口层面是超集：
+
+| 检查 | 结果 |
+|---|---|
+| X8U 独有、X9U 库没有的 `Ms*`/`Nv*`/`CNv*` 导出 | **0 个** |
+| X9U 多出来的 | `MsCreateRenderCoreWithOption`、`MsGetEffectFloatValue`、`MsSetFacePoints` |
+| `DT_NEEDED` | 两边一致：libEGL/libGLESv2/libz/liblog/libm/libdl/libc |
+
+所以只要 bind 一次：
+
+```
+cp module/payload/algo/libmsnativefilter.so /data/local/tmp/
+chmod 644 /data/local/tmp/msnf_x9u.so
+toybox chcon u:object_r:same_process_hal_file:s0 /data/local/tmp/msnf_x9u.so
+mount -o bind /data/local/tmp/msnf_x9u.so /odm/lib64/libmsnativefilter.so
+setprop persist.omnicam.aura.fisheye 1     # 打开鱼眼入口
+```
+
+`persist.omnicam.aura.fisheye` 生效后，POP 页滑动模式栏就出现「无 / 鱼眼 / 柔光」，选鱼眼**预览立刻是完整的圆形鱼眼**（球面畸变 + 圆的边缘暗角 + 自动切 0.6x），实机截图确认。拍照也正常。
+
+**成片仍然没有鱼眼**，与 Muse 时的现象一致。当前证据：
+
+- 拍照日志里 `PopFisheye: capture metadata carries KEY_RETRO_FILTER_FISH_EYE_ENALE = true`、`renderer fish-eye -> 1/1 contexts`、`capture tag carries mRetroFilterFishEyeEnable/mbFishEyeEnable` 都是成功的
+- 但同一行紧接着：`ccd fisheye key failed: java.lang.NoSuchMethodError: com.oplus.ocs.camera.common.util.ApsRequestTag#setParameter(RequestKey, Boolean)` —— **X8U 的 ApsRequestTag 没有这个方法**
+- 预览参数里 X8U 用的是 `retro_ccd_fisheye_open`（`IPU_BaseProcessUnitSDK.setProcessParameter`），不是 X9U 的 `Fish Eye Enable`；整个 logcat 里 `Fish Eye` 一次都没出现
+
+也就是说：X8U 的鱼眼开关是 `retro_ccd_fisheye_open` 这套，预览生效靠模块直接给美摄设值，而成片走 APS，写的却是 X9U 的 key —— X8U 的 APS 不认。下一步要么把 X8U 的 capture key 找出来写进去，要么在 `libAlgoInterface` 里补上读取。
+
+**不要再换 `libAlgoInterface.so`**：把 X9U 的 78 MB 版本 bind 上去后，相机能起、预览正常，但**快门完全不出图**（连拍两张都没有新文件）。杀掉占用进程回滚到原库后拍照立刻恢复。占用者是 `cameraserver` 和 `com.coloros.gallery3d`，回滚要先 `am force-stop` 相机、再 kill 这两个进程才 umount 得掉。
