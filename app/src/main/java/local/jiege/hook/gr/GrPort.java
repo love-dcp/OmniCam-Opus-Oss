@@ -33,6 +33,7 @@ public final class GrPort {
         if ("1".equals(Props.get(PALETTE_PROP, "0"))) {
             install("parameter dial", () -> GrParamDock.install(classLoader));
         }
+        install("scale bar", () -> GrScaleBar.install(classLoader));
         install("focal length", () -> GrFocalLength.install(classLoader));
         install("snap focus", () -> GrSnapFocus.install(classLoader));
         install("ratio guard", () -> GrRatioGuard.install(classLoader));

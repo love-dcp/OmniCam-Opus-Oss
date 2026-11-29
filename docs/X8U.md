@@ -570,3 +570,63 @@ GrEffects: set camera_gr_saturation = 8 (row 4 selected, then g); row now ...
 2. 方向与直觉相反：向左拖增大、向右拖减小（值 +4 的游标在左，-4 在右）
 
 进参数条后风格条会收起，`gr_filter_view` 消失；退出参数条即恢复。
+
+## GR 参数条的两个手感问题：量到了，但改不动
+
+实机测到的几何（`master_effect_menu_seekbar`，条宽 864，x=108，高 240，`dir=ltr`）：
+
+```
+state=2  scaleWidth=4  scaleMargin=18/75
+collapsedScale      = 168..384   ← 刻度只画这一段（屏幕 276..492）
+collapsedTouch      = 120..432   ← 手指只在这段里算数（屏幕 228..540）
+collapsedMargin=36  collapsedWidth=240  collapsedScaleMarginStart=10
+```
+
+所以「拖不动」是因为**能用手指的部分只有屏幕 228–540 的 312 px**，落在中间或右侧完全不响应；「方向反」是因为这段的映射是左增右减。
+
+试过的改法（都不成立，记在这里省得再试）：
+
+| 改动 | 结果 |
+|---|---|
+| `HSScaleBar.setUiState(1)` 强制展开 | 无变化，`state` 仍是 2，几何四个值一字不变 |
+| hook `getCollapsedScaleStartX/EndX`、`getCollapsedTouchStartX/EndX` 返回全宽 | 日志里读到 `collapsedTouch=0..864`，但**刻度和触摸都没变** —— 这四个 getter 只是给外部读的，`onDraw`/`onTouchEvent` 直接读字段 |
+| 在条上点按（x=250/350/450/530） | 值一律不变（`-4`），只有**滑动**才生效 |
+
+结论：这条是原厂 `HSScaleBar` 的折叠态，几何与方向都由内部字段算出，Java 层改 getter 影响不到它。要真正修，只有两条路：
+
+1. **手势代理**：在 GR 页接管参数条区域的拖动，按屏幕 x 算档位，交给相机自己的 `ScaleBarListener`（`HSScaleBar$e` 的 int 回调）—— 视觉仍由原厂条画，方向与范围都由我们定。注意这条回调会反向触发行模型更新，必须有防抖，否则会像 Muse 的盘那样自我触发成百上千次
+2. **移除折叠态**：反汇编 `getCollapsed*` 的调用方，找到让它以折叠态构建的那个开关（`setUiState` 的合法值里有 1 和 3，2 是默认），在构建时改成展开
+
+两条都没做。当前代码里 `GrScaleBar` 只是探针（`persist.omnicam.grbar.mode` 默认 0，不动任何几何），保留是因为上面那张表的测量值以后还用得上。
+
+## POP 鱼眼：能实现，缺的不是固件源码
+
+Muse 当时的结论是「X8U 缺 `CNvFishEyeEdgeBlur`、缺 `fisheye_case`，所以做不了」。2026-11-29 在 7.006.352 上重新核实，四条里三条不成立：
+
+| 环节 | X8U 现状 | 判定 |
+|---|---|---|
+| 相机 UI 与请求 | APK 里有 `setRetroFishEyeOpen`（`AbstractFilterSdk` / `IpuFilterSdk`）、`FishEyeTexturePreview`、`mbRetroFishEyeOpen`、`onRetroFishEyeOpenChanged`、`meta_retro_ccd_fisheye_open`，资源有 `ic_mode_fisheye`、`zoom_seek_bar_fisheye_normal/circle`、`camera_fish_eye_mode_default_value` | **齐** |
+| 算法下发票据 | `/odm/lib64/libAlgoInterface.so` 里有 `Fish Eye Enable`、`Fish Eye Layer File Path` | **齐** |
+| 决策配置 | `camera_unit_config` 已被模块以明文副本接管；**X9U 那份也没有 `fisheye_case`** —— 鱼眼不走独立 usecase，复用 `retro_camera_case` | **不缺** |
+| 渲染库 | `/odm/lib64/libmsnativefilter.so` 里 `fishEye` 0 处，确实没有鱼眼着色器 | **缺，可补** |
+
+关键否定：**X9U 原库同样没有 `CNvFishEyeEdgeBlur`**。Opus 在 X9U 上的鱼眼不是靠这个符号，而是 `tools/patch_msnativefilter.py` 往库里注入自研算法（`tools/algo/fisheye_glsl.py` 的 GL 着色器 + `fisheye_qsb.py` 的 18 份 QSB，加 `fisheye_base.S` 的汇编钩子读 `Fish Eye Layer File Path`、上传底座纹理）。所以「缺新固件的鱼眼源码」这个前提本身不成立。
+
+X8U 的库能不能打同一套补丁 —— 两个库同源：
+
+| | X9U 原库 | X8U 库 |
+|---|---|---|
+| 大小 | 7,989,184 | 7,994,192 |
+| `#version`（GLSL 文本） | 4 处 @ `0x8c68e`/`0x8de15`/`0x8e647`/`0x8e655` | 4 处 @ `0x8c6ce`/`0x8de64`/`0x8e696`/`0x8e6a4` |
+| zlib 块（QSB） | 605 | 595 |
+| `CNvCompoundLut` / `ParamSet` / `RenderEffectYuvGps` / `GetCompundLutGraphicsPilelineUbo` / `CNvComputeRenderer` / `MsRenderHardwareBuffer` / `CNvSurfaceBlur` | 136/223/9/4/50/3/10 | 120/164/5/4/44/3/8 |
+
+框架一模一样，偏移只差 0x40–0x50。**能做**，缺的是「给 X8U 的库重做一份补丁」，不是固件源码。要做的事：
+
+1. `tools/refs.py` 加 PJK110 基线（库已拉到 `work/fisheye/libmsnativefilter_pkj110.so`，md5 `05e48c47…`，与设备 `/odm` 一致）
+2. 重定位 18 个 QSB blob（按 zlib 头 + 解压后 `#version` 扫描），以及 `YUV_GPS` / `CALC_COORDS` / `EDGE_BLEND` 三个文本 blob
+3. 重定位 `fisheye_base.S` / `soft_focus.S` 里的绝对地址与 `SOFT_SITES` 机器码断言
+4. `post-mount.sh` 的 PKJ110 分支：现在主动 `detach_if_bound` 掉这个库（防 X9U 库污染），要改成绑新补丁库
+5. 底座 `payload/meishe_lut/fisheyelayer.rgba.bin` 已有，`libAlgoInterface` 的 `Fish Eye Layer File Path` 可用
+
+风险两条：X8U 的 `libAlgoInterface` 有字符串但未必真下发（要实测 `Fish Eye Enable` 的值），以及 X8U 的 `MsRenderHardwareBuffer` 调用链是否与 X9U 一致（决定预览与成片是否都走同一条鱼眼路径）。
