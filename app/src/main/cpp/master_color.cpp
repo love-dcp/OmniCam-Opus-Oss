@@ -552,6 +552,20 @@ const char *masterColorRemapPath(const char *path, char *buf, size_t n) {
     if (std::string_view(rest, size_t(slash - rest)).find(".tmp") != std::string_view::npos) return nullptr;
     const char *name = slash + 1;
     if (!std::strcmp(name, "LMTLut0") || !std::strcmp(name, "key.bin") || std::strstr(name, ".tmp")) return nullptr;
+    // The X10 BasicTone backend (bound on PKJ110 for the palette) opens the baked table as
+    // LMTPhotoLut0..3 where the X9/X8 builds ask for LMTLut0..5. Without this the request fell
+    // through to the stock tree, which either failed outright (null path inside readLMTLut ->
+    // SIGSEGV) or served the un-graded grid (capture keeps the stock tone). Serve the baked file.
+    if (!std::strncmp(name, "LMTPhotoLut", 11) && name[11] >= '0' && name[11] <= '9' && name[12] == 0) {
+        char baked[512];
+        std::snprintf(baked, sizeof(baked), "%.*sLMTLut%c", int(name - path), path, name[11]);
+        if (existsRaw(baked)) {
+            std::snprintf(buf, n, "%s", baked);
+        } else {
+            std::snprintf(buf, n, "%.*sLMTLut0", int(name - path), path);
+        }
+        return buf;
+    }
     if (!std::strncmp(name, "LMTLut", 6) && name[6] >= '1' && name[6] <= '9' && name[7] == 0) {
         if (existsRaw(path)) return nullptr;  // blend mode: the six tables are all baked
         std::snprintf(buf, n, "%.*sLMTLut0", int(name - path), path);

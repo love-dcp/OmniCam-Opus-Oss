@@ -106,6 +106,12 @@ public final class ModuleSettings {
     /**
      * Photo in-sensor zoom: put the HAL's EnableInsensorZoom session parameters into still capture
      * sessions, so 2x-3x is read from the cropped sensor instead of upscaled. Ported from Muse r580.
+     *
+     * <p>X9 Ultra only. Muse shipped the same code on X8U (PKJ110) with this switch off by default
+     * and recorded why: the request tags and the session parameters both reached the camera, and a
+     * 2.5x still was still read from the full sensor, so the gate sits inside the HAL. On the
+     * current X8U camera build the session parameters additionally make every shutter press crash
+     * the camera in {@code ApsTotalResult.getMetaValue}. See {@code PhotoIzoom.layer()}.
      */
     public static final String PHOTO_IZOOM = "photo_izoom";
 
@@ -294,8 +300,11 @@ public final class ModuleSettings {
             case QUICK_EV_RULER:
             case LOG_LUT:
             case OPEN_GATE:
-            case PHOTO_IZOOM:
                 return true;
+            case PHOTO_IZOOM:
+                // X9 Ultra only: on PKJ110 the readout never moved and the session channel now
+                // crashes every shutter press.
+                return !DeviceProfile.isPkj110();
             default:
                 throw new IllegalArgumentException("Unknown setting " + key);
         }

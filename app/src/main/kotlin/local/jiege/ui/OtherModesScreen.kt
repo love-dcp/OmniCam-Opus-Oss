@@ -11,6 +11,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -19,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.unit.dp
+import local.jiege.hook.common.DeviceProfile
 import local.jiege.settings.ModuleSettings
 
 private val XPAN_CLEAN_OPTIONS = listOf(
@@ -46,6 +48,18 @@ internal fun OtherModesScreen(
     ) {
         item(key = "photo") {
             var natural by remember { mutableStateOf(store.get(ModuleSettings.NATURAL_MODE)) }
+            // PKJ110 (Find X8 Ultra) never got a working in-sensor zoom: Muse measured both
+            // channels arriving with a 2.5x still read from the full sensor, and on the current
+            // camera build the session parameters take the whole app down on every shutter. The
+            // row stays visible so the reason is on screen, but it cannot be switched on.
+            val izoomAvailable = remember { !DeviceProfile.isPkj110() }
+            if (!izoomAvailable) {
+                LaunchedEffect(Unit) {
+                    if (store.get(ModuleSettings.PHOTO_IZOOM)) {
+                        store.set(ModuleSettings.PHOTO_IZOOM, false)
+                    }
+                }
+            }
             UiGroup(title = "拍照") {
                 CouiSettingSwitch(
                     store = store,
@@ -58,7 +72,12 @@ internal fun OtherModesScreen(
                     store = store,
                     key = ModuleSettings.PHOTO_IZOOM,
                     title = "拍照 ISZ 传感器内变焦",
-                    summary = "2×-3× 改由传感器裁切读出，不再整体放大",
+                    summary = if (izoomAvailable) {
+                        "2×-3× 改由传感器裁切读出，不再整体放大"
+                    } else {
+                        "本机不可用：传感器读出口径不变，开启后拍照会闪退（仅 X9 Ultra 支持）"
+                    },
+                    enabled = izoomAvailable,
                 )
                 UiDivider()
                 CouiSettingSwitch(

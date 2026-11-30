@@ -12,7 +12,7 @@ import org.json.JSONObject;
  * Shared by the settings UI and the hooks, so it only uses org.json.
  */
 public final class ModelPresets {
-    public static final String DEFAULT_ID = "oppo_find_x10_ultra";
+    public static final String DEFAULT_ID = "oppo_find_x8_ultra";
     private static final String CUSTOM_PREFIX = "custom_";
 
     public static final class Preset {
@@ -28,7 +28,8 @@ public final class ModelPresets {
     }
 
     private static final Preset[] BUILTIN = {
-        new Preset(DEFAULT_ID, "OPPO Find X10 Ultra", true),
+        new Preset(DEFAULT_ID, "Find X8 Ultra", true),
+        new Preset("oppo_find_x10_ultra", "OPPO Find X10 Ultra", true),
         new Preset("hasselblad_x2d_100c", "Hasselblad X2D 100C", true),
     };
 

@@ -79,13 +79,19 @@ public final class Diagnostics {
     }
 
     static void record(String level, String line) {
-        String stamp = new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.ROOT).format(new Date());
+        // The stamp is built on every line and several hooks log from the frame path, so the
+        // formatter is created once per thread instead of once per line (SimpleDateFormat is not
+        // thread-safe, a ThreadLocal is the cheapest way to keep both).
+        String stamp = STAMP.get().format(new Date());
         synchronized (lock) {
             if ("E".equals(level)) errors++;
             lines.addLast(stamp + " " + Process.myPid() + " " + level + " " + line);
             while (lines.size() > MAX_LINES) lines.removeFirst();
         }
     }
+
+    private static final ThreadLocal<SimpleDateFormat> STAMP =
+        ThreadLocal.withInitial(() -> new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.ROOT));
 
     private static boolean fromModule() {
         Application app = currentApplication();

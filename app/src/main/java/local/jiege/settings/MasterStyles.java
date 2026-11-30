@@ -15,8 +15,12 @@ public final class MasterStyles {
         new AdobeSigmaStyle(), new AdobeOmStyle(), new AdobeSonyStyle(), new AdobeNikonStyle(),
     };
 
-    /** What master_look holds before the user chooses, and for a stored value that names no style. */
-    public static final MasterStyle DEFAULT = ALL[2];
+    /**
+     * What master_look holds before the user chooses, and for a stored value that names no style.
+     * The stock look keeps the phone's own master LMT: the baked HNCS tables are tuned for the
+     * X9 Ultra sensor and darken X8 Ultra captures (2026-11-30 bisection, gr_basictone hook).
+     */
+    public static final MasterStyle DEFAULT = ALL[0];
 
     private MasterStyles() {}
 

@@ -16,6 +16,8 @@
 #include <link.h>
 #include <mutex>
 #include <string>
+#include <sys/system_properties.h>
+#include <unistd.h>
 #include <unordered_map>
 
 #include "native_hooks.h"
@@ -211,11 +213,47 @@ uintptr_t processCore(void *object, void *input, void *output, void *parameters,
     return result;
 }
 
+// Is the X10 palette backend the one loaded? post-fs-data.sh / post-mount.sh set this property on
+// PKJ110, where the stock library has no palette at all (see module/post-mount.sh). It is absent on
+// PMA110, so the X9U profile keeps its own behaviour.
+bool paletteBackendActive() {
+    static int cached = -1;
+    if (cached < 0) {
+        char value[PROP_VALUE_MAX] = {0};
+        cached = (__system_property_get("persist.omnicam.palettebt", value) > 0 && value[0] == '1') ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+// The X10 backend opens LMTPhotoLut0..3 in the directory the LMT swap points at, while the baker
+// writes LMTLut0..5. master_color.cpp remaps those names as well; publishing a hard link here
+// (same inode, no extra space) keeps the loader working even when the path hook is not in the
+// chain, which is the difference between a graded capture and a fault inside readLMTLut.
+void publishX10LmtNames(const std::string &dir) {
+    if (dir.empty()) return;
+    for (int i = 0; i < 4; ++i) {
+        std::string from = dir + "/LMTLut" + std::to_string(i);
+        std::string to = dir + "/LMTPhotoLut" + std::to_string(i);
+        if (::access(to.c_str(), F_OK) == 0) continue;
+        if (::access(from.c_str(), R_OK) != 0) continue;
+        ::link(from.c_str(), to.c_str());
+    }
+}
+
 // Points the object's LMT directory at the tree of the profile this frame belongs to. +0x008 is a
 // 256-byte path buffer and +0xeb0 a cache key the vendor never compares against the path, so the key
 // is invalidated to force a reload. Both offsets are the same on the X9 and X8 builds (same class).
 void applyProfilePath(void *object) {
     if (activeProfile == kUnknown) return;
+    // Master captures on the X10 palette backend need the baked tables published under the names
+    // that backend opens before the directory is handed over (see publishX10LmtNames).
+    if (activeProfile == kMaster && paletteBackendActive()) {
+        static std::string published;
+        if (published != activeMasterDir) {
+            publishX10LmtNames(activeMasterDir);
+            published = activeMasterDir;
+        }
+    }
     char *lmtPath = static_cast<char *>(object) + 0x008;
     const char *desired = activeProfile == kGr ? kGrLmtPath
                         : activeProfile == kMaster ? activeMasterDir.c_str() : kHostLmtPath;

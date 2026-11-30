@@ -132,7 +132,7 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
             // Without the module's /odm files the native hooks would feed the stock libraries the
             // ported POP settings and LUTs, so the guard decides first.
             if (!UnmountedGuard.filesMounted()) {
-                Symbols.install("camera", classLoader, param.appInfo.sourceDir, param.appInfo.dataDir);
+                Log.guard("Symbols", "symbols", () -> Symbols.install("camera", classLoader, param.appInfo.sourceDir, param.appInfo.dataDir));
                 UnmountedGuard.installCamera(classLoader);
                 return;
             }
@@ -145,46 +145,47 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
             // LSPosed calls native_init when this library is loaded; it must be registered before
             // the camera loads libAlgoInterface / libBasicTone*, so it goes before the features.
             System.loadLibrary("jiege_native");
-            CaptureDumps.installCamera();
+            Log.guard("CaptureDumps", "capture dumps", () -> CaptureDumps.installCamera());
             Symbols.install("camera", classLoader, param.appInfo.sourceDir, param.appInfo.dataDir);
-            ViewfinderHdr.installCamera();
-            ProFocusPeaking.installCamera(classLoader);
-            PopPort.installCamera(classLoader, CAMERA.equals(param.processName));
+            Log.guard("ViewfinderHdr", "viewfinder hdr", () -> ViewfinderHdr.installCamera());
+            Log.guard("ProFocusPeaking", "pro focus peaking", () -> ProFocusPeaking.installCamera(classLoader));
+            Log.guard("PopPort", "POP port", () -> PopPort.installCamera(classLoader, CAMERA.equals(param.processName)));
             Log.guard("FilmFrame", "instant film frame", () -> FilmFrame.install(classLoader, "/data/user/0/com.oplus.camera/files/jiege/more_series"));
             Log.guard("PhocusWatermark", "phocus watermark", () -> local.jiege.hook.watermark.PhocusWatermark.installCamera(
                     classLoader, local.jiege.hook.watermark.PhocusEngine.CAMERA_ASSET_DIR));
-            FilterGroupInjector.installCamera(classLoader);
+            Log.guard("FilterGroupInjector", "filter group injector", () -> FilterGroupInjector.installCamera(classLoader));
             Log.guard("X10FilterPort", "X10 filters", () -> X10FilterPort.installCamera(classLoader));
             Log.guard("LeicaWatermark", "leica watermark", () -> local.jiege.hook.watermark.LeicaWatermark.installCamera(
                     classLoader, local.jiege.hook.watermark.LeicaEngine.CAMERA_ASSET_DIR));
             Log.guard("FilterCards", "filter cards", () -> FilterCards.installCamera(classLoader));
-            FilterLabels.installCamera(classLoader);
+            Log.guard("FilterLabels", "filter labels", () -> FilterLabels.installCamera(classLoader));
             // X8U: three feature keys the platform answers false, which is what keeps 哈苏超清 out
             // of the mode grid and the palette panel out of every mode. Both answers are made at
             // CameraConfig, the only place this build reads them (docs/X8U.md).
             if (!x9u) {
-                PaletteFeatureSwitch.installCamera(classLoader);
-                HighPixelSupport.installCamera(classLoader);
+                Log.guard("PaletteFeatureSwitch", "palette feature switch", () -> PaletteFeatureSwitch.installCamera(classLoader));
+                Log.guard("HighPixelSupport", "high pixel support", () -> HighPixelSupport.installCamera(classLoader));
+                Log.guard("MasterPalette", "master palette", () -> local.jiege.hook.master.MasterPalette.installCamera(classLoader, Symbols.get()));
             }
             Log.guard("HighPixelEffects", "high pixel filters", () -> HighPixelEffects.installCamera(classLoader));
             if (x9u) TiltShiftCapture.installCamera(classLoader);
-            SeamlessBlurGuard.installCamera(classLoader);
+            Log.guard("SeamlessBlurGuard", "seamless blur guard", () -> SeamlessBlurGuard.installCamera(classLoader));
             // The shutter's own 648 MB free-RAM floor, which this build sits under most of the
             // time (the swap file alone holds 8 GB of the 12 GB). Ported from Muse r580.
-            MemoryGate.installCamera(classLoader);
-            KeyLaunchMode.installCamera(classLoader);
+            Log.guard("MemoryGate", "memory gate", () -> MemoryGate.installCamera(classLoader));
+            Log.guard("KeyLaunchMode", "key launch mode", () -> KeyLaunchMode.installCamera(classLoader));
             Log.guard("CameraLog", "camera log mirror", () -> CameraLogMirror.install(classLoader));
-            MasterFilterCompletion.installCamera(classLoader);
-            LegacyFilterPanel.installCamera(classLoader);
+            Log.guard("MasterFilterCompletion", "master filter completion", () -> MasterFilterCompletion.installCamera(classLoader));
+            Log.guard("LegacyFilterPanel", "legacy filter panel", () -> LegacyFilterPanel.installCamera(classLoader));
             Log.guard("GrPort", "Ricoh GR port", () -> GrPort.installCamera(classLoader));
-            WatermarkHooks.installCamera(classLoader);
+            Log.guard("WatermarkHooks", "watermark hooks", () -> WatermarkHooks.installCamera(classLoader));
             Log.guard("MasterColor", "master colour", () -> MasterColor.installCamera(classLoader));
-            ShutterSound.installCamera(classLoader);
-            ShutterSoundChoice.installCamera(classLoader);
-            local.jiege.hook.shutter.ShutterCount.installCamera();
-            ModeStateSplit.installCamera(classLoader);
-            ProParamsSplit.installCamera(classLoader);
-            VideoFilterHighSpec.installCamera(classLoader);
+            Log.guard("ShutterSound", "shutter sound", () -> ShutterSound.installCamera(classLoader));
+            Log.guard("ShutterSound", "shutter sound choice", () -> ShutterSoundChoice.installCamera(classLoader));
+            Log.guard("ShutterCount", "shutter count", () -> local.jiege.hook.shutter.ShutterCount.installCamera());
+            Log.guard("ModeStateSplit", "mode state split", () -> ModeStateSplit.installCamera(classLoader));
+            Log.guard("ProParamsSplit", "pro params split", () -> ProParamsSplit.installCamera(classLoader));
+            Log.guard("VideoFilterHighSpec", "video filter high spec", () -> VideoFilterHighSpec.installCamera(classLoader));
             if (x9u) {
                 OpenGateFps.installCamera(classLoader);
                 OpenGateLenses.installCamera(classLoader);
@@ -196,15 +197,15 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
                 // Log LUT panel: the presenter's three gates all answer 0 on this build.
                 Log.guard("LogLut", "log lut", () -> LogLut.installCamera(classLoader));
             }
-            NaturalMode.installCamera(classLoader);
-            Unlock25mp.installCamera(classLoader);
+            Log.guard("NaturalMode", "natural mode", () -> NaturalMode.installCamera(classLoader));
+            Log.guard("Unlock25mp", "unlock 25mp", () -> Unlock25mp.installCamera(classLoader));
             // Photo in-sensor zoom: the session parameter the app never sets (ported from Muse r580).
             Log.guard("PhotoIzoom", "photo in-sensor zoom", () -> PhotoIzoom.installCamera(classLoader));
             if (x9u) HighPixel200mFace.installCamera(classLoader);
-            ModelSpoof.installCamera(classLoader);
-            XpanLivePhoto.installCamera(classLoader);
-            XpanViewfinderClean.installCamera(classLoader);
-            VideoWatermarkGuard.installCamera(classLoader);
+            Log.guard("ModelSpoof", "model spoof", () -> ModelSpoof.installCamera(classLoader));
+            Log.guard("XpanLivePhoto", "xpan live photo", () -> XpanLivePhoto.installCamera(classLoader));
+            Log.guard("XpanViewfinderClean", "xpan viewfinder clean", () -> XpanViewfinderClean.installCamera(classLoader));
+            Log.guard("VideoWatermarkGuard", "video watermark guard", () -> VideoWatermarkGuard.installCamera(classLoader));
             Log.guard("SoftLight", "physical soft light", () -> SoftLight.installCamera(classLoader));
             // The LUT slots live on the X9 BasicTone backend's class layout (+0xd48 / +0xd50 /
             // +0xd58) and are composed into the stock merge; X8U keeps its own backend, so nothing
@@ -214,9 +215,10 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
                 Log.guard("ModuleEffects", "module effect values", () -> ModuleEffects.installCamera(classLoader));
                 Log.guard("MasterContrast", "master contrast", () -> MasterContrast.installCamera(classLoader));
             }
-            AiComposition.installCamera(classLoader);
-            CompositionEntryColumn.installCamera(classLoader);
-            QuickRuler.installCamera(classLoader);
+            Log.guard("AiComposition", "ai composition", () -> AiComposition.installCamera(classLoader));
+            Log.guard("CompositionEntryColumn", "composition entry column", () -> CompositionEntryColumn.installCamera(classLoader));
+            Log.guard("PortraitZoom", "portrait 1x", () -> local.jiege.hook.portrait.PortraitZoom.installCamera(classLoader));
+            Log.guard("QuickRuler", "quick ruler", () -> QuickRuler.installCamera(classLoader));
         }
     }
 }

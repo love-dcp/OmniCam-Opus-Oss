@@ -79,7 +79,7 @@ internal class InjectionState(
             val lsposed = MasterFilters.visibleToCamera(context)
             checks += Check("LSPosed", lsposed, if (lsposed) "已激活" else "未激活，请在 LSPosed 勾选相机、相册与系统框架")
             val mounted = moduleMounted()
-            checks += Check("KSU 模块", mounted, if (mounted) "相机库已挂载" else "未挂载，请确认模块已启用并重启手机")
+            checks += Check("KSU 模块", mounted, if (mounted) "模块已挂载" else "未挂载，请确认模块已启用并重启手机")
             val updated = runCatching { context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime }.getOrDefault(0L)
             // A process still running hooks from the previous module APK only needs a restart.
             var stale = 0
@@ -120,9 +120,23 @@ internal class InjectionState(
             return InjectionState(checks, health, shutters, shuttersToday, stale == 2)
         }
 
-        /** The module's camera libraries are bind-mounted over /odm, so they sit on another device. */
-        private fun moduleMounted(): Boolean = try {
-            Os.stat("/odm/lib64/libAlgoInterface.so").st_dev != Os.stat("/odm/lib64").st_dev
+        /**
+         * Whether the KernelSU module is actually mounted.
+         *
+         * <p>Two probes, because the two profiles mount different things. Both bind the camera
+         * config files out of the module directory, and on PMA110 the engine library is bound over
+         * /odm/lib64/libAlgoInterface.so as well. PKJ110 deliberately keeps the stock X8U engine
+         * library (post-mount.sh: "X8U keeps its stock algo libraries"), so probing that library
+         * alone reported "未挂载" on a perfectly mounted X8U - measured 2026-11-29, with all three
+         * /odm/etc/camera/config files bound and the camera hooks live.
+         */
+        private fun moduleMounted(): Boolean =
+            bound("/odm/etc/camera/config/camera_unit_config", "/odm/etc/camera/config")
+                || bound("/odm/lib64/libAlgoInterface.so", "/odm/lib64")
+
+        /** A bind mount from the module directory lives on a different device than its parent. */
+        private fun bound(path: String, parent: String): Boolean = try {
+            Os.stat(path).st_dev != Os.stat(parent).st_dev
         } catch (_: Exception) {
             false
         }
