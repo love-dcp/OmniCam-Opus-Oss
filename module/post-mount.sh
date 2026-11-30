@@ -11,15 +11,17 @@
 #                            libAlgoInterface.so (POP capture / palette nodes), libmsnativefilter.so
 #                            (fisheye, soft focus, light flow), the BasicTone router and its two
 #                            X9/X10 backends.
-#   PKJ110 (Find X8 Ultra) - keeps X8U's stock algorithm libraries and stock BasicTone backend.
-#                            X8U's libAlgoInterface.so / libmsnativefilter.so are different builds
-#                            with different internal offsets, so the X9U patches cannot be bound
-#                            there, and X8U's stock libBasicTonePhoto.so carries no palette code at
-#                            all -- binding the X10 backend over it fixes the gallery palette but
-#                            breaks master-colour captures (measured on PKJ110: meanSat 0.6011
-#                            with the X10 backend against 0.0647 stock). Master colour is the
-#                            headline feature, so the stock backend wins by default; set
-#                            persist.omnicam.palettebt=1 for the palette trade-off.
+#   PKJ110 (Find X8 Ultra) - keeps X8U's stock algorithm libraries, and swaps only the BasicTone
+#                            backend: X8U's libAlgoInterface.so / libmsnativefilter.so are different
+#                            builds with different internal offsets, so the X9U patches cannot be
+#                            bound there. X8U's stock libBasicTonePhoto.so carries no palette code
+#                            at all -- the capture keeps iPaletteFlag = 0 and the 影调/饱和度 panel
+#                            never reaches the JPEG -- so the X10 backend is bound by default
+#                            (post-fs-data.sh seeds persist.omnicam.palettebt=1 on a fresh
+#                            install). Measured trade-off on PKJ110: master-colour captures keep
+#                            meanSat 0.6011 with the X10 backend against 0.0647 stock, i.e. the
+#                            master look does not bake in. Set persist.omnicam.palettebt=0 and
+#                            re-run apply-now.sh to go back to the stock backend.
 set -eu
 MODDIR=${0%/*}
 LOG=$MODDIR/mount.log
@@ -125,10 +127,11 @@ else
     detach_if_bound /odm/lib64/libAlgoInterface.so
     detach_if_bound /odm/lib64/libmsnativefilter.so
 
-    # Runtime palette-backend switch. X8U stock libBasicTonePhoto.so has no palette code, so the
-    # gallery colour styles render in preview and come back uncoloured; X10's backend has the
-    # palette but renames loadLut(CamMode) -> loadLut(CamMode, const char*, bool), which breaks
-    # the master-colour hook, and makes master captures ignore the look. Prop is kept short on
+    # Palette-backend switch, on by default. X8U stock libBasicTonePhoto.so has no palette code,
+    # so the 影调/饱和度 panel renders in preview and the JPEG comes back uncoloured; X10's
+    # backend carries BasicTonePaletteProcessNext, which is what bakes the palette in. Its
+    # loadLut(CamMode, const char*, bool) is already handled by the gr_basictone hook, but master
+    # captures still do not take the look on this backend (see the header). Prop is kept short on
     # purpose (PROP_NAME_MAX is 32 including the NUL).
     if [ "$(getprop_safe persist.omnicam.palettebt)" = "1" ] \
         && [ -f "$PAYLOAD_LIB/libBasicTonePhotoX10.so" ]; then
@@ -146,6 +149,15 @@ fi
 # manager and KernelSU drops it when the app is reset. The gallery needs these libraries like the
 # camera does, and the config binds under /odm/etc are visible to every app anyway, so /odm/lib64
 # stays out of the list.
+#
+# NEVER detach /odm/lib64 as a whole here either (umount /odm/lib64, or a loop over it). mountify
+# builds ONE overlay per partition directory out of *all* modules at once, so "unmount /odm/lib64"
+# is "unmount everybody's" - it took OPlusHapticsEnhancer (欧加真马达振动增强) down in OmniCam Muse
+# until r155: its patched liboplusvibratoreffect.so lives only in that overlay, the module's own
+# status page then reported 挂载失败, and because metamount.sh unmounts its tmpfs workspace at the
+# end of its run the overlay could not be rebuilt until the next boot. Everything this module
+# needs to undo is done per file (detach_if_bound) instead. See docs/HAPTICS_CONFLICT.md in the
+# Muse tree.
 /data/adb/ksud umount remove /odm/lib64 > /dev/null 2>&1 || true
 
 # OpenGate UI layer, only when post-fs-data.sh inserted its sensor-mode rows (merged/og_ready).
@@ -157,5 +169,49 @@ if [ "$PROFILE" = PMA110 ] && [ -f "/data/adb/omnicam_opus/merged/og_ready" ]; t
     chcon u:object_r:vendor_file:s0 "$SOURCE"
     mount --bind "$SOURCE" /odm/lib64/camera.oemlayer.uilayer.so
 fi
+
+# ---------------------------------------------------------------------------------------------
+# Put back what other modules need under /odm/lib64.
+#
+# This module no longer has a system/odm/lib64 subtree (its two BasicTone backends live in
+# payload/lib64 and are bound one at a time), so it never shadows a stock name and never needs to
+# clear that directory. What remains is the opposite risk: if mountify's merged overlay did not
+# run, or was lost, third-party libraries are missing outright. Put them back by hand - a per-file
+# bind is exactly what the overlay would have produced and survives anything this module does.
+restore_foreign_lib64() {
+    for SYSDIR in /data/adb/modules/*/system/odm/lib64; do
+        [ -d "$SYSDIR" ] || continue
+        OTHER=${SYSDIR%/system/odm/lib64}
+        [ "$OTHER" = "$MODDIR" ] && continue
+        if [ -f "$OTHER/disable" ] || [ -f "$OTHER/remove" ]; then
+            log "foreign lib64 skipped (module disabled): ${OTHER##*/}"
+            continue
+        fi
+        for SRC in "$SYSDIR"/*; do
+            [ -f "$SRC" ] || continue
+            NAME=${SRC##*/}
+            TARGET=/odm/lib64/$NAME
+            [ -f "$TARGET" ] || continue
+            LIVE_MD5=$(md5sum "$TARGET" 2>/dev/null | cut -d' ' -f1)
+            SRC_MD5=$(md5sum "$SRC" 2>/dev/null | cut -d' ' -f1)
+            if [ -n "$LIVE_MD5" ] && [ "$LIVE_MD5" = "$SRC_MD5" ]; then
+                log "foreign lib64 already active: $NAME (${OTHER##*/})"
+                continue
+            fi
+            chown root:root "$SRC"
+            chmod 0644 "$SRC"
+            # Mirror the label of the stock file being replaced: that context is the one the HAL
+            # opening it is known to accept.
+            chcon --reference="$TARGET" "$SRC" 2>>"$LOG" \
+                || chcon u:object_r:vendor_file:s0 "$SRC" 2>>"$LOG" || true
+            if mount --bind "$SRC" "$TARGET" >>"$LOG" 2>&1; then
+                log "foreign lib64 restored: $TARGET (${OTHER##*/})"
+            else
+                log "foreign lib64 bind FAIL: $TARGET (${OTHER##*/})"
+            fi
+        done
+    done
+}
+restore_foreign_lib64
 
 log "end profile=$PROFILE"

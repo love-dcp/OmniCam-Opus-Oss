@@ -6,6 +6,16 @@
 # another packer on Windows carries 0666 and post-fs-data.sh would then be skipped silently.
 chmod 0755 "$MODPATH"/*.sh 2>/dev/null || true
 
+# A flash over an already installed module is an UPDATE, and uninstall.sh must then keep the
+# settings app (its prefs, its user settings and the LSPosed registration). The manager runs
+# uninstall.sh for updates too, so the two cases are told apart by this marker: it is written
+# here, cleared by the new module's service.sh after the first boot, and a later uninstall.sh
+# without it is a genuine removal and does the full cleanup.
+if [ -d /data/adb/modules/ricoh_pop_x9u ]; then
+    : > /data/adb/.omnicam_opus_update 2>/dev/null
+    ui_print "- In-place update detected: uninstall.sh will keep the settings app"
+fi
+
 PACKAGE=local.jiege.camera
 APK=$(ls "$MODPATH"/omnicam-muse-*.apk 2>/dev/null | head -n 1)
 STAGED=/data/local/tmp/omnicam-muse-module.apk

@@ -189,6 +189,20 @@ else
 fi
 log "begin profile=$PROFILE config=$CONFIG_SRC"
 
+# [PKJ110] Palette backend on by default.
+#
+# The X8U stock libBasicTonePhoto.so has no palette implementation at all: the camera still tags
+# the capture with aps_algo_color_palette and BasicToneProcessNext still receives the request,
+# but the capture pass comes back with iPaletteFlag = 0 and the JPEG keeps the stock tone. Only
+# the X10 backend (payload/lib64/libBasicTonePhotoX10.so, the same library OmniCam Muse's X8U
+# port ships) carries BasicTonePaletteProcessNext, which is what makes the 影调/饱和度 panel bake
+# into the file. post-mount.sh does the bind; this only makes sure the switch exists on a fresh
+# install, and never touches a value the user has set (0 keeps it off).
+if [ "$PROFILE" = PKJ110 ] && [ -z "$(getprop_safe persist.omnicam.palettebt)" ]; then
+    setprop persist.omnicam.palettebt 1 2>/dev/null \
+        && log "PKJ110: palettebt defaulted to 1 (X10 palette backend)"
+fi
+
 # Release our configuration and resource binds before rebuilding their sources.
 # Hybrid Mount and post-mount.sh manage the separate /odm/lib64 mount tree.
 for TARGET in $(awk -v root="${MODDIR#/data}/" 'index($4, root) == 1 && index($5, "/odm/etc/") == 1 { print $1, $5 }' /proc/self/mountinfo | sort -rn | cut -d ' ' -f2); do
@@ -257,8 +271,23 @@ bind_merged_dir /odm/etc/camera/filters_lut "$MODDIR/payload/filters_lut" "$MERG
 BT_EXTRA=$MERGED_ROOT/basictone_extra
 rm -rf "$BT_EXTRA"
 mkdir -p "$BT_EXTRA/setting_Retro"
+# [PKJ110] setting_Retro/ is the master ("大师") tone recipe, and X8U ships its own:
+#   stock  [switch] LMT=1 SC=1 CWCM=1 ODT=1 Vig=1 Merge=1   LMTLutNum=6  Vig Str=2.0
+#   X9U/V4 [switch] LMT=0 SC=1 CWCM=1 ODT=0 Vig=1 Merge=0   LMTLutNum=4  Vig Str=1.0
+# The X9U copy switches the LMT and ODT stages off, and the master still is exactly where that
+# shows: same frame, master page, dial 0/0 -- X8U's own recipe gives L=65.9 S=54.3, the photo
+# page gives L=96.2 S=132.4. A desaturated, darker still is what "LMT=0 ODT=0" looks like.
+# The preview never reads this file (its table comes from CombineLutHelper), which is why only
+# the saved frame drifted. Default: leave X8U's own file in place; persist.omnicam.retroini=1
+# brings the X9U copy back for an A/B.
 if [ -d "$MODDIR/payload/setting_Retro" ]; then
-    cp -a "$MODDIR/payload/setting_Retro"/. "$BT_EXTRA/setting_Retro"/
+    if [ "$(getprop_safe persist.omnicam.retroini)" = "1" ]; then
+        cp -a "$MODDIR/payload/setting_Retro"/. "$BT_EXTRA/setting_Retro"/
+        log "setting_Retro: X9U recipe (retroini=1)"
+    else
+        rmdir "$BT_EXTRA/setting_Retro" 2>/dev/null
+        log "setting_Retro: X8U keeps its own master recipe (retroini=1 to override)"
+    fi
 fi
 if [ "$PROFILE" = PMA110 ]; then
     cp -a "$MODDIR/payload/x10_basictone"/. "$BT_EXTRA"/
@@ -276,8 +305,23 @@ else
     # read3DlutSet() reports PaletteSCSize: 0 / PaletteSCLutNum: 0 and the camera dies in
     # bad_alloc right after the palette process call.
     #
-    # lmt/ is NOT merged: LMTPhotoLut* are X10-only names that only the X10 BasicTone backend
-    # opens, and post-mount.sh keeps X8U's stock backend on this profile.
+    # lmt/ is merged only when the X10 backend is bound (post-mount.sh does that when
+    # persist.omnicam.palettebt=1, which is the PKJ110 default). The X10 library opens
+    # LMTPhotoLut0..3 and SCLut0..8 by name; neither exists in X8U's stock tree, so
+    # BasicTone::readLMTLut() walks off with a null path and the camera dies with SIGSEGV at
+    # readLMTLut+3996 on the first master/GR capture. LMTPhotoLut* are byte-identical to the stock
+    # LMTLut* (checked: same md5 on all four), so they are copied from the live tree rather than
+    # shipped a second time.
+    #
+    # [PKJ110] SCLut0..8 are NOT merged by default. They are X9U's 64^3 tone tables (lut_size 64 in
+    # the X9U SimTool_Master.ini); X8U's master still is tuned for its own LMTPhotoLut and reads
+    # very differently when handed those. Measured on the same frame, same dial position, one shot
+    # each, X10 backend bound both times:
+    #   with SCLut0..8     L=62.5 S=76.6    (washed out)
+    #   without SCLut0..8  L=91.8 S=128.0   (viewfinder reads L=98.1 S=136.5)
+    # so the merge was what made master-mode stills dark-looking and colourless. The library loads
+    # fine with LMTPhotoLut* alone -- first master capture, no crash. persist.omnicam.scmerge=1
+    # brings the old merge back for an A/B.
     if [ -d "$MODDIR/payload/x10_basictone/palette" ]; then
         mkdir -p "$BT_EXTRA/palette" "$BT_EXTRA/setting"
         cp -a "$MODDIR/payload/x10_basictone/palette"/. "$BT_EXTRA/palette"/ 2>>"$LOG" \
@@ -290,6 +334,26 @@ else
         log "palette extra: $(find "$BT_EXTRA/palette" -type f | wc -l) cards, $(ls "$BT_EXTRA/setting" | wc -l) inis"
     else
         log "palette skip: no payload"
+    fi
+    if [ "$(getprop_safe persist.omnicam.palettebt)" = "1" ] \
+        && [ -d "$MODDIR/payload/x10_basictone/lmt" ]; then
+        mkdir -p "$BT_EXTRA/lmt"
+        for F in "$MODDIR/payload/x10_basictone/lmt"/SCLut*; do
+            if [ "$(getprop_safe persist.omnicam.scmerge)" != "1" ]; then
+                log "lmt: ${F##*/} skipped (X8U keeps its own tone; scmerge=1 to restore)"
+                continue
+            fi
+            [ -f "$F" ] && cp -a "$F" "$BT_EXTRA/lmt"/ 2>>"$LOG" || log "lmt copy FAIL: ${F##*/}"
+        done
+        for I in 0 1 2 3; do
+            if [ -f "/odm/etc/camera/basictone/lmt/LMTLut$I" ]; then
+                cp -a "/odm/etc/camera/basictone/lmt/LMTLut$I" "$BT_EXTRA/lmt/LMTPhotoLut$I" 2>>"$LOG" \
+                    || log "LMTPhotoLut$I copy FAIL"
+            fi
+        done
+        log "lmt extra: $(ls "$BT_EXTRA/lmt" 2>/dev/null | wc -l) files"
+    else
+        log "lmt skip: palettebt=$(getprop_safe persist.omnicam.palettebt) (stock backend)"
     fi
 fi
 bind_merged_dir /odm/etc/camera/basictone "$BT_EXTRA" "$MERGED_ROOT" basictone /odm/etc/camera/basictone

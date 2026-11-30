@@ -252,3 +252,96 @@ OG 是全幅读出的专业视频（X10 布局）。App 在 OG 下不走多摄�
 - 送入：`runCompositionStreaming` 在原生失败后，在后台线程向云端要建议（总等待 20 秒），经相机自己的流式回调以事件 1、2 送入。原厂本地引擎（X10 的 lite2 视觉语言模型）一次推理最多写出两个框（`box_a`、`box_b`），两框 IoU ≥ 0.75 就丢掉倍率小的那个；云端一次只给一个，所以并发问两次（每路各建一对检测器与连接器；两路共用一对时会拿到同一个答复），按同一规则合并（`AiCompositionCloud.merge`），倍率低于 1.2 的按 1.2 算（相机丢弃更小的裁剪）。一轮构图只问一轮云端（`reset` 后再问）：每帧重算会被判成画面剧变而退出。
 - 变焦：进入构图前相机自己退到 1X（`startRealSceneComposition` → `executeZoomOutBeforeComposition`，到 1X 后等预览稳定再取帧），超出构图范围的变焦会取消构图；云端的倍率是相对 1X 的建议，由相机推到该倍率。这是原厂流程，模块不碰变焦。
 - 跟踪：`initializeTracker` / `track` 由 `AiCompositionAttitude` 接管。原厂每帧把旋转矢量传感器的姿态四元数（w, x, y, z，设备到世界，`vb.u` 300 帧环形缓冲按帧时间戳取最近一条）连同 360×480 的跟踪帧尺寸、变焦倍率（初始化时）、锚点像素交给引擎；这里取同一份四元数，按针孔模型把锚点的视线从起始姿态转到当前姿态再投影回像素（1X 焦距按 23 mm 等效、对角线 43.27 mm，乘变焦倍率），不自己开传感器。没有姿态或目标转到相机背后时保持上一个位置。返回的第四个值必须是 3（锁定），否则状态机判定画面变化较大而退出。
+
+## 卸载与清理（`module/uninstall*.sh`，3.1.2 从 Muse 移植）
+
+Opus 原先没有卸载脚本：管理器删模块只删 `/data/adb/modules/ricoh_pop_x9u`，其余全部留在设备上——相机与相册里暂存的资源、`override_config_data.xml` 的 9 个特性键、`persist.omnicam.*`、`/data/adb/omnicam_opus/merged`、`/data/local/tmp/monopan` 和跑着的 `monopan_helper`。照 Muse 的做法补齐：
+
+| 文件 | 作用 |
+|---|---|
+| `uninstall.sh` | 入口。按更新标记分流：标记在（或 `modules_update/<id>` 在）＝原位更新，只做保守清理，**不卸载设置应用**；否则引用 `uninstall_full.sh` 做完整清理 |
+| `uninstall_full.sh` | 完整清理库：解绑本模块的按文件挂载、删合并目录、清相机/相册暂存数据与偏好键、清 `persist.omnicam.*`、停 `monopan_helper`、删 `/data/local/tmp/monopan`；设置应用默认保留（`pm clear` 保 LSPosed 登记），`OMNICAM_PURGE_APP=1` 才真删 |
+| `customize.sh` | 刷入时若已存在同 ID 模块，写 `/data/adb/.omnicam_opus_update` |
+| `service.sh` | 首次开机后清掉该标记（有 `modules_update` 待装时保留），使之后的 `uninstall.sh` 被识别为真正删除 |
+
+两条硬约束：
+
+- **绝不整块 `umount /odm/lib64`**。mountify 把所有模块合并成一块 overlay，整块卸载会把 `OPlusHapticsEnhancer`（欧加真马达振动增强）的 `liboplusvibratoreffect.so` 一起撤掉，而它自己的临时工作区在 `metamount.sh` 结尾已被摘除，这一坏就是到下次开机。Muse 在 r155 踩过这个坑（`docs/HAPTICS_CONFLICT.md`）。Opus 的卸载只按文件解绑自己的目标（`/odm/etc/camera/*`、`/odm/lib64/<自己的库>`、`/vendor/lib64/camera/components/*`），`post-mount.sh` 末尾再用 `restore_foreign_lib64` 把别的模块 `system/odm/lib64` 里的库按 md5 差异逐文件补回。
+- **只删自己的名字**。相册的 `watermark_master/{more_series,phocus,leica_series,leica}`、`earth_explorer`、`ricoh_gr_styles` 里可能同时有原厂文件，清理时按 payload 里的文件名逐个删（`purge_payload_names`），不做整目录 `rm -rf`。
+
+## 刷入后立即生效（`module/apply-now.sh`，3.1.3）
+
+`post-fs-data.sh` 只在**真实开机**时由 init 的 `post-fs-data` 触发器调用。这带来两个容易搞错的事实：
+
+- **软重启刷新不了绑定。** `setprop ctl.restart zygote` / `stop; start` 只重启用户态，init 不会重跑 `post-fs-data` 触发器。Muse 的 `tools/after_reboot_201.sh` 之所以在重启 zygote 之后还要"replaying native mounts"，就是这个原因。
+- **原位刷入会留下死 inode。** KernelSU 装模块是把 `/data/adb/modules/<id>` 整体删掉重解压。凡是源文件在模块目录里的绑定，刷完后仍指向被删掉的 inode。PKJ110 上有四条（三份配置走 `payload_pkj110`，`com.qti.stats.caflogicaldriver.so` 走当代 `payload_pkj110_201`）；目录类的合并资源不受影响，因为源在 `/data/adb/omnicam_opus/merged`。
+
+`apply-now.sh` 把 `post-fs-data.sh` 原样重放一遍，不需要任何重启：
+
+| 步骤 | 说明 |
+|---|---|
+| 停相机 + `stop vendor.camera-provider` | 重绑期间每个目标有几毫秒回落到原厂文件；provider 停下来也才能把旧绑定卸干净（否则 `umount` 报 EBUSY，`post-fs-data.sh` 会再叠一层，正是要清的旧 inode 叠在上面） |
+| `umount -l` 目标 | 懒卸载，先把旧层摘掉，避免叠加 |
+| 跑 `post-fs-data.sh` | 它本来就会先释放自己在 `/odm/etc/` 的绑定再重建，可重复执行 |
+| md5 校验 | 逐条比对 live 与它该来自的 payload；出 `STALE` 就是没绑上。目标→来源是显式列出的，不按文件名猜——两代 payload 目录里都有同名库 |
+| `start vendor.camera-provider` | 服务名是 `vendor.camera-provider`，进程名才是 `vendor.qti.camera.provider-service_64`，`stop`/`start` 只认前者 |
+
+`--check` 只打印每条目标从哪挂来（`module` / `stock` / `other`），不动设备；`--keep-camera` 跳过停相机。
+
+结论：**升级模块不需要硬重启，也不需要软重启**。刷 zip → `apply-now.sh` → 开相机。Hook 代码与重启无关，LSPosed 从已安装的 `local.jiege.camera` 读模块，`customize.sh` 刷入时就把 APK 装好了。
+
+## 设备快照与对比（`tools/device_snapshot.sh`）
+
+升级/卸载前后要能一眼看出"是绑定丢了"还是"相机自己变了"，所以把可观测状态一次性抓成文本：
+
+```
+bash tools/device_snapshot.sh take before-uninstall   # 采集，落在 work/snapshots/<label>/
+bash tools/device_snapshot.sh take after-flash
+bash tools/device_snapshot.sh diff before-uninstall after-flash
+```
+
+采集脚本在手机上以 root 跑，只读（`md5sum` / `getprop` / `find` / `dumpsys`），产出 30 来个文本文件：
+
+| 文件 | 抓什么 |
+|---|---|
+| `binds.txt` / `binds_stacked.txt` | 挂载表（源 → 目标）；后者只列同一目标被叠多层的，正常应为空 |
+| `module_files.md5` / `scripts/` | 模块目录整棵树的 md5，以及根目录脚本正文 |
+| `props.txt` | `persist.omnicam.*`、`persist.vendor.camera.*`、`persist.camera.*`、`vendor.debug.camera.*` |
+| `odm_configs.md5` / `odm_libs.md5` | 相机当前**实际读到**的配置与库指纹（跟 payload 比就知道是不是回落原厂了） |
+| `packages.txt` | 相机 / 相册 / 设置应用的 versionCode、codePath、安装时间 |
+| `merged_tree.txt` / `merged.md5` | `/data/adb/omnicam_opus` 合并资源树 |
+| `app_data.txt` | 相机、相册沙箱里本模块留下的目录与偏好 |
+| `logs/` | `bind.log`、`mount.log`、`install.log`、相机/相册的两个偏好 xml、LSPosed 的 `modules_config.db` |
+| `lsposed_inject.txt` | 相机进程 maps 里的 lsposed 命中数、实际加载的模块 APK 路径 |
+
+`diff` 只比文本、跳过 `meta.txt`（时间/uptime），路径与 md5 都是稳定的，所以差异就是真差异。
+
+## 卸载旧版再刷入的注意点（3.1.3 起）
+
+- **旧包（≤3.1.2 之前装到设备上的那份）目录里没有 `uninstall.sh`。** 管理器删模块只会删 `/data/adb/modules/ricoh_pop_x9u`，四条从模块目录直接 bind 的目标全部指向被删掉的 inode，相机要读到坏配置——而这台机器不能硬重启来救。所以卸载前先把 3.1.3 的 `uninstall.sh` + `uninstall_full.sh` 推进旧目录，让删除走完整清理（解绑、删合并目录、清属性）。
+- 完整清理默认**保留设置应用、只 `pm clear`**（`pm uninstall` 换 codePath 会让 LSPosed 丢掉登记）；用户的模块设置会一起被清空，这是预期代价。
+- 卸载完成到刷入新版之间，相机读的是原厂配置：GR / POP / 调色盘等功能会消失，属正常。这期间不要硬重启。
+- 刷入后先 `apply-now.sh --check` 看四条目标是不是 `module`，再 `take after-flash` + `diff` 与 `before-uninstall` 对照。
+
+## 卸载实测（3.1.4，PKJ110 真机）
+
+卸载路径：先把 3.1.3 的 `uninstall.sh` + `uninstall_full.sh` 推进旧模块目录（旧包本身没有这两个脚本），再以 root 执行 `sh /data/adb/modules/ricoh_pop_x9u/uninstall.sh`；因为没有 `/data/adb/.omnicam_opus_update` 标记，走的是完整清理分支。
+
+结果（`work/snapshots/before-uninstall` → `after-uninstall` 对比）：
+
+| 项 | 卸载前 | 卸载后 |
+|---|---|---|
+| 挂载 | 11 条 | 4 条（振动库、`/odm/lib64/hw`、dex2oat×2） |
+| `/odm/etc/camera/config` 三份 | payload 指纹 | **原厂指纹** |
+| `com.qti.stats.caflogicaldriver.so` | payload | 原厂 |
+| `persist.omnicam.*` | 127 个键 | 0 |
+| `/data/adb/omnicam_opus` | 存在 | 已删 |
+| 相机模式列表 | 含理光GR / POP / 大师 | 只剩原厂（夜景/高像素/全景/…/XPan） |
+
+关键校验：`liboplusvibratoreffect.so` 的 live md5 与 `OPlusHapticsEnhancer` 源文件一致（`7c8f5a41…`），整块 `/odm/lib64` 从未被卸载。
+
+**修掉一个漏清 bug**：`purge_payload_names` 原来只遍历 payload 顶层的普通文件，而 `payload/leica_watermark` **顶层没有任何文件**（只有 `fonts/` 和 `leica/<id>/`），于是 319 个 Leica 水印资源一个都没删。改为按相对路径递归镜像删除，再从深到浅 `rmdir` 空目录（`rmdir` 只有空目录才成功，所以共用目录里的原厂文件能保住）。重跑后相册 `watermark_master/{more_series,leica_series,leica,phocus,earth_explorer}` 与 `ricoh_gr_styles` 全部归零，剩下的 35 个文件时间戳早于模块安装，是相册自己的资源。
+
+卸载后不重启直接开相机：预览正常，模式列表回原厂。LSPosed 侧有 `UnmountedGuard`，检测到模块文件未挂载就把功能关掉，所以不会因为"有 hook 没 payload"崩。
+
+刷入新版（3.1.4+）不需要硬重启也不需要软重启：`apply-now.sh` 重放绑定；`service.sh` 负责的相册/相机资源投放（GR 样式、水印、master color 等）只在开机时跑，想立刻恢复得软重启一次（`su -c 'stop; start'`，不丢 root），否则等下次正常开机。

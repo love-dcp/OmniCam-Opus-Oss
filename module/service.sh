@@ -5,6 +5,14 @@ MODDIR=${0%/*}
 # Same as post-mount.sh, in case Hybrid Mount registered the overlay after that ran.
 /data/adb/ksud umount remove /odm/lib64 > /dev/null 2>&1 || true
 
+# customize.sh writes this marker when the zip was flashed over an existing module (an update);
+# it tells uninstall.sh to keep the settings app. Clear it once this module's service phase has
+# run, so a later uninstall.sh run is a genuine removal. Keep it while a staged update is still
+# pending (the boot-time swap has not consumed it yet).
+if [ ! -d /data/adb/modules_update/ricoh_pop_x9u ]; then
+    rm -f /data/adb/.omnicam_opus_update 2>/dev/null
+fi
+
 # Device profile, same probe as post-fs-data.sh / post-mount.sh. Everything below that stages
 # X9U stock files (25MP unlock tuning copies, the 200MP decision copy) is skipped on PKJ110:
 # those files are derived from PMA110's lighthouse* tuning and X9U's decision tree.
@@ -169,6 +177,19 @@ if [ "$PROFILE" = PMA110 ]; then
     fi
 fi
 touch "$TILT_MARK"
+# [PKJ110] POP and 理光 GR are answered on by the config above, but the mode table is only built
+# once. An install that predates those answers keeps a headline strip without 复古 / GR, and the
+# rows never come back on their own: measured here, mode_info held 19 rows with no retroCamera and
+# no gr. Drop the file once (marker keeps it to a single time) so the camera rebuilds it from the
+# current flags; a rebuilt table has 21 rows, retroCamera (id 42) and gr (id 39) included.
+MODE_DB_MARK="$MODDIR/mode_db_reset_retro_gr"
+if [ "$PROFILE" = PKJ110 ] && [ ! -f "$MODE_DB_MARK" ] && [ -f "$TILT_DB" ]; then
+    if ! grep -aq retroCamera "$TILT_DB"; then
+        am force-stop com.oplus.camera
+        rm -f "$TILT_DB" "$TILT_DB-journal" "$TILT_DB-wal" "$TILT_DB-shm"
+    fi
+fi
+touch "$MODE_DB_MARK"
 chown "$APP_UID:$APP_UID" "$PREF_FILE"
 chmod 0660 "$PREF_FILE"
 restorecon "$PREF_FILE" 2>/dev/null || true

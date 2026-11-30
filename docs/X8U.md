@@ -1,6 +1,8 @@
 # Find X8 Ultra（PKJ110）适配
 
 > **⚠️ 测试机是临时 root，禁止硬重启。** `adb reboot` / 关机再开机 / 长按电源重启都会掉 root，KernelSU 不再启动，`post-fs-data.sh` 不执行，本模块的全部绑定（含 `filters_lut` 四个 HLG 表）失效，`su` 也一起没了。需要重启只能用软重启，例如 `su -c 'stop; start'`。掉 root 后只能手动重跑临时 root 流程恢复。
+>
+> **刷完模块也不用硬重启**：软重启只重启用户态，**不会**重跑 init 的 `post-fs-data`，所以它既不掉 root、也刷新不了模块目录里的绑定。要立刻生效就跑 `sh /data/adb/modules/ricoh_pop_x9u/apply-now.sh`（停相机与 `vendor.camera-provider` → 原样重放 `post-fs-data.sh` → md5 校验；`--check` 只读）。Hook 代码走已安装的 `local.jiege.camera`，`adb install -r` + 强停相机即可。
 
 一套模块、一个 APK 同时服务两台机器：**PMA110**（Find X9 Ultra，相机 7.006.103，`docs/MODULE.md` 里所有结论的机器）与 **PKJ110**（Find X8 Ultra）。X8U 侧的数据与补丁来自 **OmniCam Muse 的 X8U 移植（r580，`bisect-livecolor`）**，那一套已在同一相机栈上实测通过；这里只搬模块机制，不改 X8U 的实现。
 
@@ -36,15 +38,39 @@
 
 `system/` 树由 Hybrid Mount 在 `post-mount.sh` 之前无条件覆盖到 `/odm/lib64`，没有按设备分流的机会。原先 `module/system/odm/lib64/libBasicTonePhoto.so`（`tools/basictone_router` 构建的路由库）会落到 X8U 上，把 X9U 的两个后端按原厂名铺开——Muse 的实测结论是：X8U 上 X10 后端能让相册调色盘出图，但大师成片的 look 失效（同一场景 meanSat 0.6011 对原厂 0.0647）；X9U 的 `libAlgoInterface` 落到 8 KB 路由桩下面还会让预览管线卡死。
 
-现在这三个库都在 `payload/lib64/`，`post-mount.sh` 按 profile 逐个绑：PMA110 绑路由库和两个后端，PKJ110 默认一个都不绑（保持原厂 BasicTone），`persist.omnicam.palettebt=1` 时才把 X10 后端绑到原厂名。
+现在这三个库都在 `payload/lib64/`，`post-mount.sh` 按 profile 逐个绑：PMA110 绑路由库和两个后端；PKJ110 只动 BasicTone，把 X10 后端绑到原厂名，算法库保持原厂。
 
 `libBasicTonePhotoX9/X10.so` 这两个名字原厂没有，靠 `system/` 覆盖落下去其实不会顶替原厂库，所以严格说留在 `system/` 也算安全。搬走是为了同一个理由不留例外：`system/` 覆盖没有设备分流的机会，X8U 上 `/odm/lib64` 平白多出两个 X9 后端只会让排障时看错（`Diagnostics` 正是遍历这个目录）；而且 Hybrid Mount 的目录布局和 mountify 的上移行为都要额外兼容。现在 `module/system/` 已不存在。
 
-X8U 默认用原厂 BasicTone（大师色彩能出片，相册调色盘没有后端）。要换成调色盘优先：
+X8U 默认绑 X10 BasicTone：原厂 `libBasicTonePhoto.so` 里没有调色盘实现，拍照时 `X10FilterPort` 已经把 `aps_algo_color_palette` 插进请求（日志 `palette capture algorithm added`），但成片那一趟 `BasicToneProcessNext` 拿到的是 `iPaletteFlag = 0`，影调/饱和度永远进不了 JPEG；换成 X10 后端后同一张测试照从冷灰变暖、木纹分离出来。`persist.omnicam.palettebt` 由 `post-fs-data.sh` 首次安装时置 1，之后不再改动用户的值。Muse 当年测到的"绑了 X10 大师 look 就废"（上面那组 meanSat）是 LMT 文件名不匹配造成的，补齐 `LMTPhotoLut*` 并加名字映射后两个模式已经共存：调色盘成片出颜色，大师 Portra 也照样烘焙（见下一节）。调色盘在大师模式有自己的入口（模块自绘的圆钮，见文末「大师模式调色盘入口」），与照片模式各自独立，两边互不影响。改回原厂：
 
 ```sh
-setprop persist.omnicam.palettebt 1   # 重启相机；属性名必须 ≤31 字符（PROP_NAME_MAX）
+setprop persist.omnicam.palettebt 0
+sh /data/adb/modules/ricoh_pop_x9u/apply-now.sh   # 停相机、重绑、校验、拉起 provider
 ```
+
+属性名必须 ≤31 字符（`PROP_NAME_MAX`）。`apply-now.sh` 的 `--check` 会把 palette 后端和属性一起报出来。
+
+### X10 后端下大师成片会闪退（已修）
+
+绑了 X10 后端之后，大师模式拍照几秒后相机 SIGSEGV。tombstone 指得很准：
+
+```
+#00 BasicTone::readLMTLut(int, int)+3996   <- null path
+#01 BasicTone_OGL::loadContext(...)+4220
+#02 BasicTone_OGL::processCore(...)+1432
+#03 libjiege_native.so   (gr_basictone 的 LMT 改写)
+```
+
+`gr_basictone.cpp` 会把 `BasicTone` 对象的 LMT 目录（`+0x008` 的 256 字节缓冲）改指到大师烘焙目录，里面只有 `LMTLut0..5`；X10 这版库按**另一个名字** `LMTPhotoLut0..3` 去开。名字对不上时它的 `readLMTLut` 不像 X9/X8 那两版那样容错：先是被 `master_color.cpp` 的路径钩子兜到原厂 `lmt/` 下——那里也没有这个名字，于是拿 null 去读，崩溃。补齐 `lmt/LMTPhotoLut*` 之后不崩了，但成片仍然没有 look：路径钩子把请求兜到了原厂那份**未烘焙**的表，等于用原片色调出图。
+
+最终是三处一起改：
+
+1. `post-fs-data.sh`（PKJ110 + `palettebt=1`）把 `payload/x10_basictone/lmt/SCLut0..8` 和从原厂 `LMTLut0..3` 复制来的 `LMTPhotoLut0..3` 合进 `/odm/etc/camera/basictone/lmt`——`LMTPhotoLut` 与 `LMTLut` 四个文件 md5 完全相同，所以不重复打包。
+2. `master_color.cpp` 的路径钩子新增 `LMTPhotoLutN → LMTLutN` 映射（N 不存在时落到 `LMTLut0`），把烘焙表真正交给 X10。
+3. `gr_basictone.cpp` 在大师帧改写目录前，用硬链接把 `LMTLut0..3` 发布成 `LMTPhotoLut0..3`，作为路径钩子不在链上时的兜底。
+
+改完之后：大师模式拍照不崩，成片带 Portra look；调色盘的影调/饱和度也仍然进成片。
 
 ### X8U 的原生补丁（来自 Muse，按库指纹选择）
 
@@ -257,7 +283,7 @@ signal 11 (SIGSEGV), code 2 (SEGV_ACCERR), fault addr 0x00000071b60103ef (read)
 4. 打开相机，LSPosed 日志里应是 `Symbols: camera: 490 resolved, 0 missing, 7 optional`；`grep '  MISSING '` 应为空（只有 `  optional ` 行）。数字对不上时先删掉 `com.oplus.camera/files/cache/jiege_symbols_camera.json` 再开相机，避免读到旧缓存。
 5. 设置页主页状态卡应为绿色；灰/红时导出日志。
 6. 逐项过：GR 拍摄 → POP 拍摄（看 `PopPort` 的 `decision remap` 日志）→ 相册调色盘 → 大师色彩选一个 look 拍一张 → 25MP 开关 → 6X 预览（竖条纹是否消失）。
-7. 想试调色盘成片：`setprop persist.omnicam.palettebt 1`，重启相机，对比大师成片是否还保留 look。
+7. 调色盘成片：长按/点开右侧菜单那个"正方形虚线十字"入口，拖影调或饱和度，拍一张，相册里应与预览一致。不一致先看 `logcat | grep iPaletteFlag`：成片那趟是 1 就说明后端对了，是 0 就是 X10 后端没绑上（`apply-now.sh --check` 会报）。
 
 ## 哈苏超清的滤镜：presenter 是配置+工厂两道门
 
@@ -721,3 +747,203 @@ setprop persist.omnicam.aura.fisheye 1     # 打开鱼眼入口
   相机 dex 里没有对应常量（APS SDK 在 dex 之外的容器里）。
   已经加了按名字造 `ApsParameters$Key` 再 `setParameter` 的注入，但 X8U 的
   `ApsParameters$Key` 构造器第 2 个参数是 `int`（类型码），当前注入还差这个类型码。
+
+### 拍照 ISZ 结案：X8U 从来没有生效过，Muse 当年也是这样（2026-11-29）
+
+用户记得"Muse 版 ISZ 是好的"。翻 Muse 源码（`OmniCam-Muse-main`）得到的答案是：
+**Muse 也从来没让 ISZ 生效，只是没崩。**
+
+- `ModuleSettings.java` 里 `case PHOTO_IZOOM` 的默认值是 **false**，注释写得很清楚：
+  "The app side of this turned out to be deliverable but inert: the request tags and the HAL's own
+  session parameters both reach the camera (measured 2026-10-31), and a 2.5x still is still read
+  from the full sensor, so the gate that remains is inside the HAL."
+- Muse 的 `PhotoIzoom.java` 与 Opus 这份逐行同源（唯一差别是 Opus 加的元数据保护与诊断日志），
+  也就是说当年那套 `EnableInsensorZoom` 会话参数在 7.006.123 上**只是没效果、并不会崩**。
+- 现在的相机是 **7.006.352**：同样的会话参数会让每次快门在 `ApsTotalResult.getMetaValue`
+  里 SIGSEGV（`CaptureImageThr`，墓碑 11-29 10:58 与 11-28 同一签名）。所以"打开 ISZ 就闪退"
+  不是移植写错，是相机升级后这条废弃路径变成了致命路径。
+
+**处置（已上机验证）**：
+
+| 位置 | 改动 | 效果 |
+|---|---|---|
+| `ModuleSettings.defaultFor` | `PHOTO_IZOOM` 在 PKJ110 上默认 false | 新装/清数据不再自动打开 |
+| `PhotoIzoom.install()` | PKJ110 且未设 `persist.omnicam.photoisz.force=1` 时直接不安装 | 打开设置也不会注入 |
+| `PhotoIzoom.layer()` | PKJ110 上拒绝 `both`/`session`，一律回落 `request`；要重开必须 `persist.omnicam.photoisz.unsafe=1` | 遗留属性不会再把相机打崩 |
+| `OtherModesScreen.kt` | "拍照 ISZ 传感器内变焦" 置灰、不可点，副标题写明"本机不可用…（仅 X9 Ultra 支持）" | 设置页不再提供这个开关 |
+
+实测：`layer=both` 的遗留属性下启动相机，日志 `session skipped: layer request`，拍一张
+3.5 MB 成片，进程不重启。
+
+### 状态页"KSU 模块 未挂载"是误报（2026-11-29）
+
+`Diagnostics.moduleMounted()` 原来只比对 `/odm/lib64/libAlgoInterface.so` 与 `/odm/lib64`
+的 `st_dev`。但 `post-mount.sh` 的 PKJ110 分支**故意保留原厂 `libAlgoInterface.so`**
+（"X8U keeps its stock algo libraries"），于是挂载完全正常的 X8U 也一直报"未挂载"。
+
+现在改成两路探测：`/odm/etc/camera/config/camera_unit_config`（两个 profile 都会 bind）
+**或** `libAlgoInterface.so` 任一来自其它设备即视为已挂载。实测状态页显示
+"模块已挂载 / 正常"。
+
+### 人像模式默认 1×（原来是 3×）：真正的决定点是 CameraConfig 的默认值（2026-11-29）
+
+现象：切到人像，默认落在 3×（f/5.0 长焦），需要手动点 1×。
+
+**根因**不在任何 UI 状态里，而是相机每次初始化人像页时现问一次配置：
+
+```
+DataManager.b(p9.e.v /* pre_key_portrait_zoom_value */,
+              Float.valueOf(CameraConfig.j("com.oplus.portrait.zoom.value.default", false)))
+```
+
+`CameraConfig.j` 对这个 tag 返回 **3.0**，所以页面一构建就是长焦。
+
+**最终实现**（`hook/portrait/PortraitZoom.java`）：
+
+| 手法 | 作用 | 结论 |
+|---|---|---|
+| hook `CameraConfig.j(String, boolean)`，该 tag 返回 1.0f | 让初始化读到的默认值就是 1× | **决定性**，一进就是 1×，无跳变 |
+| ~~hook `DataManager.b(DataKey, Object)`，该键读出来改写为 1.0f~~ | 曾用来兜住"存储里已有旧值" | **已移除**：整场实测 0 次命中，见下节 |
+| 进入人像后 60 ms 点一次 1×（菜单未就绪则 600 ms 重试） | 最后兜底 | 实测返回 `taken: false`，不承担主路径 |
+
+**走过的弯路（都已回退，别再试）**：
+
+1. **hook 缩放菜单 `o2.Y(float, boolean)` 改写参数** —— 相机进入模式时**不走**这个入口，
+   日志里连一次 `entry push` 都没有，只有兜底点击生效。
+2. **直接写 `DataManager.g(DataKey, 1.0f)` 改存储** —— `DataManager.c(DataKey)` 读回来一直是
+   1.0（不是真实 zoom），写完对本次进模式没有任何影响。
+3. **在模块安装（Application 启动早期）写 DataManager** —— **把相机搞黑屏了**：
+   `DataManager.getInstance()` 被提前拉起，打乱初始化，`mCurrentFocus=null`、SurfaceView 全黑，
+   只剩状态栏。去掉该写入后恢复正常。**存储只读不写**是这条线的硬约束。
+
+**验证**（真机 PKJ110 / 7.006.352，逐张截图确认）：
+
+| 场景 | 结果 |
+|---|---|
+| 照片 → 人像 | 1×、f/3.5，无 3× 中间态 |
+| 人像手动点 3× | 3×、f/5.0，2 秒后不回弹 |
+| 3× 状态下切走再回人像 | 直接 1×、f/3.5 |
+| 关闭钩子（`persist.omnicam.portrait1x=0`） | 回到 3×（对照组，证明是钩子在起作用） |
+
+开关：`setprop persist.omnicam.portrait1x 0` 关闭；留空即开启。
+
+### 热路径与性能（3.1.2）
+
+人像这个 tag 不是只在进模式时读一次：**预览每帧都在问**。实测进入人像后
+`CameraConfig.j("com.oplus.portrait.zoom.value.default")` 稳定在 **24–25 次/秒**，
+也就是说这个 hook 落在帧路径上。3.1.1 里每次改写都写一行日志，代价是双份的：
+
+- 每秒 25 次 `XposedBridge.log`（socket 到 LSPosed 守护进程）＋ `Diagnostics.record`
+  （每次新建 `SimpleDateFormat` 并抢全局锁）——全在 UI / 帧线程上；
+- 实测一分钟内写了 1440 行 `PortraitZoom`，把 600 行的诊断环整个冲掉，状态页里再也看不到
+  别的模块日志。
+
+3.1.2 的处理：
+
+| 改动 | 原因 |
+|---|---|
+| 只 hook 精确重载 `j(String, boolean)`，找不到才回退 `hookAllMethods` | 不必给 int / Object 重载也挂一层 dispatch |
+| 日志按"每次进入人像一行"去重（`told` 在离开模式时复位） | 帧路径上不再有 I/O |
+| **删掉 `DataManager.b(DataKey, Object)` 的读取 hook** | 全场景 **0 次命中**：该 tag 已经把 1.0 喂进存储，手动 3× 后切走再回人像也是直接 1×（去掉它实测行为不变）。它却挂在相机最热的取值方法上，纯开销 |
+| `Diagnostics.record` 的时间戳改 `ThreadLocal<SimpleDateFormat>` | 所有模块日志共用，原来每行都新建格式化器 |
+
+验证：进入人像 → 4 秒内 `PortraitZoom` 只有 2 行（`entered 人像` + 一次 `3.0 -> 1.0`），
+3.1.1 同一动作约 100 行；照片 → 人像、手动 3×、3× 切走再回 1× 三种场景截图复核不变。
+
+## 大师模式调色盘入口
+
+大师页原厂不给调色盘入口：palette 的门 `l0.h0(String)` 只认 common/portrait/night。
+3.1.9 之前放行 `professional` 会让整页走调色盘分支却没有 LUT 表、**预览整体变灰**，所以那时候的结论是
+"门不能动"。3.1.10 查清之后这个结论要加个前提：**灰是因为只放了门、没有同时把 `z(boolean)` 置上**，
+`m[5]` 还是 "0"，native 进了 palette 分支却没有表。现在三件事一起做，见下面「成片不上色」。
+入口仍然是自己挂——**不能重写面板**，Muse 那条 5091 行的路就是重写 presenter，布局永远差原厂一截。
+
+现在的做法（`local.jiege.hook.master.MasterPalette`）：
+
+| 事项 | 做法 |
+|---|---|
+| 入口 | 模块自绘 `ImageView`，圆底借原厂 `camera_menu_right_enter_button` 的 background（拿不到才退回 `OVAL + 0x33000000`），**尺寸直接取原厂图标的 `getWidth()`**（这台 96px） |
+| 位置 | 夹在 **滤镜**（`camera_menu_right_enter_button`）与 **灵感构图**（`ai_composition_switch_button`）中间，右边缘与原厂图标对齐 |
+| 为什么不能"秒出"后来又能了 | 相机的图标是在它自己的布局里定位的，按计时器（120ms tick）去量坐标必然晚一两帧——看到的就是"先挤在一起、过一会才分开"。改成 **`OnPreDrawListener`**：每帧绘制前用**布局坐标**（`getTop()`，不含 translation）算一次并写回，和相机同帧生效 |
+| 间距 | 原厂两颗图标之间只留了 **66px**（不是 114px：那是老版本读数），96px 的圆钮塞不进去。现在只把 **滤镜**往下推 `composeBottom + 6dp + size + 6dp - filter.getTop()`（实测 48px），**灵感构图一个字节都不写** |
+| 不动 EV 条 | 那根 EV 条也是模块自己加的（`QuickRuler`，`QuickRulerView`），它本来就在 灵感构图 上方留了 54px。**不要**去 translate 它：它由自己的 pre-draw 逻辑定位，外面改它只会打架，而且它在页面刚起来那几秒还没有坐标 |
+| 离开大师页 | 只还原**我们写进去的那个值**（等于 `filterNudge` 才清零）。原厂在 POP 等模式自己也会用 translation，无脑清零会让 灵感构图 抖——POP 那个"晃几下"就是这么来的 |
+| 进入大师页 | 连读两帧才动手：切模式那一帧 `preview_talkback` 的描述还是旧的 |
+| 模式判定 | **不要只看 `preview_talkback` 的 contentDescription**：开了哈苏超清它读作"哈苏超清模式后置摄像头预览"，滤镜面板一开连左侧入口都藏起来，所有文本线索同时失效。改判 `camera_menu_left_switch_button`（照片模式那里是美颜）或 `master_effect_menu_layout`，并且滤镜面板 show 的那一刻就把结论存下来（`panelMaster`） |
+| 模式栏隐藏 | 模式栏是 **`headline_view` / `headline_background`**（0,2121-1080,2241）。**`oplus_menu_bottom` 不是模式栏**——它是 ⋮ 快捷菜单的容器，把它设 VISIBLE 会留下一个空方框（没有图标），这也是 3.1.8 调试中用户看到的"莫名其妙的方框" |
+| 模式栏恢复 | 返回箭头退出滤镜不走 `hideAnimated`，所以 `panelOpen` 会一直停在 true、模式栏永久消失。每帧用 `filterPanelUp()` 复核，面板真不在了就自己清 |
+| 与滤镜联动 | hook `FilterMenu.show` / `hideAnimated`（`FilterPresenter.showMenu` 是唯一调用方），点滤镜 → 调色盘一起出来，点完成一起收 |
+| 收起 | 点取景画面即收（`layer` 里铺一张透明 scrim），scrim 下沿停在**快门上方** `dp(8)` 处——滤镜面板会把快门顶到 1554-1752，整块铺满的话快门就点不到了 |
+| 写值 | `Lut3dDataManager.t(影调, true)` + `A(饱和度, true)` 驱动预览，`DataManager.g/h` 普通 key 与 tagged key（tag=`professional`）管成片；拖动按 70ms 合并一次重建 |
+
+### 成片不上色：真正的门在 `l0.h0`，不在写值（3.1.10/536 结论）
+
+先把 3.1.8 那段记的结论修正掉：3.1.7 那次"chroma 3.0 = 修好了"是**假阳性**。影调/饱和度那一对
+本来就会被原厂直接当成 `iSaturation/iContrast` 送进 APS，`-100/-100` 自己就能把画面洗成黑白配
+chroma≈3，跟调色盘 LUT 一点关系都没有。这也是"预览有时太鲜"的来源——没走 LUT 时这一对是**裸**
+起作用，强度和调色盘的预烘焙 look 完全不是一回事。
+
+真正的链路（对 `classes.txt` + `classes12.txt` 反汇编逐条读出来的）：
+
+```
+l0.h0(capMode) = CameraConfig.d("com.oplus.feature.color.palette.support")
+                 && (capMode == "common" | "portrait" | "night")
+```
+
+- `Lut3dDataManager.f(IILjava/lang/String;)Z` 用它的结果决定两件事：
+  0x9a `if-eqz v14, 00d4` —— 假就走**不带 palette 目录**的 `CombineLutHelper.init(...)`，
+  真才走 `init(a0,b0,c0,x,y,"/odm/etc/camera/basictone/palette")`；
+  0x137 `if-eqz v14, 017e` —— 假就走不带 `String[]` 的 `process`，真才写 `m[5]=X`、`m[6]=Y`
+  并调 `process(IIIIFFF[Ljava/lang/String;[I)`。**palette 的 9 张 SCLut 只有这条分支会装载。**
+- `p()`（`updateBasicToneData`）里 `h0` 为真时要求 `X`（mPaletteFlag）也为真才 `process`，
+  `X` 假就只打一行 `palette branch skip process ... paletteFlag: false` 直接返回。
+- `X` 全 build 只有三个写入点：构造函数、`m()`（重置）、`z(boolean)Z`；而 `z` 的真实调用方在
+  **classes12.dex**（`cg.v.m5(Z)V`，日志 tag `FilterPresenter`，方法名 `updatePaletteLut3dParams`），
+  之前只在 `classes.txt` 里搜自然会得出"没有调用点"的错误结论。
+
+实机日志对得上：`initializeBasicToneEnv` 一次都没出现（说明 `f` 走的是 `h0` 为假的分支），
+`reserved[0..6] is empty` 各 27 次（说明 `m[0..6]` 全空，`iPaletteFlag` 只能算出 0）。
+所以大师页成片不上色的根因是：**模式白名单里没有 professional，palette 表从来没装载过**，
+写多少影调/饱和度都只是在裸调 `iSaturation/iContrast`。
+
+#### 3.1.10 的做法（`MasterPalette.bindPalettePath`）
+
+三件事必须**一起**做，少一件就是之前的两种情况（灰屏 / 不上色）：
+
+1. `Lut3dDataManager.z(true)` —— 同时写 `X` 和 `m[5]="1"`（反射按 `(boolean)Z` 找，方法名就叫 `z`）；
+2. 重放 `f(N=-1; P=-1; f(capArg1, capArg2, capMode))` —— `f` 的两个 int 参数与上次相同会直接
+   `return 0`（0x62-0x6b），所以先把 `N`/`P` 清掉；这一步才真正装载 palette 目录；
+3. `p()` —— 用新的 `m[5]` 重算 LUT 表。
+
+`l0.h0(String)` 的 hook **只在 `paletteArmed` 为真时**返回 true：arm 只发生在"大师页 + 影调/饱和度
+非 0"，离开大师页（`updateColumn` 里 `master==false`）或 `close()` 时 `disarmPalette()` 立刻
+`z(false)+p()` 交还，否则 `m[5]="1"` 会跟着跟进照片模式，把普通照片也套上调色盘。
+
+开关（改完 force-stop 相机生效，不用重刷）：
+
+| `persist.omnicam.palettepath` | 行为 |
+|---|---|
+| `2`（默认） | 上面三件全做 |
+| `1` | 只做 1、3（上 `X`，不动门）——用来判断"门"到底是不是必须的 |
+| `0` | 完全等同 3.1.9，只写影调/饱和度 |
+
+日志（`logcat | grep MasterPalette`）看三个词就够：
+
+- `palette flag <- true changed=true X=… m5=1` —— 1 步成功；
+- `tone env rebuilt cap=professional -> true` —— 2 步成功（`-> false` 说明 `f` 还是提前返回了）；
+- `tone env p … X=true m5=1` 后面紧跟 `iPaletteFlag = 1` —— 成片那趟真的吃到了。
+
+另：`persist.omnicam.palettebt=1` 与 X10 后端仍是前提，`apply-now.sh --check` 应报
+`palette backend: 1 bound`，`/odm/lib64/libBasicTonePhoto.so` 的 md5 应等于
+`module/payload/lib64/libBasicTonePhotoX10.so`
+（本机 `a450fd613bdac306716073e14fd8db38`，591552 字节，bind mount 到 `/odm/lib64/libBasicTonePhoto.so`）。
+
+### 旧记录：3.1.8 的"持续补写"（已作废，保留原因）
+
+现象：调色盘拖到黑白，预览是黑白，拍完相机自己弹的缩略图也带色，相册大图是原色。
+当时的修法是 `dismissOverlay()` 后 350ms/900ms 补写 + 800ms `keepAlive()`。
+补写确实能让"极值"进成片（影调 -100/饱和度 -100 → chroma 3.0），但那是**裸饱和度**的效果，
+把这一对当 LUT 坐标用时反而更鲜，所以整段在 3.1.9 撤掉了。不要再搬回来。
+
+实测（3.1.7/533）：切到大师 → 0.5s 内三颗图标已就位且此后不动；切到 POP → 灵感构图 位置不变；
+点入口开盘点 / 点画面收起都正常；成片带调色盘影调（`convertBundleToBasicToneParams tone=…`）。
