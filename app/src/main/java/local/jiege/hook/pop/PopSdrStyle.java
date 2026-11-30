@@ -28,8 +28,10 @@ final class PopSdrStyle {
         XposedBridge.hookMethod(Symbols.get().method("CameraConfig.list"), new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 if (!CAPTURE_HDR_MODES.equals(param.args[0]) || !(param.getResult() instanceof List)) return;
-                if (!Settings.get(ModuleSettings.POP_SDR_STYLE)) return;
+                boolean gate = Settings.get(ModuleSettings.POP_SDR_STYLE);
                 List<?> modes = (List<?>) param.getResult();
+                Log.i(TAG, "POP SDR style read: gate=" + gate + " modes=" + modes);
+                if (!gate) return;
                 if (!modes.contains(POP_MODE)) return;
                 List<Object> kept = new ArrayList<>(modes);
                 kept.remove(POP_MODE);

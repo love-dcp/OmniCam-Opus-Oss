@@ -41,6 +41,11 @@ public final class PopPort {
             Log.e(TAG, "POP SDR style hook unavailable", error);
         }
         try {
+            PopSdrJpegCompat.install(classLoader);
+        } catch (Throwable error) {
+            Log.e(TAG, "POP P010 save compat unavailable", error);
+        }
+        try {
             PopSoftFocusTemperature.install(classLoader);
         } catch (Throwable error) {
             Log.e(TAG, "POP soft focus temperature hook unavailable", error);
