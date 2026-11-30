@@ -12,6 +12,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewParent;
 import android.view.ViewTreeObserver;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
@@ -317,11 +318,14 @@ public final class MasterPalette {
         final Runnable tick;
         final Map<View, Integer> hidden = new HashMap<>();
         View overlay;
+        View scrimView;
         View controlBar;
         FrameLayout holderView;
         TextView resetView;
-        /** How far the shutter row has already been lifted out of the dial's way. */
+        /** How far the shutter row has already been lifted out of the dial's way (portrait: up). */
         int lifted;
+        /** How far the shutter row was pushed right (landscape); see {@code liftRowX}. */
+        int liftedX;
         /** True once the entry wears the camera's own circle background instead of the fallback. */
         boolean borrowedBackground;
         /** Frames the master page has been up in a row; the entry shows on the second. */
@@ -348,6 +352,8 @@ public final class MasterPalette {
         boolean panelMaster;
         /** The 滤镜 entry is pushed down by this much while the entry sits between the two. */
         int filterNudge;
+        /** Landscape: how far 滤镜 was pushed left for the entry; see {@code restoreFilterNudgeX}. */
+        int filterNudgeX;
         /** True when the filter panel opened this dial, false when the entry button did. */
         boolean openedWithFilter;
         long openedAt;
@@ -435,6 +441,15 @@ public final class MasterPalette {
         private void refresh() {
             if (stopped) return;
             try {
+                // The window's observer is recreated when the camera re configures (rotation,
+                // mode swaps) and a listener attached once dies with it -- the entry then froze
+                // at whatever position it had when the loss happened. Re-seat it every tick;
+                // remove+add keeps the list free of duplicates.
+                ViewTreeObserver observer = decor.getViewTreeObserver();
+                if (observer.isAlive()) {
+                    observer.removeOnPreDrawListener(preDraw);
+                    observer.addOnPreDrawListener(preDraw);
+                }
                 if (overlay != null) keepDialLayout();
                 keepAlive();
             } catch (Throwable error) {
@@ -502,8 +517,13 @@ public final class MasterPalette {
         /** Keeps the lift applied every frame: the page resets the row whenever it re-lays out. */
         private void pinRow() {
             if (stopped || overlay == null) return;
-            if (lifted != 0 && controlBar != null && controlBar.getTranslationY() != -lifted) {
-                controlBar.setTranslationY(-lifted);
+            if (controlBar != null) {
+                if (lifted != 0 && controlBar.getTranslationY() != -lifted) {
+                    controlBar.setTranslationY(-lifted);
+                }
+                if (liftedX != 0 && controlBar.getTranslationX() != liftedX) {
+                    controlBar.setTranslationX(liftedX);
+                }
             }
             decor.postOnAnimation(pin);
         }
@@ -546,30 +566,53 @@ public final class MasterPalette {
             // Two passes, for the same reason: act once the page has really settled.
             if (++masterFrames < 2) return;
             if (landscape()) {
-                // The landscape layout takes the right-hand column away: 滤镜 and 灵感构图 do not
-                // exist there, so the portrait anchor would hide the entry for good. Park it in
-                // the empty middle of the right margin, between the back arrow (top) and the more
-                // icon (bottom) -- and off the page while the dial is up, because the rotated
-                // readout owns that margin then.
+                // The landscape layout lays 滤镜 and 灵感构图 out as a horizontal row on the
+                // preview's bottom-left corner. The entry docks between them, and 滤镜 is
+                // pushed left as far as the icon needs -- the same move portrait makes, rotated.
+                // On the Pro page (parameter column up) the pair does not exist; there the entry
+                // hides, portrait-style, and the palette is reached through the filter panel.
                 if (overlay != null) {
                     hideEntry();
                     return;
                 }
-                View back = find("effect_style_back_icon");
-                View more = find("effect_style_more_icon");
-                if (back == null || more == null || !back.isShown() || !more.isShown()) {
+                View filter = find("camera_menu_right_enter_button");
+                View compose = find("ai_composition_switch_button");
+                if (filter == null || compose == null || !filter.isShown() || !compose.isShown()) {
                     hideEntry();
+                    restoreFilterNudgeX();
                     return;
                 }
-                int iconSize = Math.max(back.getWidth(), dp(32));
+                int iconSize = filter.getWidth() > 0 ? filter.getWidth() : dp(32);
+                if (!borrowedBackground) {
+                    Drawable theirs = filter.getBackground();
+                    if (theirs != null && theirs.getConstantState() != null) {
+                        button.setBackground(theirs.getConstantState().newDrawable(activity.getResources()).mutate());
+                        borrowedBackground = true;
+                    }
+                }
+                int gap = dp(4);
+                // 滤镜 and 灵感构图 share one parent, so their layout coordinates are directly
+                // comparable; the push is computed from the LAYOUT position (which excludes the
+                // translation this very push applies -- measuring the translated position made
+                // the push oscillate between frames). The camera does move the pair with its own
+                // translations, so compose's visual left is layout + translation.
+                ViewParent parent = filter.getParent();
+                int parentX = parent instanceof View ? screenPos((View) parent)[0] : 0;
+                int composeLeft = parentX + compose.getLeft() + Math.round(compose.getTranslationX());
+                int filterRestRight = parentX + filter.getLeft() + filter.getWidth();
+                int iconLeft = composeLeft - gap - iconSize;
+                int nudge = Math.max(0, filterRestRight - iconLeft + gap);
+                if (Math.round(filter.getTranslationX()) != -nudge) filter.setTranslationX(-nudge);
+                filterNudgeX = -nudge;
                 FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) button.getLayoutParams();
-                int right = decor.getWidth() - back.getLeft();
-                int top = (back.getBottom() + more.getTop()) / 2 - iconSize / 2;
+                params.gravity = Gravity.TOP | Gravity.START;
+                int left = iconLeft;
+                int top = screenPos(compose)[1] + (compose.getHeight() - iconSize) / 2;
                 if (params.width != iconSize || params.height != iconSize
-                        || params.topMargin != top || params.rightMargin != right) {
+                        || params.topMargin != top || params.leftMargin != left) {
                     params.width = iconSize;
                     params.height = iconSize;
-                    params.rightMargin = Math.max(right, 0);
+                    params.leftMargin = left;
                     params.topMargin = top;
                     button.setLayoutParams(params);
                 }
@@ -641,6 +684,16 @@ public final class MasterPalette {
                 filter.setTranslationY(0f);
             }
             filterNudge = 0;
+        }
+
+        /** Landscape twin of {@link #restoreFilterNudge}: undoes the 滤镜 push to the left. */
+        private void restoreFilterNudgeX() {
+            if (filterNudgeX == 0) return;
+            View filter = find("camera_menu_right_enter_button");
+            if (filter != null && Math.round(filter.getTranslationX()) == filterNudgeX) {
+                filter.setTranslationX(0f);
+            }
+            filterNudgeX = 0;
         }
 
         /**
@@ -774,8 +827,18 @@ public final class MasterPalette {
                 // Photo mode drops its filter sliders while its palette is up; this page keeps its
                 // parameter chips in that same strip, and they would sit where the dial goes.
                 hideView(findParamRow());
-                int size = dial();
                 boolean land = landscape();
+                if (land) {
+                    // Landscape pushes the control panel right, photo-style; the thumbnail would
+                    // end up parked on the picture, and 滤镜/灵感构图 plus the exposure scale
+                    // would sit under the dial and the tap-catcher. Photo mode leaves its own
+                    // equivalents out while the palette is up, and so does this page.
+                    hideView(find("thumbnail"));
+                    hideView(find("camera_menu_right_enter_button"));
+                    hideView(find("ai_composition_switch_button"));
+                    hideView(find("exposure_seekbar_container"));
+                }
+                int size = dial();
                 // Provisional; {@link #placeDial} settles it against the shutter once the filter
                 // panel has finished sliding the shutter row down. Landscape has no shutter under
                 // the picture: the dial docks at the preview's left edge, vertically centred.
@@ -819,6 +882,7 @@ public final class MasterPalette {
                     if (openedWithFilter) hideFilterMenu();
                 });
                 layer.addView(scrim, scrimParams);
+                scrimView = scrim;
 
                 FrameLayout holder = new FrameLayout(activity);
                 holder.setClipChildren(true);
@@ -828,7 +892,7 @@ public final class MasterPalette {
                 holderParams.gravity = land ? Gravity.TOP | Gravity.START
                         : Gravity.TOP | Gravity.CENTER_HORIZONTAL;
                 // Provisional dock; {@link #placeDial} settles it against the preview.
-                if (land) holderParams.leftMargin = dp(180);
+                if (land) holderParams.leftMargin = dp(8);
                 holderParams.topMargin = top;
                 layer.addView(holder, holderParams);
                 holderView = holder;
@@ -883,8 +947,10 @@ public final class MasterPalette {
                 for (int delay : new int[] {110, 240, 420, 700}) decor.postDelayed(this::placeDial, delay);
                 decor.post(pin);
 
-                buildReadout();
+                // The readout has to be added after the preview mask, or the mask's inset strip
+                // paints a black band straight through the pill on the landscape layout.
                 maskPreview();
+                buildReadout();
                 Log.i(TAG, "dial opened tone=" + tone + " saturation=" + saturation
                         + " top=" + top + " size=" + size);
             } catch (Throwable error) {
@@ -894,6 +960,37 @@ public final class MasterPalette {
 
         /** The app's own 影调/饱和度 readout, in the pill photo mode frames it with. */
         private void buildReadout() {
+            if (landscape()) {
+                // Photo mode's landscape palette carries the readout as a tall rounded column
+                // on the right margin: 影调 / value / 饱和度 / value stacked top to bottom, each
+                // character upright (vertical text, not rotated). Added after the preview mask
+                // (see the open() order) so the mask's inset strip cannot cut through it.
+                LinearLayout column = new LinearLayout(activity);
+                column.setOrientation(LinearLayout.VERTICAL);
+                column.setGravity(Gravity.CENTER_HORIZONTAL);
+                GradientDrawable bg = new GradientDrawable();
+                bg.setColor(0xFF262626);
+                bg.setCornerRadius(dp(24));
+                column.setBackground(bg);
+                column.setPadding(dp(10), dp(18), dp(10), dp(18));
+                toneValue = text(15, Color.WHITE);
+                saturationValue = text(15, Color.WHITE);
+                column.addView(verticalLabel("影调"));
+                column.addView(toneValue);
+                LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                gap.topMargin = dp(14);
+                column.addView(verticalLabel("饱和度"), gap);
+                column.addView(saturationValue);
+                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                        Gravity.CENTER_VERTICAL | Gravity.END);
+                lp.rightMargin = dp(14);
+                decor.addView(column, lp);
+                readoutPill = column;
+                updateReadout();
+                return;
+            }
             int layout = activity.getResources().getIdentifier(READOUT_LAYOUT, "layout", activity.getPackageName());
             if (layout == 0) {
                 layout = activity.getResources().getIdentifier(READOUT_LAYOUT_ALT, "layout", activity.getPackageName());
@@ -948,26 +1045,21 @@ public final class MasterPalette {
                 decor.addView(pill, lp);
                 readoutPill = pill;
             }
-            if (readoutPill != null && landscape()) {
-                // Photo mode's landscape palette carries the readout as a vertical column on the
-                // right margin; the pill is turned and parked there, fixed for the whole open.
-                readoutPill.setRotation(90f);
-                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) readoutPill.getLayoutParams();
-                lp.gravity = Gravity.TOP | Gravity.START;
-                lp.leftMargin = Math.max(decor.getWidth() - dp(47) - dp(90), 0);
-                lp.topMargin = Math.max((decor.getHeight() - readoutPill.getHeight()) / 2, dp(20));
-                readoutPill.setLayoutParams(lp);
-                readoutPill.post(() -> {
-                    View pill = readoutPill;
-                    if (pill == null || stopped
-                            || !(pill.getLayoutParams() instanceof FrameLayout.LayoutParams)) return;
-                    FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) pill.getLayoutParams();
-                    params.leftMargin = Math.max(decor.getWidth() - dp(47) - pill.getWidth() / 2, 0);
-                    params.topMargin = Math.max((decor.getHeight() - pill.getHeight()) / 2, dp(20));
-                    pill.setLayoutParams(params);
-                });
-            }
             updateReadout();
+        }
+
+        /** A label written one character per line -- photo mode's vertical readout style. */
+        private TextView verticalLabel(String title) {
+            TextView label = text(13, 0xFFCCCCCC);
+            StringBuilder builder = new StringBuilder();
+            for (int i = 0; i < title.length(); i++) {
+                if (i > 0) builder.append('\n');
+                builder.append(title.charAt(i));
+            }
+            label.setText(builder.toString());
+            label.setGravity(Gravity.CENTER);
+            label.setIncludeFontPadding(false);
+            return label;
         }
 
         /** Photo mode rounds the preview into a card; the image comes from a GL surface, so paint the corners. */
@@ -1068,8 +1160,10 @@ public final class MasterPalette {
         private void restore() {
             if (controlBar != null) {
                 controlBar.setTranslationY(0f);
+                controlBar.setTranslationX(0f);
                 controlBar = null;
             }
+            scrimView = null;
             holderView = null;
             resetView = null;
             lifted = 0;
@@ -1155,22 +1249,42 @@ public final class MasterPalette {
             resetLift();
             int size = holderView.getWidth() > 0 ? holderView.getWidth() : dial();
             if (landscape()) {
-                // Photo mode docks its own palette in the band left of the picture, vertically
-                // centred. This page cannot use photo's exact 84dp column: the shutter and the
-                // thumbnail turned with the tree and now live in that band, and this page carries
-                // an EV/parameter column photo mode does not. The dial straddles the preview's
-                // left edge instead -- the same visual dock, clear of the shutter by ~200px --
-                // and 重置 sits under it, centred on the dial, the way Muse lays it out.
+                // The dial docks against the very left window edge (8dp, Muse's POP value):
+                // the user asked for the left edge after the 84dp column covered the shutter.
+                // The control panel is only pushed as far as the dial's column needs -- on the
+                // fresh page the shutter already clears it, on the Pro page the push stays
+                // inside the band so the shutter never slides under the GL preview.
                 View frame = find("frame_layout");
-                int left = frame != null && frame.getWidth() > 0
-                        ? frame.getLeft() + dp(20) - size / 2 : dp(180);
+                int dialLeft = dp(8);
                 int wideTop = Math.max((decor.getHeight() - size) / 2, dp(24));
-                setHolderPos(left, wideTop);
-                centreOnDialX(resetView, left, wideTop, size, false);
-                if (wideTop != dialTop) {
+                setHolderPos(dialLeft, wideTop);
+                int shift = 0;
+                View shutter = findShutter();
+                if (shutter != null && shutter.getWidth() > 0) {
+                    // getLeft() is parent-relative here; the rest position is read in decor
+                    // coordinates after the previous push has been dropped (resetLift above).
+                    shift = Math.max(0, dialLeft + size + dp(12) - screenPos(shutter)[0]);
+                }
+                liftRowX(shift);
+                centreOnDialX(resetView, dialLeft, wideTop, size, false);
+                if (scrimView != null && frame != null && frame.getWidth() > 0) {
+                    // The pushed shutter sits left of the preview; the tap-catcher starts past
+                    // it so the shutter stays live.
+                    FrameLayout.LayoutParams sp = (FrameLayout.LayoutParams) scrimView.getLayoutParams();
+                    int left = screenPos(frame)[0];
+                    if (shutter != null && shift > 0) {
+                        left = Math.max(left, screenPos(shutter)[0] + shutter.getWidth() + dp(8));
+                    }
+                    sp.leftMargin = left;
+                    sp.width = Math.max(decor.getWidth() - left, 0);
+                    sp.topMargin = Math.max(screenPos(frame)[1], 0);
+                    sp.height = Math.max(frame.getHeight(), 0);
+                    scrimView.setLayoutParams(sp);
+                }
+                if (wideTop != dialTop || shift != liftedX) {
                     dialTop = wideTop;
-                    Log.i(TAG, "dial placed (landscape) top=" + wideTop + " left=" + left
-                            + " size=" + size);
+                    Log.i(TAG, "dial placed (landscape) top=" + wideTop + " left=" + dialLeft
+                            + " size=" + size + " push=" + shift);
                 }
                 return;
             }
@@ -1204,9 +1318,36 @@ public final class MasterPalette {
 
         /** Drops any lift this page applied, so the shutter can be measured where it really sits. */
         private void resetLift() {
-            if (controlBar != null) controlBar.setTranslationY(0f);
+            if (controlBar != null) {
+                controlBar.setTranslationY(0f);
+                controlBar.setTranslationX(0f);
+            }
             controlBar = null;
             lifted = 0;
+            liftedX = 0;
+        }
+
+        /** Landscape: pushes the shutter row right, so the dial's column stays clear. */
+        private void liftRowX(int px) {
+            if (px < 0) return;
+            // The shutter's own parent is a wrapper the camera re-lays out; the panel container
+            // is the view whose translation actually survives (same reasoning as {@link #liftRow}).
+            View row = findByIds(new String[] {"control_panel_button_layout", "control_panel_layout"});
+            if (row == null) {
+                View shutter = findShutter();
+                row = shutter == null || !(shutter.getParent() instanceof View)
+                        ? null : (View) shutter.getParent();
+            }
+            if (row == null) return;
+            // The push moves the shutter past the container's layout edge; without this the
+            // shifted part would be clipped instead of drawn.
+            if (row instanceof ViewGroup) ((ViewGroup) row).setClipChildren(false);
+            if (row.getParent() instanceof ViewGroup) {
+                ((ViewGroup) row.getParent()).setClipChildren(false);
+            }
+            row.setTranslationX(px);
+            liftedX = px;
+            controlBar = row;
         }
 
         /** The shutter actually on screen: master mode swaps {@code shutter_button} for a stand-in. */
