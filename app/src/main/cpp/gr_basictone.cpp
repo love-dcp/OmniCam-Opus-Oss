@@ -245,13 +245,16 @@ void publishX10LmtNames(const std::string &dir) {
 // is invalidated to force a reload. Both offsets are the same on the X9 and X8 builds (same class).
 void applyProfilePath(void *object) {
     if (activeProfile == kUnknown) return;
-    // Master captures on the X10 palette backend need the baked tables published under the names
-    // that backend opens before the directory is handed over (see publishX10LmtNames).
-    if (activeProfile == kMaster && paletteBackendActive()) {
+    // The X10 palette backend opens LMTPhotoLut0..3 in whatever tree the frame hands over --
+    // the master-colour tree and the GR tree alike. Both bake their tables as LMTLutN, so the
+    // backend's request lands on nothing and readLMTLut dereferences a null path (SIGSEGV on
+    // the GR still thread). Publish the four hard links in each tree before pointing at it.
+    if ((activeProfile == kMaster || activeProfile == kGr) && paletteBackendActive()) {
         static std::string published;
-        if (published != activeMasterDir) {
-            publishX10LmtNames(activeMasterDir);
-            published = activeMasterDir;
+        const char *tree = activeProfile == kGr ? kGrLmtPath : activeMasterDir.c_str();
+        if (tree[0] != 0 && published != tree) {
+            publishX10LmtNames(tree);
+            published = tree;
         }
     }
     char *lmtPath = static_cast<char *>(object) + 0x008;

@@ -187,6 +187,11 @@ public final class MasterPalette {
             new java.util.ArrayList<>();
     /** {@link #NATIVE_PROP}, read once. */
     private static int nativeMode = -1;
+    /** The dial values the write path last pushed; the mode exit clears them back to 0/0. */
+    private static volatile int appliedTone;
+    private static volatile int appliedSat;
+    /** Whether the last mode switch landed in master (professional). */
+    private static boolean inMasterMode;
 
     private MasterPalette() {}
 
@@ -228,6 +233,7 @@ public final class MasterPalette {
         });
         bindToFilterMenu(symbols);
         bindPalettePath();
+        bindModeSwitch(symbols);
         LutProbe.install(classLoader);
         MasterStill.install(classLoader);
         Log.i(TAG, "installed (palette path " + palettePath() + ")");
@@ -449,11 +455,27 @@ public final class MasterPalette {
          * before the next save can read it.
          */
         private void keepAlive() {
-            if (shownTone == 0 && shownSaturation == 0) return;
+            // The mode exit clears the dial; re-asserting it here would tint whatever mode the
+            // user went to (POP films read the same Lut3d state), so master only.
+            if (!inMasterMode) return;
             long now = SystemClock.uptimeMillis();
             if (now - lastKeepAlive < KEEP_ALIVE_MS) return;
             lastKeepAlive = now;
-            write(shownTone, shownSaturation);
+            // The manager is the source of truth now that writes go through the stock apply: the
+            // camera keeps the dial per filter (photo mode's own palette behaves the same) and
+            // restores the new filter's pair on a switch. Re-asserting the panel's last shown
+            // pair here used to overwrite that restore -- the value carried across filters and
+            // outlived the mode. Follow the manager; only re-assert what it already holds.
+            int tone = lutValue("tone");
+            int saturation = lutValue("saturation");
+            if (tone != shownTone || saturation != shownSaturation) {
+                shownTone = tone;
+                shownSaturation = saturation;
+                updateReadout();
+                return;
+            }
+            if (tone == 0 && saturation == 0) return;
+            write(tone, saturation);
         }
 
         /**
@@ -952,6 +974,14 @@ public final class MasterPalette {
             }
         }
 
+        /** The pipeline was cleared on the mode exit; the dial reads 0 the next time it comes up. */
+        private void resetValues() {
+            pending = false;
+            shownTone = 0;
+            shownSaturation = 0;
+            updateReadout();
+        }
+
         private void dismissOverlay() {
             flushPending();
             final int tone = shownTone;
@@ -972,7 +1002,9 @@ public final class MasterPalette {
             if (tone != 0 || saturation != 0) {
                 for (int delay : new int[] {350, 900}) {
                     decor.postDelayed(() -> {
-                        if (!stopped) write(tone, saturation);
+                        // A mode switch cleared the dial on the way out; only master keeps the
+                        // effect alive, otherwise the rewrite would tint the mode it landed in.
+                        if (!stopped && inMasterMode) write(tone, saturation);
                     }, delay);
                 }
             }
@@ -1223,6 +1255,58 @@ public final class MasterPalette {
 
     // --- the write path ------------------------------------------------------------------------
 
+    /**
+     * The professional apply parks its tone/saturation in state that outlives the mode: the shared
+     * Lut3d fusion (which POP films also read, so a dial left non-zero tinted every film) and the
+     * still scalars. Leaving master hands it back -- the same end state as a manual reset, and the
+     * dial reads 0 when master comes back.
+     */
+    private static void bindModeSwitch(Symbols symbols) {
+        try {
+            XposedBridge.hookMethod(symbols.method("ModeSwitch.switch"), new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam x) {
+                    if (x.args.length < 2 || !(x.args[1] instanceof String)) return;
+                    boolean master = TAG_PRO.equals(x.args[1]);
+                    if (master == inMasterMode) return;
+                    boolean leaving = inMasterMode;
+                    inMasterMode = master;
+                    if (leaving) clearDialOnModeExit();
+                }
+            });
+            Log.i(TAG, "bound to mode switch (dial clears on leaving master)");
+        } catch (Throwable error) {
+            Log.e(TAG, "mode switch binding failed", error);
+        }
+    }
+
+    /** Pushes 0/0 through the same paths the write path used, so no mode inherits the dial. */
+    private static void clearDialOnModeExit() {
+        if (appliedTone == 0 && appliedSat == 0) return;
+        appliedTone = 0;
+        appliedSat = 0;
+        if (nativeMode() && writeNative(0, 0)) {
+            Log.i(TAG, "dial cleared on leaving master");
+            return;
+        }
+        Object manager = null;
+        try {
+            manager = lut();
+            if (manager != null) {
+                XposedHelpers.callMethod(manager, "t", 0, true);
+                XposedHelpers.callMethod(manager, saturationSetter(manager), 0, true);
+                releasePalette();
+            }
+        } catch (Throwable error) {
+            Log.e(TAG, "dial clear (lut) failed", error);
+        }
+        if (stillScalar()) {
+            writeData("tone", 0);
+            writeData("saturation", 0);
+        }
+        for (Session session : sessions()) session.resetValues();
+        Log.i(TAG, "dial cleared on leaving master");
+    }
+
     private static void write(int tone, int saturation) {
         if (nativeMode()) {
             // The stock professional apply -- what the native 参数栏 calls and what the reference
@@ -1248,6 +1332,8 @@ public final class MasterPalette {
                 } else {
                     armPalette();
                 }
+                appliedTone = tone;
+                appliedSat = saturation;
             }
         } catch (Throwable error) {
             Log.e(TAG, "lut write failed", error);
@@ -1276,6 +1362,8 @@ public final class MasterPalette {
             Object apply = XposedHelpers.newInstance(XposedHelpers.findClass(PRESENTER_APPLY, loader), presenter);
             XposedHelpers.callMethod(apply, "a", tone, toneKey);
             XposedHelpers.callMethod(apply, "a", saturation, satKey);
+            appliedTone = tone;
+            appliedSat = saturation;
             Log.i(TAG, "native apply tone=" + tone + " saturation=" + saturation);
             return true;
         } catch (Throwable error) {

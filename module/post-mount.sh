@@ -126,6 +126,20 @@ else
     # survives and would keep feeding X9U libraries to the X8U camera even after the update.
     detach_if_bound /odm/lib64/libAlgoInterface.so
     detach_if_bound /odm/lib64/libmsnativefilter.so
+    # POP fish-eye opt-in (persist.omnicam.aura.fisheye=1): mount the patched renderer the X9U
+    # build ships (Muse's x8u-fix payload, measured working on PKJ110 -- preview and still both
+    # carry the lens). The stock X8U renderer has no fisheye shader at all, so without this mount
+    # the tile previews flat. Any other value keeps the stock renderer, as before.
+    if [ "$(getprop persist.omnicam.aura.fisheye 2>/dev/null)" = "1" ]; then
+        MSNF_PKJ="$MODDIR/payload/algo/libmsnativefilter_pkj110.so"
+        if [ -f "$MSNF_PKJ" ] && [ -f /odm/lib64/libmsnativefilter.so ]; then
+            chown root:root "$MSNF_PKJ" && chmod 0644 "$MSNF_PKJ" &&
+                chcon u:object_r:same_process_hal_file:s0 "$MSNF_PKJ" &&
+                ls -Z "$MSNF_PKJ" | grep -q ':same_process_hal_file:' &&
+                mount --bind "$MSNF_PKJ" /odm/lib64/libmsnativefilter.so &&
+                log "PKJ110: fisheye renderer mounted"
+        fi
+    fi
 
     # Palette-backend switch, on by default. X8U stock libBasicTonePhoto.so has no palette code,
     # so the 影调/饱和度 panel renders in preview and the JPEG comes back uncoloured; X10's

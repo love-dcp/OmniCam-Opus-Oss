@@ -105,6 +105,16 @@ for ORIGINAL in /odm/etc/camera/basictone/lmt/*; do
             ;;
     esac
 done
+# The X10 palette backend (persist.omnicam.palettebt=1) opens LMTPhotoLut0..3 in whatever LMT
+# tree the frame hands over -- the GR tree included -- while GR bakes its tables as LMTLutN
+# only. Publish the four names as plain copies of the GR tree's own tables so readLMTLut
+# never lands on a null path (SIGSEGV on the GR still thread) or silently falls back to the
+# host tree's ungraded tables.
+for i in 0 1 2 3; do
+    if [ -f "$OUT/LMTLut$i" ] && [ ! -e "$OUT/LMTPhotoLut$i" ]; then
+        cp "$OUT/LMTLut$i" "$OUT/LMTPhotoLut$i"
+    fi
+done
 chown -R "$APP_UID:$APP_UID" "$APP/files/ricoh_gr"
 restorecon -R "$APP/files/ricoh_gr"
 

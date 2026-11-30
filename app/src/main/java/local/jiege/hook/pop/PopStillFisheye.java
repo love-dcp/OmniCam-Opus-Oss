@@ -1,5 +1,6 @@
 package local.jiege.hook.pop;
 
+import android.os.Environment;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
@@ -7,10 +8,19 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.RadialGradient;
 import android.graphics.Shader;
+import android.os.SystemClock;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import local.jiege.hook.common.JpegExif;
 import local.jiege.hook.common.Log;
 
@@ -18,19 +28,24 @@ import local.jiege.hook.common.Log;
  * POP fish-eye, still half, done in software.
  *
  * <p>On PKJ110 the lens previews correctly once the Meishe library is swapped in, but the saved
- * frame never carries it: the still is produced by APS, whose fish-eye parameter the X8U engine does
- * not read ({@code mbFishEyeEnable} stays false, and the {@code retro_fish_eye_enable} channel only
- * reaches the preview). The V4 port sidesteps that by warping the finished JPEG, and the measurement
- * here matches its output: the lens is replaced by a circular barrel projection painted over black.
+ * frame never carries it: the still is produced by APS, whose fish-eye parameter the X8U engine
+ * does not read. The V4 port sidesteps that by warping the finished JPEG.
  *
- * <p>The hook is the last place the camera has the image as bytes:
- * {@code FormatConverter.getDataFromHardwareBuffer} hands the encoder's output to the saver. The
- * buffer is decoded, warped with a 48 x 48 mesh ({@code Canvas.drawBitmapMesh}), the original Exif
- * segment is spliced back in and the result takes the place of the original bytes.
+ * <p>Measured 2026-11-30 on 7.006.352: the saver first publishes a plain JPEG, then a background
+ * pass rewrites the same file in place into a jxrs container (front main image, payload region,
+ * JSON index, "jxrs" trailer). Neither {@code File.renameTo} nor {@code Files.move} fires for the
+ * final content and the bytes {@code FormatConverter.getDataFromHardwareBuffer} returns are
+ * discarded, so both legacy paths below stay as cheap probes only. The point that decides the
+ * gallery item is the write itself: a {@link FileObserver} on the camera save directory warps the
+ * file after each {@code CLOSE_WRITE} -- a plain JPEG wholesale, a container by replacing only its
+ * front main image with a warped one padded back to the original length, so every payload offset
+ * in the container index stays valid.
  *
- * <p>Only runs while the POP lens is on ({@link PopFisheyeSupport#lensRequested()}), only for real
- * stills, and only for JPEG payloads. {@code persist.omnicam.fisheye.still=0} turns it off without a
- * rebuild.
+ * <p>Outputs carry a JPEG COM marker ("OpusFX4"); payloads carrying any OpusFX stamp are skipped,
+ * which makes the whole pipeline idempotent against repeated writes.
+ *
+ * <p>Only runs while the POP lens is on ({@link PopFisheyeSupport#lensRequested()}).
+ * {@code persist.omnicam.fisheye.still=0} turns it off without a rebuild.
  */
 public final class PopStillFisheye {
     private static final String TAG = "PopStillFish";
@@ -38,11 +53,31 @@ public final class PopStillFisheye {
     private static final String PROP = "persist.omnicam.fisheye.still";
     /** Below this a payload is a thumbnail or a preview dump, never the frame the user keeps. */
     private static final int MIN_STILL_BYTES = 900 * 1024;
+    /**
+     * Region floor inside a container. The half-resolution display images the gallery renders
+     * from run ~700 KB on framed (inst film) stills -- the frame crop shrinks them below the
+     * still floor, which is exactly why framed shots showed no effect while unframed ones did
+     * (measured 2026-11-30 21:38). 300 KB still excludes the ~25 KB thumbnail.
+     */
+    private static final int MIN_REGION_BYTES = 300 * 1024;
     /** Mesh resolution; V4 uses 48 and it is smooth enough at 50 MP without costing seconds. */
     private static final int MESH = 48;
-    /** {@code Math.atan(r) / (r * PI / 4)} at r -> 0. */
-    private static final double CENTRE_SLOPE = 4.0 / Math.PI;
+    /** COM-segment prefix stamped on warped output; any version means "already warped". */
+    private static final String MARK = "OpusFX4";
+    private static final String MARK_PREFIX = "OpusFX";
+    /** Only files whose name ends like this are candidate stills. */
+    private static final String SUFFIX = ".jpg";
     private static volatile boolean installed;
+    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
+    /**
+     * Scanner window state. inotify is unreliable on the FUSE-backed {@code /storage/emulated}
+     * (measured: no {@code CLOSE_WRITE} ever reaches the camera process), so the watcher below is
+     * a plain poller, armed by the converter probe when a capture happens and sweeping the save
+     * directory every two seconds until shortly after the background container rewrite lands.
+     */
+    private static volatile long windowFrom;
+    private static volatile long windowUntil;
+    private static Thread scanner;
 
     private PopStillFisheye() {}
 
@@ -53,30 +88,229 @@ public final class PopStillFisheye {
             Log.i(TAG, "still fish-eye off by property");
             return;
         }
+        // A wide first window also picks up stills taken shortly before the process restarted.
+        startWatching(System.currentTimeMillis() - 15 * 60_000);
+        // Cheap probes: on 7.006.352 neither decides the saved file, but keeping them means the
+        // log still shows when a still passes through, and older builds that route the saver
+        // through the converter or a rename keep working.
         try {
             Class<?> converter = XposedHelpers.findClass(CONVERTER, classLoader);
             XposedBridge.hookAllMethods(converter, "getDataFromHardwareBuffer", new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam param) {
                     if (!PopFisheyeSupport.lensRequested()) return;
                     Object result = param.getResult();
-                    if (!(result instanceof byte[])) return;
-                    byte[] jpeg = (byte[]) result;
-                    if (!isStillJpeg(jpeg)) return;
-                    try {
-                        byte[] warped = render(jpeg);
-                        if (warped != null && warped.length > 0) {
-                            param.setResult(warped);
-                            Log.i(TAG, "still warped " + jpeg.length + " -> " + warped.length);
-                        }
-                    } catch (Throwable error) {
-                        Log.e(TAG, "still fish-eye failed", error);
+                    if (result instanceof byte[] && ((byte[]) result).length >= MIN_STILL_BYTES) {
+                        Log.i(TAG, "still seen via converter, " + ((byte[]) result).length + "B");
+                        startWatching(System.currentTimeMillis() - 5_000);
                     }
                 }
             });
-            Log.i(TAG, "still fish-eye installed on " + CONVERTER);
-        } catch (Throwable error) {
-            Log.e(TAG, "still fish-eye unavailable", error);
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> files = Class.forName("java.nio.file.Files");
+            XposedBridge.hookAllMethods(files, "move", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.args == null || param.args.length < 2) return;
+                        if (!(param.args[0] instanceof Path) || !(param.args[1] instanceof Path)) return;
+                        handlePublish(((Path) param.args[0]).toFile(),
+                            ((Path) param.args[1]).toFile(), "move");
+                    } catch (Throwable error) {
+                        Log.e(TAG, "still fish-eye (move) failed", error);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+        try {
+            XposedHelpers.findAndHookMethod(File.class, "renameTo", File.class, new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        handlePublish((File) param.thisObject, (File) param.args[0], "renameTo");
+                    } catch (Throwable error) {
+                        Log.e(TAG, "still fish-eye (rename) failed", error);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+        Log.i(TAG, "still fish-eye installed");
+    }
+
+    /** Arms the sweep window and starts the poller once. */
+    private static void startWatching(long from) {
+        windowFrom = from;
+        windowUntil = System.currentTimeMillis() + 240_000;
+        synchronized (PopStillFisheye.class) {
+            if (scanner != null) return;
+            final File dir = new File(Environment.getExternalStoragePublicDirectory(
+                Environment.DIRECTORY_DCIM), "Camera");
+            scanner = new Thread(new Runnable() {
+                @Override public void run() {
+                    while (true) {
+                        try {
+                            long now = System.currentTimeMillis();
+                            if (PopFisheyeSupport.lensRequested() && now < windowUntil) {
+                                File[] files = dir.listFiles();
+                                if (files != null) {
+                                    for (File file : files) {
+                                        String name = file.getName();
+                                        if (name.startsWith(".") || !name.toLowerCase().endsWith(SUFFIX)) continue;
+                                        if (file.lastModified() < windowFrom) continue;
+                                        handleFileAfterClose(file);
+                                    }
+                                }
+                            }
+                        } catch (Throwable error) {
+                            Log.e(TAG, "still sweep failed", error);
+                        }
+                        SystemClock.sleep(2_000);
+                    }
+                }
+            }, "opus-still-sweep");
+            scanner.setDaemon(true);
+            scanner.start();
+            Log.i(TAG, "still fish-eye sweeping " + dir.getAbsolutePath());
         }
+    }
+
+    /** Runs after the saver closed a file: warp it, in place, once. */
+    private static void handleFileAfterClose(File file) {
+        if (file.length() < MIN_STILL_BYTES) return;
+        if (!PopFisheyeSupport.lensRequested()) return;
+        byte[] jpeg = readAll(file);
+        if (jpeg == null || !isStillJpeg(jpeg) || hasMark(jpeg)) return;
+        byte[] out = isContainer(jpeg) ? warpContainer(jpeg) : render(jpeg);
+        if (out == null || out.length == 0) return;
+        if (replaceInPlace(file, out)) {
+            Log.i(TAG, "still warped at close: " + file.getName()
+                + " " + jpeg.length + " -> " + out.length);
+        }
+    }
+
+    /** Same decision tree for the legacy move/rename path; the move then publishes warped bytes. */
+    private static void handlePublish(File source, File target, String via) {
+        if (source == null || target == null) return;
+        String name = source.getName();
+        if (name.startsWith(".")) return;
+        if (!PopFisheyeSupport.lensRequested()) return;
+        if (!source.isFile() || !name.toLowerCase().endsWith(SUFFIX)) return;
+        if (source.length() < MIN_STILL_BYTES) return;
+        byte[] jpeg = readAll(source);
+        if (jpeg == null || !isStillJpeg(jpeg) || hasMark(jpeg)) return;
+        byte[] out = render(jpeg);
+        if (out == null || out.length == 0) return;
+        if (replaceInPlace(source, out)) {
+            Log.i(TAG, "still warped at " + via + ": " + name
+                + " " + jpeg.length + " -> " + out.length);
+        }
+    }
+
+    /** A container ends with the "jxrs" magic plus a little-endian index length. */
+    private static boolean isContainer(byte[] data) {
+        return data.length > 8 && data[data.length - 8] == 'j'
+            && data[data.length - 7] == 'x' && data[data.length - 6] == 'r'
+            && data[data.length - 5] == 's';
+    }
+
+    /**
+     * Warps every top-level JPEG inside the container, each padded back to its exact original
+     * length so the payload region and the JSON index stay byte-identical. The gallery renders the
+     * photo from the container's embedded source image ({@code src.image}), not from the front
+     * image, so replacing only the front image changes nothing on screen -- measured 2026-11-30
+     * 21:12, hence the multi-region sweep. Measured shapes: a 26 MP front image, a 26 MP
+     * {@code src.image} and two 6.5 MP helpers; all are warped.
+     */
+    private static byte[] warpContainer(byte[] data) {
+        java.util.ArrayList<int[]> regions = new java.util.ArrayList<int[]>();
+        int at = 0;
+        while (at + 4 <= data.length) {
+            int soi = findSoi(data, at);
+            if (soi < 0) break;
+            int end = jpegEnd(data, soi);
+            if (end < 0) { at = soi + 3; continue; }
+            if (end - soi >= MIN_REGION_BYTES) regions.add(new int[] {soi, end});
+            at = end;
+        }
+        if (regions.isEmpty()) return null;
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream(data.length);
+            int cursor = 0;
+            for (int[] region : regions) {
+                int length = region[1] - region[0];
+                out.write(data, cursor, region[0] - cursor);          // gap bytes stay as-is
+                byte[] seg = new byte[length];
+                System.arraycopy(data, region[0], seg, 0, length);
+                byte[] warped = null;
+                for (int quality : new int[] {96, 90, 85, 80, 75}) {
+                    byte[] candidate = render(seg, quality);
+                    if (candidate == null) break;                     // undecodable: keep original
+                    if (candidate.length <= length - 64) { warped = candidate; break; }
+                }
+                if (warped != null) {
+                    out.write(warped, 0, warped.length);
+                    padWithCom(out, length - warped.length);
+                } else {
+                    out.write(seg, 0, seg.length);
+                }
+                cursor = region[1];
+            }
+            out.write(data, cursor, data.length - cursor);
+            return out.toByteArray();
+        } catch (Throwable error) {
+            return null;
+        }
+    }
+
+    /** Offset of the next SOI marker at or after {@code from}, or -1. */
+    private static int findSoi(byte[] d, int from) {
+        for (int i = from; i + 2 < d.length; i++) {
+            if (d[i] == (byte) 0xFF && d[i + 1] == (byte) 0xD8 && d[i + 2] == (byte) 0xFF) return i;
+        }
+        return -1;
+    }
+
+    /**
+     * Walks the JPEG segment chain from {@code start} and returns the offset just past its EOI, or
+     * -1. Segment lengths are trusted; the entropy stream after SOS runs to the first EOI.
+     */
+    private static int jpegEnd(byte[] d, int start) {
+        int i = start + 2;
+        while (i + 3 < d.length) {
+            if (d[i] != (byte) 0xFF) { i++; continue; }
+            int m = d[i + 1] & 0xFF;
+            if (m == 0xFF) { i++; continue; }
+            if (m == 0xD9) return i + 2;
+            if (m == 0x01 || (m >= 0xD0 && m <= 0xD7)) { i += 2; continue; }
+            int len = ((d[i + 2] & 0xFF) << 8) | (d[i + 3] & 0xFF);
+            if (len < 2) return -1;
+            if (m == 0xDA) {
+                i += 2 + len;
+                while (i + 1 < d.length) {
+                    if (d[i] == (byte) 0xFF && d[i + 1] == (byte) 0xD9) return i + 2;
+                    i++;
+                }
+                return -1;
+            }
+            i += 2 + len;
+        }
+        return -1;
+    }
+
+    /**
+     * Appends exactly {@code fill} bytes of padding: COM segments (4-byte header + payload) while
+     * the remainder allows one, then raw zero bytes for a tiny leftover. Every byte is accounted
+     * for -- an earlier draft forgot the 4 header bytes per segment, which shifted the whole
+     * payload region and broke the container index (2026-11-30 21:14, +80 bytes over 20 segments).
+     */
+    private static void padWithCom(ByteArrayOutputStream out, int fill) throws Throwable {
+        while (fill >= 4 + 2) {
+            int seg = Math.min(fill - 4, 65535 - 2);
+            out.write(0xFF); out.write(0xFE);
+            int len = seg + 2;
+            out.write((len >> 8) & 0xFF); out.write(len & 0xFF);
+            for (int k = 0; k < seg; k++) out.write(0);
+            fill -= seg + 4;
+        }
+        for (; fill > 0; fill--) out.write(0);
     }
 
     private static boolean enabled() {
@@ -96,8 +330,93 @@ public final class PopStillFisheye {
             && (data[2] & 0xFF) == 0xFF;
     }
 
-    /** Decode, warp, re-encode with the original Exif segment put back on top. */
+    /** Reads a whole file, or null when it cannot be read before the saver wins the race. */
+    private static byte[] readAll(File file) {
+        FileInputStream in = null;
+        try {
+            in = new FileInputStream(file);
+            ByteArrayOutputStream out = new ByteArrayOutputStream((int) Math.min(file.length(), Integer.MAX_VALUE - 8));
+            byte[] chunk = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(chunk)) > 0) out.write(chunk, 0, read);
+            return out.toByteArray();
+        } catch (Throwable error) {
+            return null;
+        } finally {
+            if (in != null) try { in.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
+     * Writes {@code bytes} over {@code file} through a same-directory temp file and an atomic
+     * move, so a crash mid-write never leaves a half image behind. True when the swap happened.
+     * The temp name starts with a dot, which the CLOSE_WRITE filter skips -- no observer loop.
+     */
+    private static boolean replaceInPlace(File file, byte[] bytes) {
+        File temp = null;
+        try {
+            temp = File.createTempFile(".opusfx-", ".tmp", file.getParentFile());
+            FileOutputStream out = new FileOutputStream(temp);
+            try {
+                out.write(bytes);
+                out.getFD().sync();
+            } finally {
+                out.close();
+            }
+            Path from = temp.toPath();
+            Path to = file.toPath();
+            try {
+                Files.move(from, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (Throwable atomicUnsupported) {
+                Files.move(from, to, StandardCopyOption.REPLACE_EXISTING);
+            }
+            return true;
+        } catch (Throwable error) {
+            if (temp != null && temp.exists()) try { temp.delete(); } catch (Throwable ignored) {}
+            Log.i(TAG, "in-place replace failed on " + file.getName() + ": " + error);
+            return false;
+        }
+    }
+
+    /**
+     * True when the payload already carries any OpusFX revision marker (in its first 4 KiB).
+     * Matching every revision keeps files touched by older builds out of the way even after the
+     * marker version moves on.
+     */
+    private static boolean hasMark(byte[] jpeg) {
+        int limit = Math.min(jpeg.length, 4096) - 6;
+        for (int i = 2; i < limit; i++) {
+            if (jpeg[i] == 'O' && jpeg[i + 1] == 'p' && jpeg[i + 2] == 'u' && jpeg[i + 3] == 's'
+                && jpeg[i + 4] == 'F' && jpeg[i + 5] == 'X') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Inserts the {@link #MARK} as a JPEG COM segment right after the SOI marker. */
+    private static byte[] insertMark(byte[] jpeg) {
+        if (hasMark(jpeg)) return jpeg;
+        int commentLength = MARK.length() + 2;           // segment length counts itself
+        byte[] out = new byte[jpeg.length + 2 + 2 + commentLength];
+        out[0] = jpeg[0];
+        out[1] = jpeg[1];                                 // SOI
+        int at = 2;
+        out[at++] = (byte) 0xFF;
+        out[at++] = (byte) 0xFE;                          // COM
+        out[at++] = (byte) ((commentLength >> 8) & 0xFF);
+        out[at++] = (byte) (commentLength & 0xFF);
+        for (int k = 0; k < MARK.length(); k++) out[at++] = (byte) MARK.charAt(k);
+        System.arraycopy(jpeg, 2, out, at, jpeg.length - 2);
+        return out;
+    }
+
+    /** Decode, warp, re-encode at {@code quality} with the original Exif segment put back on top. */
     private static byte[] render(byte[] jpeg) {
+        return render(jpeg, 96);
+    }
+
+    private static byte[] render(byte[] jpeg, int quality) {
         BitmapFactory.Options options = new BitmapFactory.Options();
         options.inPreferredConfig = Bitmap.Config.ARGB_8888;
         Bitmap source = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, options);
@@ -106,8 +425,8 @@ public final class PopStillFisheye {
         try {
             warped = circular(source);
             ByteArrayOutputStream out = new ByteArrayOutputStream(jpeg.length);
-            if (!warped.compress(Bitmap.CompressFormat.JPEG, 96, out)) return null;
-            return JpegExif.splice(jpeg, out.toByteArray());
+            if (!warped.compress(Bitmap.CompressFormat.JPEG, quality, out)) return null;
+            return insertMark(JpegExif.splice(jpeg, out.toByteArray()));
         } finally {
             if (warped != null && warped != source) warped.recycle();
             source.recycle();
@@ -115,10 +434,14 @@ public final class PopStillFisheye {
     }
 
     /**
-     * The circular projection. For every mesh vertex the destination coordinate is normalised by the
-     * short half extent, run through {@code atan(r) / (r * PI / 4)} and scaled back by the circle
-     * radius, so the centre is magnified and the rim is squeezed; the corners fall outside and stay
-     * black. A radial gradient fading over the last pixel softens the rim the way the preview does.
+     * The circular projection. The base mapping {@code dest(r) = A * atan(r)} (A = 0.997*4/PI,
+     * the V4 still math) fills the disc with the inscribed circle but on a normal-field input
+     * reads as a plain circular crop -- measured against the V4 sample IMG20261130073543, whose
+     * disc geometry is identical. The look the user calls fisheye is the ACCIDENTAL double pass
+     * the 3.1.46 -> 3.1.47 mark bump produced, so the composite is baked in as one mapping:
+     * {@code dest(r) = A * atan(A * atan(r))} -- same disc rim, stronger centre magnification and
+     * rim squeeze. Corners fall outside and stay black; a radial gradient fading over the last
+     * pixel softens the rim the way the preview does.
      */
     private static Bitmap circular(Bitmap source) {
         int width = source.getWidth();
@@ -127,6 +450,8 @@ public final class PopStillFisheye {
         float cy = height * 0.5f;
         float base = Math.min(cx, cy);
         float radius = base * 0.997f;
+        // Dimensionless double-pass gain: dest(r) = A*atan(A*atan(r)), r normalised by base.
+        double gain = 0.997 * 4.0 / Math.PI;
         float[] verts = new float[(MESH + 1) * (MESH + 1) * 2];
         int at = 0;
         for (int y = 0; y <= MESH; y++) {
@@ -134,11 +459,11 @@ public final class PopStillFisheye {
             for (int x = 0; x <= MESH; x++) {
                 float nx = (x / (float) MESH * width - cx) / base;
                 double r = Math.hypot(nx, ny);
-                double slope = r < 1e-6
-                    ? CENTRE_SLOPE
-                    : Math.atan(r) / (r * Math.PI / 4.0);
-                verts[at++] = (float) (nx * slope) * radius + cx;
-                verts[at++] = (float) (ny * slope) * radius + cy;
+                double k = r < 1e-6
+                    ? base * gain * gain
+                    : base * gain * Math.atan(gain * Math.atan(r)) / r;
+                verts[at++] = (float) (nx * k) + cx;
+                verts[at++] = (float) (ny * k) + cy;
             }
         }
         Bitmap out = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
