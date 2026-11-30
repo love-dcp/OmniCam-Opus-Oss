@@ -79,6 +79,16 @@ public final class CompositionEntryColumn {
         if (observer.isAlive()) observer.removeOnPreDrawListener(state);
     }
 
+    /** The entry view on screen, or null while there is none. */
+    static View entry() {
+        synchronized (attached) {
+            for (View view : attached.keySet()) {
+                if (view.isShown()) return view;
+            }
+        }
+        return null;
+    }
+
     /** One entry view, kept on the column of the button it stands above. */
     private static final class Attached implements ViewTreeObserver.OnPreDrawListener {
         private final View entry;

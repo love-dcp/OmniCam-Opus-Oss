@@ -296,7 +296,8 @@ final class AiCompositionCloud {
 
         /**
          * The cloud answers {data:{zoom,center[2],reason}} with the centre on a 768x1024 canvas. The camera drops
-         * crops below zoom 1.2, so the zoom is held to that.
+         * crops below zoom 1.2, so the zoom is held to that. Modes that only have focal lengths (哈苏超清) get the
+         * nearest of them, so the crop above matches the lens the camera will actually use.
          */
         static Box parse(String cloud) {
             try {
@@ -305,6 +306,8 @@ final class AiCompositionCloud {
                 JSONArray center = data.optJSONArray("center");
                 if (center == null || center.length() < 2) return null;
                 double zoom = Math.max(data.optDouble("zoom", MIN_ZOOM), MIN_ZOOM);
+                // A mode without the zoom ring only takes its own focal lengths (CompositionZoom).
+                zoom = CompositionZoom.snap((float) zoom);
                 Box box = new Box(zoom, center.getInt(0), center.getInt(1), data.optString("reason", ""));
                 return box.right > box.left && box.bottom > box.top ? box : null;
             } catch (Throwable error) {
@@ -344,6 +347,9 @@ final class AiCompositionCloud {
                     .put("confidenceLevel", 100)
                     .put("compositionDesc", description));
             }
+            // The composition's own zoom step is a state-machine decision; some modes never reach it,
+            // so the lens follows the suggestion from here (CompositionZoom).
+            CompositionZoom.follow((float) boxes.get(0).zoom);
             return new JSONObject().put("outputNum", crops.length()).put("crops", crops).toString();
         } catch (Throwable error) {
             Log.e(TAG, "camera json failed", error);

@@ -43,6 +43,19 @@ public final class AiComposition {
     private static final String REAL_SCENE = "com.oplus.feature.aicomposition.realscene.support";
     /** Inspiration composition: pick a reference shot and match it. */
     private static final String INSPIRATION = "com.oplus.feature.aicomposition.inspiration.support";
+    /**
+     * Keeps the presenter's debug text on the viewfinder.
+     *
+     * <p>{@code wb.h3.W3()} builds the block that sits in the top-left corner of the preview -
+     * {@code Zoom:}, {@code Crop:}, {@code Track:}, {@code 图像审核}, {@code Sat Mapping} - and
+     * pushes it into {@code CompositionViewDelegate.f2} (a TextView) through
+     * {@code CompositionViewDelegate.g2}. It is the camera's own readout, written every round, and
+     * it was handy while 哈苏超清 was being brought up but has no place in normal shooting. Off
+     * unless this property asks for it back.
+     */
+    private static final String TEXT_PROP = "persist.omnicam.aicomposition.text";
+    /** The composition presenter; the class that owns the debug block. */
+    private static final String PRESENTER = "wb.h3";
 
     private static volatile boolean delivered;
     /** The preview frame the composition processor is working on, for the cloud request. */
@@ -71,6 +84,47 @@ public final class AiComposition {
         Log.guard(TAG, "streaming", () -> installStreaming(helper, loader));
         Log.guard(TAG, "tracker", () -> installTracker(helper));
         Log.guard(TAG, "reset", () -> installReset(helper));
+        // A mode with focal lengths but no zoom ring (哈苏超清) has to be asked for one of them.
+        Log.guard(TAG, "focal lengths", () -> CompositionZoom.installCamera(loader));
+        if (!textWanted()) {
+            Log.guard(TAG, "debug text", () -> installDebugTextOff(loader));
+        }
+    }
+
+    /**
+     * Stops the presenter from writing its debug block into the viewfinder.
+     *
+     * <p>{@code W3()} is what builds the string and hands it to
+     * {@code CompositionViewDelegate.f2}; nothing else writes that TextView, and the round itself
+     * does not depend on it, so the method is stopped before it produces anything and the view is
+     * hidden in case an earlier round already filled it. Both field names are the obfuscated ones
+     * of camera 7.006.352 - if a later build renames them the hook simply does nothing, which is
+     * the same as leaving the text on.
+     */
+    private static void installDebugTextOff(ClassLoader loader) {
+        Class<?> presenter = XposedHelpers.findClass(PRESENTER, loader);
+        XposedBridge.hookAllMethods(presenter, "W3", new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam param) {
+                hideText(param.thisObject);
+                param.setResult(null);
+            }
+        });
+        Log.i(TAG, "composition debug text silenced");
+    }
+
+    private static void hideText(Object presenter) {
+        try {
+            Object delegate = XposedHelpers.getObjectField(presenter, "Q");
+            Object view = XposedHelpers.getObjectField(delegate, "f2");
+            if (view instanceof android.view.View) {
+                android.view.View text = (android.view.View) view;
+                if (text.getVisibility() != android.view.View.GONE) {
+                    text.post(() -> text.setVisibility(android.view.View.GONE));
+                }
+            }
+        } catch (Throwable ignored) {
+            // A field that moved only costs the early hide; W3 is stopped either way.
+        }
     }
 
     /**
@@ -109,10 +163,7 @@ public final class AiComposition {
         });
         XposedBridge.hookAllMethods(adapter, "hasConfigFeature", new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
-                if (param.args.length < 1 || !interesting(param.args[0])) return;
-                if (Boolean.TRUE.equals(param.getResult())) return;
-                param.setResult(Boolean.TRUE);
-                Log.i(TAG, "gate opened hasConfigFeature " + param.args[0]);
+                answer(param, "hasConfigFeature");
             }
         });
         Class<?> config = XposedHelpers.findClass(CAMERA_CONFIG, loader);
@@ -122,17 +173,46 @@ public final class AiComposition {
                     sawConfigQuery = true;
                     Log.i(TAG, "CameraConfig.d hooked, first key " + param.args[0]);
                 }
-                if (param.args.length < 3 || !interesting(param.args[0])) return;
-                if (Boolean.TRUE.equals(param.getResult())) return;
-                param.setResult(Boolean.TRUE);
-                Log.i(TAG, "gate opened CameraConfig.d " + param.args[0]);
+                answer(param, "CameraConfig.d");
             }
         });
-        Log.i(TAG, "composition gates installed");
+        Log.i(TAG, "composition gates installed, debug text "
+            + (textWanted() ? "on" : "off"));
     }
 
     private static boolean interesting(Object key) {
         return REAL_SCENE.equals(key) || INSPIRATION.equals(key);
+    }
+
+    /**
+     * Answers one of the two composition keys. Both are answered true: real-scene is the branch
+     * that frames the viewfinder, inspiration is the panel's other half, and neither is touched -
+     * only the debug text below is silenced.
+     */
+    private static void answer(XC_MethodHook.MethodHookParam param, String source) {
+        if (!(param.method instanceof java.lang.reflect.Method)) return;
+        if (((java.lang.reflect.Method) param.method).getReturnType() != boolean.class) return;
+        if (param.args == null || param.args.length < 1) return;
+        Object key = param.args[0];
+        if (!interesting(key)) return;
+        if (Boolean.TRUE.equals(param.getResult())) return;
+        param.setResult(Boolean.TRUE);
+        Log.i(TAG, "gate " + source + " " + key + " -> true");
+    }
+
+    /** Whether the presenter may write its debug block on the preview; off by default. */
+    private static boolean textWanted() {
+        return "1".equals(prop(TEXT_PROP));
+    }
+
+    private static String prop(String name) {
+        try {
+            Class<?> type = Class.forName("android.os.SystemProperties");
+            return String.valueOf(type.getMethod("get", String.class, String.class)
+                .invoke(null, name, ""));
+        } catch (Throwable error) {
+            return "";
+        }
     }
 
     /**

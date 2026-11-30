@@ -53,5 +53,11 @@ public final class PopPort {
         } catch (Throwable error) {
             Log.e(TAG, "POP fish-eye guard unavailable", error);
         }
+        // The lens only ever reaches the preview on this device; the saved frame is warped here.
+        try {
+            PopStillFisheye.install(classLoader);
+        } catch (Throwable error) {
+            Log.e(TAG, "POP still fish-eye unavailable", error);
+        }
     }
 }

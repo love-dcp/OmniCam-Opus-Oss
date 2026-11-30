@@ -37,10 +37,29 @@ import local.jiege.hook.common.Log;
 public final class PopFisheyeSupport {
     private static final String TAG = "PopFisheye";
     private static final String PROP = "persist.omnicam.aura.fisheye";
+    /** {@code 1} keeps the panel entry but leaves every capture-side signal to the camera. */
+    private static final String PROBE_PROP = "persist.omnicam.feprobe";
     private static final String CAMERA_CONFIG = "com.oplus.camera.configure.CameraConfig";
     private static final String SDK = "com.oplus.ocs.camera.";
     private static final String RETRO_MODE = "retroCamera";
     private static final String FISH_KEY = "KEY_RETRO_FILTER_FISH_EYE_ENALE";
+    /**
+     * The one APS parameter the capture engine reads for the lens, verbatim from
+     * {@code libAlgoInterface}.
+     *
+     * <p>It sits next to {@code retroFilterLightflowTimeStep} in the engine's string table, i.e. in
+     * the same block of filter parameters, and the engine logs the value it read as
+     * {@code retroFishEyeEnable: %d, frameScale: %s} right before it hands the frame to Meishe. That
+     * log line is the only place the still half can be confirmed from outside, so it is what the
+     * device test looks for.
+     */
+    private static final String ENGINE_FLAG = "retro_fish_eye_enable";
+    /** The APS parameter map itself: the engine compares names as strings, so this is the channel. */
+    private static final String APS_PARAMETERS =
+        "com.oplus.ocs.camera.consumer.apsAdapter.adapter.ApsParameters";
+    /** The SDK client that owns the still request; {@code beforeCapture} is its first step. */
+    private static final String APS_CLIENT =
+        "com.oplus.ocs.camera.consumer.apsAdapter.APSClient";
     /** The mode panel's persistence, owned by the camera process this class is running in. */
     private static final String DB_PATH = "/data/user/0/com.oplus.camera/databases/mode_data.db";
 
@@ -69,10 +88,15 @@ public final class PopFisheyeSupport {
         java.util.Collections.newSetFromMap(new java.util.WeakHashMap<Object, Boolean>());
     /** The renderer's own id for the fish-eye switch, read from the SDK. */
     private static volatile String fishEyeId;
+    /** Last value logged from the still unit, so the log only carries changes. */
+    private static volatile Boolean lastDrawFlag;
+    /** The camera's loader, kept so the preference read can resolve obfuscated names later. */
+    private static volatile ClassLoader hookLoader;
 
     private PopFisheyeSupport() {}
 
     public static void install(ClassLoader classLoader) {
+        hookLoader = classLoader;
         Log.guard(TAG, "fish-eye lens", () -> installHooks(classLoader));
     }
 
@@ -100,8 +124,22 @@ public final class PopFisheyeSupport {
         XposedBridge.hookAllMethods(config, "getConfigBooleanValue", hook);
         XposedBridge.hookAllMethods(config, "d", hook);
         on = true;
+        if (probeOnly()) {
+            // The 104 build for this device shipped nothing but the renderer library, so the
+            // camera's own still path is assumed to carry the lens on its own. This mode leaves it
+            // alone - only the panel keys are answered and the lens state is tracked - so a still
+            // taken now shows whether that assumption holds or the module's own guesses are what
+            // stand in the way.
+            installLensTracking(classLoader);
+            dumpMaps();
+            Log.i(TAG, "probe mode: no capture-side rewriting");
+            return;
+        }
         installEffectBridge(classLoader);
         installCapture(classLoader);
+        installStillLens(classLoader);
+        installMetaProbe(classLoader);
+        installApsParameter(classLoader);
         Log.i(TAG, "fish-eye lens: answering " + String.join(", ", KEYS) + " = true");
     }
 
@@ -171,52 +209,162 @@ public final class PopFisheyeSupport {
     }
 
     /**
-     * The still is filtered by the IPU filter process unit, and its parameters carry
-     * {@code retro_ccd_fisheye_open} / {@code retro_ccd_fisheye_zoom}. The preview is seen sending
-     * them as true in the log; the image pass keeps them false. Forcing the flag on the parameter
-     * call is enough for that unit to warp the frame.
+     * The saved frame is warped by the IPU filter unit, not by the Meishe renderer the preview uses.
+     *
+     * <p>The X8U camera already carries the still half end to end:
+     * {@code IpuFilterSdk.drawFrame()} reads its own {@code mRetroFishEyeOpen} field and passes it to
+     * {@code FilterIpuAdapter.drawFrame(...)}, which builds a
+     * {@code process.filter.entity.FilterProcessParameter} and calls
+     * {@code setRetroCcdFisheyeOpen(boolean)}; {@code FilterProcessUnit.setParam} copies that into
+     * {@code FilterProcessKey.RETRO_CCD_FISHEYE_OPEN} and hands it to the native filter with the
+     * matching {@code _ZOOM} value. What X8U lacks is only the caller that flips the field for a
+     * still: the field is set from {@code AbstractFilterSdk.setRetroFishEyeOpen}, which the POP page
+     * drives for the live view only, so the capture-time unit reads whatever its instance happens to
+     * carry.
+     *
+     * <p>So the flag is forced where the value is consumed rather than where it is produced: every
+     * {@code setRetroCcdFisheyeOpen} call is answered {@code true} while the lens is on. The field
+     * read at {@code drawFrame} is logged so a device that never reaches the still unit shows up as
+     * a missing line instead of a silent no-op.
      */
-    private static void installIpuFilter(ClassLoader classLoader) {
+    private static void installStillLens(ClassLoader classLoader) {
         try {
-            Class<?> keys = XposedHelpers.findClass(
-                "com.oplus.ocs.camera.ipusdk.processunit.filter.key.FilterProcessKeySDK",
+            Class<?> parameter = XposedHelpers.findClass(
+                "com.oplus.ocs.camera.ipuapi.process.filter.entity.FilterProcessParameter",
                 classLoader);
-            Object openKey = staticFieldOrNull(keys, "RETRO_CCD_FISHEYE_OPEN");
-            Object zoomKey = staticFieldOrNull(keys, "RETRO_CCD_FISHEYE_ZOOM");
-            Class<?> unit = XposedHelpers.findClass(
-                "com.oplus.ocs.camera.ipusdk.processunit.BaseProcessUnitSDK", classLoader);
-            XposedBridge.hookAllMethods(unit, "setProcessParameter", new XC_MethodHook() {
+            XposedBridge.hookAllMethods(parameter, "setRetroCcdFisheyeOpen", new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
-                    if (param.args == null || param.args.length != 2) return;
-                    if (!lensOn && !lensFromPreference()) return;
-                    if (param.args[0] == null) return;
-                    final String key = String.valueOf(param.args[0]);
-                    if (traced.size() < 200 && traced.add("k:" + key)) {
-                        Log.i(TAG, "IPU param " + key + " = " + param.args[1]);
-                    }
-                    if (key.contains("retro_ccd_fisheye_open") || (openKey != null && param.args[0] == openKey)) {
-                        param.args[1] = Boolean.TRUE;
-                        if (traced.add("ipuOpen")) {
-                            Log.i(TAG, "IPU filter retro_ccd_fisheye_open forced true");
-                        }
-                    } else if (key.contains("retro_ccd_fisheye_zoom") || (zoomKey != null && param.args[0] == zoomKey)) {
-                        param.args[1] = Float.valueOf(1.0f);
+                    if (param.args == null || param.args.length != 1) return;
+                    if (!lensRequested()) return;
+                    Object was = param.args[0];
+                    param.args[0] = Boolean.TRUE;
+                    if (traced.add("stillFlag:" + was)) {
+                        Log.i(TAG, "IPU still fish-eye flag " + was + " -> true");
                     }
                 }
             });
-            Log.i(TAG, "IPU filter fish-eye keys hooked");
+            Log.i(TAG, "IPU still fish-eye flag hooked");
         } catch (Throwable error) {
-            Log.i(TAG, "IPU filter hook unavailable: " + error);
+            Log.i(TAG, "IPU still fish-eye hook unavailable: " + error);
+        }
+        try {
+            Class<?> sdk = XposedHelpers.findClass(
+                "com.oplus.camera.filter.ipu.IpuFilterSdk", classLoader);
+            XposedBridge.hookAllMethods(sdk, "drawFrame", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    Boolean flag;
+                    try {
+                        flag = (Boolean) XposedHelpers.getObjectField(param.thisObject,
+                            "mRetroFishEyeOpen");
+                    } catch (Throwable missing) {
+                        return;
+                    }
+                    if (flag.equals(lastDrawFlag)) return;
+                    lastDrawFlag = flag;
+                    Log.i(TAG, "IPU drawFrame mRetroFishEyeOpen=" + flag
+                        + " lens=" + lensOn);
+                }
+            });
+        } catch (Throwable error) {
+            Log.i(TAG, "IPU drawFrame probe unavailable: " + error);
         }
     }
 
-    private static Object staticFieldOrNull(Class<?> type, String name) {
+    /** The lens toggle as the capture side should see it: either signal counts. */
+    static boolean lensRequested() {
+        return lensOn || lensFromPreference();
+    }
+
+    /**
+     * Reads the capture metadata channel the camera writes the lens into.
+     *
+     * <p>{@code hh.z2.r(ImageData)} fills {@code meta_retro_ccd_fisheye_open} from
+     * {@code hh.p1.A0}, and that field is only ever true when {@code hh.e2.x} agrees: the lens
+     * preference, {@code ka.l0.C()} and {@code com.oplus.camera.retro.fisheye.enable}. Watching the
+     * channel shows whether the camera's own still path ran at all, which is what the module needs
+     * to know before it fakes anything: a capture that writes no {@code meta_*} line at all is not
+     * the path the effect takes.
+     */
+    private static void installMetaProbe(ClassLoader classLoader) {
         try {
-            return XposedHelpers.getStaticObjectField(type, name);
-        } catch (Throwable missing) {
-            Log.i(TAG, "no " + name + " on " + type.getSimpleName());
-            return null;
+            Class<?> meta = XposedHelpers.findClass("ch.n", classLoader);
+            XposedBridge.hookAllMethods(meta, "k", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args == null || param.args.length != 2) return;
+                    if (!(param.args[0] instanceof String)) return;
+                    String key = (String) param.args[0];
+                    if (!key.contains("fisheye") && !key.contains("retro")) return;
+                    if (traced.add("meta:" + key + '=' + param.args[1])) {
+                        Log.i(TAG, "meta " + key + " = " + param.args[1]);
+                    }
+                    if (key.contains("fisheye") && lensRequested()) {
+                        param.args[1] = Boolean.TRUE;
+                    }
+                }
+            });
+        } catch (Throwable error) {
+            Log.i(TAG, "meta probe unavailable: " + error);
         }
+    }
+
+    /**
+     * Puts the lens flag into the APS parameter map handed to {@code APSClient.beforeCapture}.
+     *
+     * <p>{@code libAlgoInterface} receives a flat {@code String[]} of {@code name, value} pairs and
+     * compares the names as strings, which is why nothing in the camera dex mentions
+     * {@code retro_fish_eye_enable}: the still half of the lens has never run on this build, so no
+     * constant was ever generated for it. The map is the same one the camera fills with
+     * {@code filter_grain_size} and the other POP params, so a name the engine knows but the camera
+     * does not needs no further plumbing.
+     *
+     * <p>{@code beforeCapture} is the request the still is built from (as opposed to the per-frame
+     * path), so the flag is written there and only there: the preview already warps through the
+     * renderer, and a second switch on the same map would apply the effect twice. Each call is
+     * logged with the map size, because that number tells apart "the still never reaches APS" from
+     * "it does, but the engine ignores the flag".
+     */
+    private static void installApsParameter(ClassLoader classLoader) {
+        try {
+            Class<?> parameters = XposedHelpers.findClass(APS_PARAMETERS, classLoader);
+            Class<?> client = XposedHelpers.findClass(APS_CLIENT, classLoader);
+            XposedBridge.hookAllMethods(client, "beforeCapture", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args == null || param.args.length != 1) return;
+                    Object map = param.args[0];
+                    if (!parameters.isInstance(map)) return;
+                    int size = mapSize(map);
+                    if (traced.add("before:" + size)) {
+                        Log.i(TAG, "APS beforeCapture, " + size + " parameters, lens="
+                            + lensRequested());
+                    }
+                    if (!lensRequested()) return;
+                    try {
+                        XposedHelpers.callMethod(map, "set", ENGINE_FLAG, "1");
+                        if (traced.add("apsFlag")) {
+                            Log.i(TAG, "APS parameter " + ENGINE_FLAG + " = 1");
+                        }
+                    } catch (Throwable error) {
+                        if (traced.add("apsFlagError")) {
+                            Log.i(TAG, "APS parameter failed: " + error);
+                        }
+                    }
+                }
+            });
+            Log.i(TAG, "APS capture parameters hooked");
+        } catch (Throwable error) {
+            Log.i(TAG, "APS parameter hook unavailable: " + error);
+        }
+    }
+
+    /** The map behind {@code ApsParameters}, read only for the log line. */
+    private static int mapSize(Object parameters) {
+        try {
+            Object map = XposedHelpers.getObjectField(parameters, "mMap");
+            if (map instanceof java.util.Map) return ((java.util.Map<?, ?>) map).size();
+        } catch (Throwable ignored) {
+            // a missing field only costs the log line
+        }
+        return -1;
     }
 
     /**
@@ -242,8 +390,70 @@ public final class PopFisheyeSupport {
                 "MS_EFFECT_PARAM_ID_FISH_EYE_ENABLE");
             if (id instanceof String) fishEyeId = (String) id;
             Log.i(TAG, "renderer switch id = " + fishEyeId);
+            installRendererProbe(classLoader, utils);
         } catch (Throwable error) {
             Log.i(TAG, "renderer bridge unavailable: " + error);
+        }
+    }
+
+    /**
+     * Lists what the Meishe SDK offers for the still pass, once per process.
+     *
+     * <p>The SDK ships outside the camera dex (a plugin container), so the capture-side parameter
+     * names cannot be read statically: they are enumerated here instead. Every {@code MsSetEffect*}
+     * method is also wrapped to log the parameter ids the camera actually uses, which is what tells
+     * apart "the still never reaches the renderer" from "it does, but without the fish-eye id".
+     */
+    private static void installRendererProbe(ClassLoader classLoader, Class<?> utils) {
+        if (!traced.add("probe")) return;
+        try {
+            StringBuilder names = new StringBuilder();
+            int count = 0;
+            for (java.lang.reflect.Method method : utils.getDeclaredMethods()) {
+                if (!method.getName().startsWith("MsSetEffect")) continue;
+                if (count++ > 40) break;
+                names.append(method.getName()).append(' ');
+            }
+            Log.i(TAG, "SDK setters: " + names);
+        } catch (Throwable error) {
+            Log.i(TAG, "SDK setter list failed: " + error);
+        }
+        try {
+            StringBuilder ids = new StringBuilder();
+            Class<?> params = XposedHelpers.findClass("com.meicam.effect.sdk.SMsEffectParam",
+                classLoader);
+            for (java.lang.reflect.Field field : params.getDeclaredFields()) {
+                String name = field.getName();
+                String upper = name.toUpperCase(java.util.Locale.ROOT);
+                if (!upper.contains("FISH") && !upper.contains("EYE")) continue;
+                try {
+                    field.setAccessible(true);
+                    ids.append(name).append('=').append(field.get(null)).append(' ');
+                } catch (Throwable ignored) {
+                    // static read only
+                }
+            }
+            Log.i(TAG, "SDK fish-eye ids: " + ids);
+        } catch (Throwable error) {
+            Log.i(TAG, "SDK id list failed: " + error);
+        }
+        XC_MethodHook log = new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam param) {
+                if (param.args == null || param.args.length < 2) return;
+                if (traced.size() > 600) return;
+                String key = param.method.getName().replace("MsSetEffect", "")
+                    + ':' + param.args[0] + '=' + param.args[1]
+                    + '@' + Integer.toHexString(System.identityHashCode(param.thisObject));
+                if (traced.add(key)) Log.i(TAG, "SDK " + key);
+            }
+        };
+        for (java.lang.reflect.Method method : utils.getDeclaredMethods()) {
+            if (!method.getName().startsWith("MsSetEffect")) continue;
+            try {
+                XposedBridge.hookMethod(method, log);
+            } catch (Throwable ignored) {
+                // a method that cannot be hooked is not interesting
+            }
         }
     }
 
@@ -371,9 +581,16 @@ public final class PopFisheyeSupport {
         } catch (Throwable error) {
             Log.i(TAG, "capture hook unavailable: " + error);
         }
-        // Track the lens toggle so the capture hook knows whether the user has it on. The texture
-        // request is the object the lens button drives, and it is also re-seeded from the saved
-        // preference when the page is built, so it is the most reliable signal.
+        installLensTracking(classLoader);
+    }
+
+    /**
+     * Tracks the lens toggle so the capture hook knows whether the user has it on.
+     *
+     * <p>The texture request is the object the lens button drives, and it is also re-seeded from the
+     * saved preference when the page is built, so it is the most reliable signal.
+     */
+    private static void installLensTracking(ClassLoader classLoader) {
         try {
             Class<?> request = XposedHelpers.findClass(
                 "com.oplus.camera.filter.texturepreview.TexturePreviewRequest", classLoader);
@@ -389,6 +606,45 @@ public final class PopFisheyeSupport {
         } catch (Throwable error) {
             Log.i(TAG, "texture request hook unavailable: " + error);
         }
+    }
+
+    /**
+     * Records which of the two native halves the camera process has actually mapped.
+     *
+     * <p>Both are replaced by binding a file over them, and a bind that the app never opens looks
+     * exactly like a patch that does not work. {@code /proc/self/maps} is readable from inside the
+     * process even when the shell cannot read it, so the resolved paths are written next to the
+     * lens state file and logged in one line.
+     */
+    private static void dumpMaps() {
+        StringBuilder hits = new StringBuilder();
+        try {
+            java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.FileReader(
+                "/proc/self/maps"));
+            try {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (!line.contains("AlgoInterface") && !line.contains("msnativefilter")) continue;
+                    int space = line.indexOf(' ');
+                    String path = space < 0 ? line : line.substring(space).trim();
+                    if (hits.indexOf(path) >= 0) continue;
+                    hits.append(path).append('\n');
+                }
+            } finally {
+                reader.close();
+            }
+        } catch (Throwable error) {
+            hits.append("maps failed: ").append(error);
+        }
+        try {
+            java.io.FileOutputStream out = new java.io.FileOutputStream(
+                "/data/user/0/com.oplus.camera/files/fisheye_maps", false);
+            out.write(hits.toString().getBytes("UTF-8"));
+            out.close();
+        } catch (Throwable error) {
+            Log.i(TAG, "maps write failed: " + error);
+        }
+        Log.i(TAG, "native halves mapped: " + hits.toString().replace('\n', ' '));
     }
 
     /**
@@ -422,14 +678,28 @@ public final class PopFisheyeSupport {
         }
     }
 
-    /** The toggle is persisted per mode; ask the same preference the presenter reads. */
-    private static boolean lensFromPreference() {        try {
-            Class<?> prefs = XposedHelpers.findClass("ia.s1", null);
-            Object value = XposedHelpers.callStaticMethod(prefs, "e", RETRO_MODE);
-            return Boolean.TRUE.equals(value);
-        } catch (Throwable error) {
-            return false;
+    /**
+     * The toggle is persisted per mode; ask the same preference the presenter reads.
+     *
+     * <p>{@code ka.l1.e(String)} on the X8U build (7.006.352) is the whole read: it answers true only
+     * for {@code retroCamera} and returns {@code DataManager.b(p9/e.x0, false)}, the same key the
+     * presenter's {@code h(String, boolean)} writes when the lens is tapped. {@code ia.s1} is the
+     * name this call had in the build the class was ported from, kept as a fallback so the lens state
+     * still resolves if the obfuscated name moves.
+     */
+    private static boolean lensFromPreference() {
+        ClassLoader loader = hookLoader;
+        if (loader == null) return false;
+        for (String owner : new String[] {"ka.l1", "ia.s1"}) {
+            try {
+                Class<?> prefs = XposedHelpers.findClass(owner, loader);
+                Object value = XposedHelpers.callStaticMethod(prefs, "e", RETRO_MODE);
+                if (value instanceof Boolean) return (Boolean) value;
+            } catch (Throwable missing) {
+                // next candidate
+            }
         }
+        return false;
     }
 
     /**
@@ -462,11 +732,23 @@ public final class PopFisheyeSupport {
         return "1".equals(value) || "on".equalsIgnoreCase(value) || "true".equalsIgnoreCase(value);
     }
 
+    /**
+     * The probe switch: answer the panel keys, track the lens, but rewrite nothing on the capture
+     * side. Used to tell the camera's own still path apart from the module's guesses.
+     */
+    private static boolean probeOnly() {
+        return "1".equals(readProp(PROBE_PROP));
+    }
+
     private static String readProp() {
+        return readProp(PROP);
+    }
+
+    private static String readProp(String name) {
         try {
             Class<?> type = Class.forName("android.os.SystemProperties");
             return String.valueOf(type.getMethod("get", String.class, String.class)
-                .invoke(null, PROP, ""));
+                .invoke(null, name, ""));
         } catch (Throwable error) {
             return "";
         }
