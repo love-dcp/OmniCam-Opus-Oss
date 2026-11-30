@@ -255,6 +255,7 @@ public final class ModuleSettings {
             case VIDEO_FILTER_HIGH_SPEC:
             case VIDEO_BEAUTY_HIGH_SPEC:
             case VIEWFINDER_HDR:
+            case POP_SDR_STYLE:
             case NATURAL_MODE:
             case DUMP_RAW:
             case DUMP_CCM:

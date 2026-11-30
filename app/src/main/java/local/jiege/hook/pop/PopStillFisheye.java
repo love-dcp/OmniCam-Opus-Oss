@@ -19,8 +19,6 @@ import java.io.FileOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import local.jiege.hook.common.JpegExif;
 import local.jiege.hook.common.Log;
 
@@ -35,11 +33,13 @@ import local.jiege.hook.common.Log;
  * pass rewrites the same file in place into a jxrs container (front main image, payload region,
  * JSON index, "jxrs" trailer). Neither {@code File.renameTo} nor {@code Files.move} fires for the
  * final content and the bytes {@code FormatConverter.getDataFromHardwareBuffer} returns are
- * discarded, so both legacy paths below stay as cheap probes only. The point that decides the
- * gallery item is the write itself: a {@link FileObserver} on the camera save directory warps the
- * file after each {@code CLOSE_WRITE} -- a plain JPEG wholesale, a container by replacing only its
- * front main image with a warped one padded back to the original length, so every payload offset
- * in the container index stays valid.
+ * discarded, so both legacy paths below stay as cheap probes only. inotify cannot help either --
+ * the FUSE-backed {@code /storage/emulated} never delivers {@code CLOSE_WRITE} to the camera
+ * process -- so the watcher is a poller, armed by the converter probe on each capture and
+ * sweeping the save directory every two seconds until the container rewrite has landed, then
+ * going fully idle (no waking thread between captures). A plain JPEG is warped wholesale, a
+ * container by replacing only its top-level JPEG regions with warped ones padded back to their
+ * original lengths, so every payload offset in the container index stays valid.
  *
  * <p>Outputs carry a JPEG COM marker ("OpusFX4"); payloads carrying any OpusFX stamp are skipped,
  * which makes the whole pipeline idempotent against repeated writes.
@@ -68,7 +68,6 @@ public final class PopStillFisheye {
     /** Only files whose name ends like this are candidate stills. */
     private static final String SUFFIX = ".jpg";
     private static volatile boolean installed;
-    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
     /**
      * Scanner window state. inotify is unreliable on the FUSE-backed {@code /storage/emulated}
      * (measured: no {@code CLOSE_WRITE} ever reaches the camera process), so the watcher below is
@@ -135,26 +134,47 @@ public final class PopStillFisheye {
         Log.i(TAG, "still fish-eye installed");
     }
 
-    /** Arms the sweep window and starts the poller once. */
+    /**
+     * Arms the sweep window and starts the poller once. The poller is NOT permanent: it exits as
+     * soon as the window closes and a later arm starts a fresh one, so between captures the
+     * camera process carries no waking thread at all. The window state and the thread lifecycle
+     * share one lock: an arm that lands while the old thread is on its way out either sees the
+     * thread alive (and the thread, re-checking under the lock, finds the extended window and
+     * keeps going) or sees it gone (and starts a fresh one) -- never a window with no poller.
+     */
     private static void startWatching(long from) {
-        windowFrom = from;
-        windowUntil = System.currentTimeMillis() + 240_000;
         synchronized (PopStillFisheye.class) {
-            if (scanner != null) return;
+            windowFrom = from;
+            windowUntil = System.currentTimeMillis() + 240_000;
+            if (scanner != null && scanner.isAlive()) return;
             final File dir = new File(Environment.getExternalStoragePublicDirectory(
                 Environment.DIRECTORY_DCIM), "Camera");
-            scanner = new Thread(new Runnable() {
+            Thread thread = new Thread(new Runnable() {
                 @Override public void run() {
                     while (true) {
+                        synchronized (PopStillFisheye.class) {
+                            if (System.currentTimeMillis() >= windowUntil) {
+                                // The read above raced a concurrent arm: re-checked under the
+                                // lock, so a window that was just extended keeps the thread.
+                                if (System.currentTimeMillis() >= windowUntil) {
+                                    if (scanner == Thread.currentThread()) scanner = null;
+                                    Log.i(TAG, "sweep window closed, poller idle");
+                                    return;
+                                }
+                            }
+                        }
                         try {
-                            long now = System.currentTimeMillis();
-                            if (PopFisheyeSupport.lensRequested() && now < windowUntil) {
+                            if (PopFisheyeSupport.lensRequested()) {
                                 File[] files = dir.listFiles();
                                 if (files != null) {
                                     for (File file : files) {
                                         String name = file.getName();
                                         if (name.startsWith(".") || !name.toLowerCase().endsWith(SUFFIX)) continue;
                                         if (file.lastModified() < windowFrom) continue;
+                                        // A file the saver is still writing parses as a truncated
+                                        // container; skipping the last two seconds avoids burning
+                                        // a full 15 MB read per sweep during the write window.
+                                        if (System.currentTimeMillis() - file.lastModified() < 1_500) continue;
                                         handleFileAfterClose(file);
                                     }
                                 }
@@ -166,8 +186,9 @@ public final class PopStillFisheye {
                     }
                 }
             }, "opus-still-sweep");
-            scanner.setDaemon(true);
-            scanner.start();
+            scanner = thread;
+            thread.setDaemon(true);
+            thread.start();
             Log.i(TAG, "still fish-eye sweeping " + dir.getAbsolutePath());
         }
     }

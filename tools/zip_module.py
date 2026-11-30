@@ -1,15 +1,33 @@
-import sys, zipfile, shutil
+import re, sys, zipfile, shutil
 from pathlib import Path
 
 src, out = Path(sys.argv[1]), Path(sys.argv[2])
 if out.exists():
     out.unlink()
 
+# The module dir carries every APK this tree ever shipped; a zip that embeds all of them is
+# needlessly heavy AND broken: customize.sh picks the APK with `ls | head -n 1`, which sorts
+# alphabetically and lands on the oldest version (3.1.27), not the one this zip was built from.
+# Ship exactly the APK named by module.prop and nothing else. module.prop says "Opus 3.1.55";
+# the file spells it "omnicam-muse-Opus-3.1.55.apk" -- normalise spaces to dashes.
+version = re.search(r"^version=(.+)$", (src / "module.prop").read_text(), re.M).group(1).strip()
+version = re.sub(r"\s+", "-", version)
+apks = sorted(src.glob(f"omnicam-muse-{version}.apk"))
+if not apks:
+    sys.exit(f"no APK named omnicam-muse-{version}.apk in {src}")
+apk = apks[0]
+EXCLUDE_PREFIXES = ("omnicam-muse-",)
+
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
     for p in sorted(src.rglob("*")):
         if not p.is_file():
             continue
-        info = zipfile.ZipInfo.from_file(p, p.relative_to(src).as_posix())
+        rel = p.relative_to(src).as_posix()
+        if p.suffix == ".idsig":
+            continue
+        if rel.startswith(EXCLUDE_PREFIXES) and p != apk:
+            continue
+        info = zipfile.ZipInfo.from_file(p, rel)
         # ZipFile.write() records the host's st_mode, and on Windows that is 0666 for every
         # file: the module scripts would land non-executable and post-fs-data.sh would never
         # run. Record real Unix modes instead (create_system 3 = Unix).
@@ -22,4 +40,8 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
 with zipfile.ZipFile(out) as z:
     assert z.testzip() is None
     assert all("\\" not in n for n in z.namelist())
-print(out, out.stat().st_size)
+    names = z.namelist()
+    assert f"omnicam-muse-{version}.apk" in names, "module APK missing from zip"
+    shipped = [n for n in names if n.startswith(EXCLUDE_PREFIXES)]
+    assert shipped == [f"omnicam-muse-{version}.apk"], f"stray APKs in zip: {shipped}"
+print(out, out.stat().st_size, f"apk={apk.name}")

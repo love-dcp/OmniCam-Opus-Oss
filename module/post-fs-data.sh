@@ -203,6 +203,15 @@ if [ "$PROFILE" = PKJ110 ] && [ -z "$(getprop_safe persist.omnicam.palettebt)" ]
         && log "PKJ110: palettebt defaulted to 1 (X10 palette backend)"
 fi
 
+# [PKJ110] POP fish-eye on by default. The patched renderer is part of this package
+# (payload/algo/libmsnativefilter_pkj110.so, bound by post-mount.sh on this same prop), so a
+# fresh install brings up the lens entry, the preview and the software still warp with no manual
+# setprop. Never touches a value the user has set (0 hides the entry and keeps the stock renderer).
+if [ "$PROFILE" = PKJ110 ] && [ -z "$(getprop_safe persist.omnicam.aura.fisheye)" ]; then
+    setprop persist.omnicam.aura.fisheye 1 2>/dev/null \
+        && log "PKJ110: aura.fisheye defaulted to 1 (patched renderer bound by post-mount.sh)"
+fi
+
 # Release our configuration and resource binds before rebuilding their sources.
 # Hybrid Mount and post-mount.sh manage the separate /odm/lib64 mount tree.
 for TARGET in $(awk -v root="${MODDIR#/data}/" 'index($4, root) == 1 && index($5, "/odm/etc/") == 1 { print $1, $5 }' /proc/self/mountinfo | sort -rn | cut -d ' ' -f2); do

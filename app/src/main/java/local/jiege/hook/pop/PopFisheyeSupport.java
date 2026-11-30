@@ -39,6 +39,8 @@ public final class PopFisheyeSupport {
     private static final String PROP = "persist.omnicam.aura.fisheye";
     /** {@code 1} keeps the panel entry but leaves every capture-side signal to the camera. */
     private static final String PROBE_PROP = "persist.omnicam.feprobe";
+    /** Per-call tracing of the renderer and the IPU frame path; off by default. */
+    private static final String DEBUG_PROP = "persist.omnicam.fedebug";
     private static final String CAMERA_CONFIG = "com.oplus.camera.configure.CameraConfig";
     private static final String SDK = "com.oplus.ocs.camera.";
     private static final String RETRO_MODE = "retroCamera";
@@ -248,23 +250,27 @@ public final class PopFisheyeSupport {
             Log.i(TAG, "IPU still fish-eye hook unavailable: " + error);
         }
         try {
-            Class<?> sdk = XposedHelpers.findClass(
-                "com.oplus.camera.filter.ipu.IpuFilterSdk", classLoader);
-            XposedBridge.hookAllMethods(sdk, "drawFrame", new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam param) {
-                    Boolean flag;
-                    try {
-                        flag = (Boolean) XposedHelpers.getObjectField(param.thisObject,
-                            "mRetroFishEyeOpen");
-                    } catch (Throwable missing) {
-                        return;
+            // Debug-only: a reflective field read per preview frame. The still flag above is the
+            // functional half; this probe only logs what drawFrame would read.
+            if (debug()) {
+                Class<?> sdk = XposedHelpers.findClass(
+                    "com.oplus.camera.filter.ipu.IpuFilterSdk", classLoader);
+                XposedBridge.hookAllMethods(sdk, "drawFrame", new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam param) {
+                        Boolean flag;
+                        try {
+                            flag = (Boolean) XposedHelpers.getObjectField(param.thisObject,
+                                "mRetroFishEyeOpen");
+                        } catch (Throwable missing) {
+                            return;
+                        }
+                        if (flag.equals(lastDrawFlag)) return;
+                        lastDrawFlag = flag;
+                        Log.i(TAG, "IPU drawFrame mRetroFishEyeOpen=" + flag
+                            + " lens=" + lensOn);
                     }
-                    if (flag.equals(lastDrawFlag)) return;
-                    lastDrawFlag = flag;
-                    Log.i(TAG, "IPU drawFrame mRetroFishEyeOpen=" + flag
-                        + " lens=" + lensOn);
-                }
-            });
+                });
+            }
         } catch (Throwable error) {
             Log.i(TAG, "IPU drawFrame probe unavailable: " + error);
         }
@@ -403,8 +409,13 @@ public final class PopFisheyeSupport {
      * names cannot be read statically: they are enumerated here instead. Every {@code MsSetEffect*}
      * method is also wrapped to log the parameter ids the camera actually uses, which is what tells
      * apart "the still never reaches the renderer" from "it does, but without the fish-eye id".
+     *
+     * <p>Debug-only ({@code persist.omnicam.fedebug=1}): the wrappers run on every setter call the
+     * camera makes, building a log key each time, which is dead weight -- and log noise -- once
+     * the pipeline is verified.
      */
     private static void installRendererProbe(ClassLoader classLoader, Class<?> utils) {
+        if (!debug()) return;
         if (!traced.add("probe")) return;
         try {
             StringBuilder names = new StringBuilder();
@@ -738,6 +749,11 @@ public final class PopFisheyeSupport {
      */
     private static boolean probeOnly() {
         return "1".equals(readProp(PROBE_PROP));
+    }
+
+    /** Diagnostics the verified pipeline no longer needs; {@code persist.omnicam.fedebug=1}. */
+    private static boolean debug() {
+        return "1".equals(readProp(DEBUG_PROP));
     }
 
     private static String readProp() {
