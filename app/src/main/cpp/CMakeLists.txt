@@ -46,6 +46,7 @@ add_library(jiege_native SHARED
     master_dt.cpp
     master_canon.cpp
     soft_light.cpp
+    fill_light_probe.cpp
     hncs_grain.cpp
     x100vi_grain.cpp
     film_prelmt.cpp

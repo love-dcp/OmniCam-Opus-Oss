@@ -94,6 +94,31 @@
 
 优先级建议：先做人像（`libBokehPre.so`），因为那正是补光的目标场景，且只影响一个模式，最容易守住这条约束。
 
+### 恒等钩子实测（2026-12-01 16:44，模块 3.1.60-586）
+
+`app/src/main/cpp/fill_light_probe.cpp` 对 `libBokehPre.so` 的五个 C++ 入口挂了恒等钩子（不改像素、原样转发返回值），真机人像拍照结果：
+
+| 入口 | 是否命中 |
+|---|---|
+| `GLBokehPre::processMaskBuffer` | **命中**（3 次） |
+| `GLBokehPre::processYUVBuffer` | 未命中 |
+| `GLBokehPre::processTextureByMask` / `_Liuse` | 未命中 |
+| `GLBokehPre::processTextureCopy` | 未命中 |
+
+拍摄前后对比 `/proc/<pid>/maps`，只多加载了 `libFDClite.so`（人脸检测），没有新的虚化库。
+
+结论：**这个库在成片链路里只处理蒙版，图像本体不经过它**。补光要改的是图像平面，这条路走不通。
+
+再看下一个候选：`libapsyuv.so` 的导出符号全是 libyuv（`ConvertToI420`、`NV21ToYUV24`、`ConvertFromI420` 等），是所有模式共用的颜色转换，挂上去必然影响其它模式的成片，违反上面的硬约束。
+
+所以「GL/YUV 阶段」在本机型上**没有干净的落点**，需要换思路：
+
+1. **预览层补光**：改预览 GL，所见即所得，但成片仍不生效（只能当取景辅助）。
+2. **拍后云端补光**：复用相册同款 aiunit `fill_light` 插件，只对「人像 + 逆光」的照片异步回写。质量最好，不影响任何模式的拍摄链路；代价是联网、上传与延迟。
+3. **拍后本地改写文件**：32 MP 需 128 MB 位图，且会破坏厂商 APP 段与实况照片 MPF，不推荐。
+
+恒等钩子保留在代码里（`nativeOff("filllight")` 可关），用于将来验证新落点。
+
 ## 已知代价
 
 - 强度只有默认值 60，设置页暂无滑杆。
