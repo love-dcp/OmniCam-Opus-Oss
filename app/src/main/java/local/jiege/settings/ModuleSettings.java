@@ -169,6 +169,11 @@ public final class ModuleSettings {
     /** Experimental: AI 灵感构图 suggestions from the system AI unit's cloud ability, gyroscope tracking (applies when the camera opens). */
     public static final String AI_COMPOSITION_CLOUD = "ai_composition_cloud";
 
+    /** AI 人像补光: local face-aware fill light on the saved still (preview probe + skin-tone measurement, applies on the next shot). */
+    public static final String AI_FILL_LIGHT = "ai_fill_light";
+    /** AI 人像补光强度, 0-100 percent (integer). */
+    public static final String AI_FILL_LIGHT_STRENGTH = "ai_fill_light_strength";
+
     /** Watermark: the XPAN watermark applies only in XPAN mode (saved aside and cleared in other modes). */
     public static final String XPAN_WATERMARK_ISOLATION = "xpan_watermark_isolation";
     /** Leica watermark: replace Leica circle/wordmark badges with Hasselblad H / HASSELBLAD vectors. */
@@ -235,6 +240,7 @@ public final class ModuleSettings {
 
     public static int defaultInt(String key) {
         if (SHUTTER_VOLUME.equals(key)) return 60;
+        if (AI_FILL_LIGHT_STRENGTH.equals(key)) return 60;
         if (SHUTTER_SOUND.equals(key)) return SHUTTER_SOUND_MODERN;
         if (FILTER_PANEL_TRIGGER.equals(key)) return FILTER_PANEL_SWIPE_UP;
         if (NATURAL_SOFTEN.equals(key)) return 0;
@@ -300,6 +306,7 @@ public final class ModuleSettings {
             case LOG_LUT:
             case OPEN_GATE:
             case AI_COMPOSITION_CLOUD:
+            case AI_FILL_LIGHT:
                 return true;
             case PHOTO_IZOOM:
                 // X9 Ultra only: on PKJ110 the readout never moved and the session channel now

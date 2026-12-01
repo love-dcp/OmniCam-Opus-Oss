@@ -173,6 +173,7 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
             // The shutter's own 648 MB free-RAM floor, which this build sits under most of the
             // time (the swap file alone holds 8 GB of the 12 GB). Ported from Muse r580.
             Log.guard("MemoryGate", "memory gate", () -> MemoryGate.installCamera(classLoader));
+            Log.guard("FillLight", "ai fill light", () -> local.jiege.hook.filllight.FillLight.installCamera(classLoader));
             Log.guard("KeyLaunchMode", "key launch mode", () -> KeyLaunchMode.installCamera(classLoader));
             Log.guard("CameraLog", "camera log mirror", () -> CameraLogMirror.install(classLoader));
             Log.guard("MasterFilterCompletion", "master filter completion", () -> MasterFilterCompletion.installCamera(classLoader));
