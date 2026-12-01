@@ -61,6 +61,7 @@ public final class FillLight {
         installed = true;
         FillLightFaces.install(classLoader);
         FillLightCloud.setClassLoader(classLoader);
+        FillLightSave.install(classLoader);
         if (!Settings.get(ModuleSettings.AI_FILL_LIGHT)) {
             Log.i(TAG, "fill light off by setting");
         }
@@ -88,13 +89,10 @@ public final class FillLight {
                         return;
                     }
                     try {
-                        if (cloud) {
-                            // The cloud answer is not a replacement for this frame: it is a couple of
-                            // megapixels and generative, and this junction is not what the camera
-                            // saves anyway. FillLightCloud applies its lighting to the saved file.
-                            FillLightCloud.fill(context(), jpeg);
-                            return;
-                        }
+                        // The cloud path no longer runs here: this junction only carries an
+                        // intermediate 3072x4096 copy, so FillLightSave starts the fill when the
+                        // camera names the real file instead. What is left is the local fallback.
+                        if (!local) return;
                         byte[] out = FillLightEngine.render(jpeg,
                             Settings.getInt(ModuleSettings.AI_FILL_LIGHT_STRENGTH) / 100f);
                         if (out != null && out.length > 0) {

@@ -1,18 +1,23 @@
 # AI 人像补光（AI fill light）
 
-拍前检测人脸、拍后本地提亮面部阴影。本地实现，不依赖相册那套云端补光（aiunit → plugin-cloud_fill_light → 上传/轮询/下载）。
+拍前检测人脸、拍后给面部补光。有云就用云（系统 AIUnit 的 `cloud_fill_light` 单元），
+云不可用或关掉就退回本地提亮。
 
 ## 组成
 
 | 文件 | 作用 |
 |---|---|
-| `hook/filllight/FillLight.java` | 入口：挂在 `com.oplus.camera.jni.FormatConverter.getDataFromHardwareBuffer`，拿到 JPEG 后按门限决定是否补光 |
-| `hook/filllight/FillLightFaces.java` | 决策层：读 `FaceView` 当前人脸数组，显示预览左上角「人脸补光」胶囊 |
-| `hook/filllight/FillLightEngine.java` | 补光：YCbCr 皮肤色定位人脸 → 实测脸部/场景亮度 → 径向柔光提亮（阴影优先、增益上限 2.0、脸够亮则不动图） |
+| `hook/filllight/FillLight.java` | 入口：挂在 `FormatConverter.getDataFromHardwareBuffer`，只留本地兜底 |
+| `hook/filllight/FillLightFaces.java` | 决策层：读 `FaceView.l` 当前人脸数组，显示预览「人脸补光」胶囊，回答「6 秒内见过人脸吗」 |
+| `hook/filllight/FillLightSave.java` | **触发器**：挂在 `in.k.a(CameraPicture)`，按模式白名单 + 帧类型 + 人脸，确定这次快门对应哪个文件 |
+| `hook/filllight/FillLightCloud.java` | 云端通道：AIUnit 上传 → 等插件回传补光图；单线程串行，`settled()` 等文件落稳 |
+| `hook/filllight/FillLightBake.java` | 回写：把答案当光照测量，乘回 32 MP 原图，保住元数据与主图后面的帧 |
+| `hook/filllight/FillLightEngine.java` | 本地补光：YCbCr 皮肤色定位 → 径向柔光提亮（增益上限 2.0） |
 | `ModuleSettings` | `ai_fill_light`（默认开）、`ai_fill_light_strength`（0-100，默认 60） |
 | `InteractionScreen.kt` | 设置项「AI 人像补光」 |
 
-拍照链路门限：JPEG ≥900 KB 且是 JPEG 魔数 → 设置开 → 6 秒内见过人脸 → `render()`。
+总开关：设置项开 **且** `persist.omnicam.fillcloud != 0`（关掉它 = 不走云端，只留本地兜底）。
+`persist.omnicam.filldebug=1` 会把上传帧/答案/原图留到 `/sdcard/DCIM/omnicam_fill/`。
 
 ## 人脸探测（已修，真机验证通过）
 
@@ -229,24 +234,124 @@ input.setParamInt("needGainmap", needGainMap)
 
 ---
 
-## 补光图落到成片：拍完后台回写（2026-12-01 20:40 更新）
+## 补光图落到成片：按文件名精确回写（2026-12-01 21:00 重写）
 
 上一节「仍未解决」已被推翻：**不去碰 `FormatConverter` 的返回值，改成拍完再回写成片**。
-`FillLightBake` 在云端答案回来之后，按时间找刚落盘的 `IMG*.jpg`，把答案当**光照测量**用：
+`FillLightBake` 在云端答案回来之后，把答案当**光照测量**用：
 
 1. 上传帧与答案各降到 64 格长边，逐格算 luma 比值 = 增益场（3×3 均值平滑，夹在 [1.0, 2.2]）；
 2. 增益场双线性插值乘到 32 MP 原图（只乘不减，增益 ≤1.0001 的像素直接跳过）；
-3. 重编码，然后把原文件的**全部头部段原样拼回去**，覆盖写、`MediaScanner` 刷新。
+3. 重编码，然后把原文件的**全部头部段原样拼回去**、把主图后面挂着的帧按平移后的偏移接回去，
+   覆盖写、`MediaScanner` 刷新。
 
-真机（`persist.omnicam.filldebug=1`）：
+### 落点：`in.k.a(CameraPicture)`，不再靠 mtime 猜
+
+旧实现是「云端回来后找目录里最新的 `IMG*.jpg`」。这条路有个必踩的坑：相机把 mtime 写成**快门时刻**，
+本模块回写时又把它刷成「现在」，所以「最新」在不同时刻指的不是同一张——连拍第二张必被误判成
+「已经补过了」（`alreadyRelit` 误拦，见 20:51 那两张样本：人像那张完全没补光）。
+
+现在的落点是照片进入保存队列的那一刻：
 
 ```
-FillLightCloud: messenger delivered 530210 B after 4768 ms
-FillLightCloud: fill took 7382 ms, 530210 bytes
-FillLightBake: keeping 6 metadata segments, 82521 B
-FillLightBake: baked IMG20261201203742.jpg 8556437 B in 1815 ms, peak gain 1.27
-FillLightCloud: newest still is already relit, not calling the cloud again
+in.k.a(com.oplus.camera.picturestore.CameraPicture)   // 队列线程，媒体行已存在
 ```
+
+`CameraPicture` 一次给全所需信息：
+
+| 字段 | 含义 |
+|---|---|
+| `n` | 帧类型，`jpeg` 才是照片（视频、RAW 走不到这里） |
+| `o` | 模式名，白名单用 |
+| `g` | 媒体库 Uri，`_data` 就是路径 |
+| `mPath` | 队列内部路径，形如 `.pending-<stamp>-IMG20261201215109.jpg` |
+
+`FillLightSave.finalFile()` 把 `.pending-<stamp>-` 前缀剥掉，得到最终文件名，然后以这个文件名
+启动补光。一次快门 = 一个确定文件，不再有「猜」的环节。
+
+`CaptureProcessor.handleTakenPicture` 那条路走过，拿到的是 `name=raw`、`jpeg=null` 的 RAW 帧，
+不是成品，已放弃。
+
+### 模式白名单
+
+只补 `portrait`（人像）与 `common`（照片），其余全部原样放行。实测模式名：
+
+| 模式 | `o` 字段 | 行为 |
+|---|---|---|
+| 人像 | `portrait` | 补光 |
+| 照片 | `common` | 补光（含实况） |
+| 哈苏超清 | `highPixel` | 跳过，`mode highPixel is not filled, leaving the photo alone` |
+| 专业 | `professional` | 跳过 |
+| 理光 GR | `retroCamera` | 跳过 |
+
+> 注意：`CameraPicture.o` 与相机自己的 `ShutterCount: capture request in mode X` **不是同一个信号**，
+> 别拿后者代替前者做判断。
+
+### 主图后面还挂着东西：增益图 + 实况视频
+
+成片不是一张 JPEG，而是「主图 + 增益图 +（照片模式且实况开时）视频」拼在一个文件里。
+真机样本（`IMG20261201215316.jpg`，照片模式、实况开）：
+
+```
+MPF at 13688, 2 entries
+  #0 size=7706225  abs=0        4928x6560 JPEG     ← 主图
+  #1 size=964032   abs=7706225  2464x3280 JPEG     ← HDR 增益图
+  trailing 9218835 B  → ftyp + moov(2 轨) + free + mdat(8414885) + 第二段 mp4
+```
+
+XMP 里的 `Container:Directory` 说明同样一份布局：
+
+```
+Item:Semantic="Primary"  Item:Mime="image/jpeg"  Item:Length="0"        ← 长度由"文件总长减去后两项"推出
+Item:Semantic="GainMap"  Item:Mime="image/jpeg"  Item:Length="964032"
+Item:Semantic="MotionPhoto" Item:Mime="video/mp4" Item:Length="9218835"
+OpCamera:VideoLength="8418101"
+```
+
+两点决定回写能不能安全：
+
+1. **主图不写长度**，靠文件总长倒推（17889092 − 964032 − 9218835 = 7706225，正好等于重编码后的主图）。
+   所以主图缩小不会破坏目录——后两段长度不变、原样搬过去，等式自然仍成立。
+2. **MPF 的偏移是相对 MPF 块自己的 `MM` 字节**，主图变短就整体前移，必须按 delta 平移，
+   否则相册会从主图中间去读增益图。
+
+`withTrailing()` 做平移 + 拼接，`shiftMpf()`/`shiftEntries()` 改 MPF，`framesSane()` 在写盘前
+逐个核对「每帧真的以 `FFD8` 开头且 size 在界内」。三条检查任一不过就不写。
+
+> 踩过的坑：`Bitmap.compress` 在本进程里输出的是 **MPO**（`mpfAt=1967 sois=2`），直接整段拼进去会让
+> 成片出现两个 MPF 块、多出一帧。`splice()` 现在只取编码器首帧、且把它自带的 MPF 段剔掉。
+
+### 人像模式没有实况，照片模式有
+
+实测证据（XMP 结构，不依赖 UI 开关）：
+
+- 人像（`IMG20261201215112.jpg`）：`Primary` + `GainMap`，**没有 MotionPhoto 项**；
+- 照片 + 实况（`IMG20261201215316.jpg`）：`Primary` + `GainMap` + `MotionPhoto`(mp4)。
+
+另：哈苏超清没有前置摄像头，别拿前置去测这个模式。
+
+### 写后看守：相机分两次写同一个文件名
+
+相机先落一个约 2.3~2.5 MB 的中间稿到**最终文件名**上，几秒后才覆盖成 32 MP。
+如果补的是中间稿，会被后一次写入整个盖掉。两道防线：
+
+1. `FillLightCloud.settled()`：尺寸连续 800 ms 不变才读，再卡 `MIN_STILL_BYTES = 900 KB`；
+2. `FillLightBake.watch()`：写完守 25 秒，发现尺寸变了就先 `stable(700ms)` 再补一次，最多 2 次。
+
+真机确实触发过（人像连拍第一张）：
+
+```
+FillLightBake: baked IMG20261201215109.jpg 2366259 B in 619 ms, peak gain 1.22
+FillLightBake: IMG20261201215109.jpg changed on disk (2366259 -> 18342091 B), the camera finished
+               saving it, filling again
+FillLightBake: baked IMG20261201215109.jpg 17889092 B in 1058 ms, peak gain 1.22
+```
+
+**watch 必须待在自己的线程上。** 最开始它就跑在补光线程里，结果第一张守了 25 秒，
+第二张的云端请求被整整推迟 26 秒才发出。现在 `omnicam-watch` 单线程独立跑监视，
+`omnicam-fill` 只管上传，两张连拍互不阻塞。
+
+> 代价：中间稿会被补一遍（多一次解码+编码，约 1.3 秒）。结果正确，只是白做一次。
+> 想省掉这一遍，得在 `settled()` 里判断「容器还没写完整」，目前没做。
 
 ### 只回贴光照的理由
 
@@ -281,38 +386,46 @@ FillLightCloud: newest still is already relit, not calling the cloud again
 
 ### 一次快门只算一次
 
-相机对一次快门会**调两次** fill（间隔约 1~8 秒，两个请求的 `sent_` 大小都不同，不是同一帧）。
-以前两次都发云端 = 双倍计费 + 二次烘焙。现在 `FillLightCloud.fill()` 先过两道闸：
+旧的去重是 `alreadyRelit()`——拿「目录里 mtime 最新的 IMG」和「上次回写过的文件名」比对。
+它有两个致命问题：相机把 mtime 写成快门时刻、而回写又把 mtime 刷成「现在」，于是连拍第二张
+必被误判；而且它按目录猜文件，本身就不该存在。
 
-1. `FillLightBake.alreadyRelit(now)`——这张片已经回写过了就直接返回；
-2. 进程内 `busySince` 标志——已有请求在飞就跳过。
-
-实测第二道请求被拦成一行 `newest still is already relit, not calling the cloud again`，无第二次上传。
+现在去重发生在**文件名**这一层，`FillLightSave.claim()`：按绝对路径记账，5 分钟窗口内同一路径只放一次。
+相机对同一张公告两次、或补光写完又被 `watch()` 触发，都不会变成第二次上传。
 
 ### 对齐检查（防贴错图 / 镜像）
 
 回写前把「上传帧」和「磁盘上那张片」各降到 64 格算 Pearson 相关：
 - ≥0.90 直接过；
 - 不达标就试左右镜像，镜像更好且 ≥0.90 → 增益场转 180°（`Gain.flip()`）再贴；
-- 两个都不达标 → 判定找错文件，**不写**。
+- 两个都不达标 → 判定文件不符，**不写**。
 
-实测两张片直接相关都过（前摄成片与上传帧同向，没有触发镜像分支）。
+实测前摄成片与上传帧直接相关都过（同向，没触发镜像分支）。
+
+另有两道更硬的门：
+
+- `apply()` 写盘前再读一次 `photo.length()`，与刚开始读到的长度不一致就**放弃**——
+  说明相机正在往同一个文件写，不能覆盖；
+- `verify()` 校验尺寸/SOF/DQT/结尾 `FFD9`，`framesSane()` 校验 MPF 每帧偏移。
 
 ### 已验证 / 未验证
 
 | 项 | 状态 |
 |---|---|
-| 云端往返 + 图回来 | ✅ 543 KB ~ 547 KB，3~5 秒 |
-| 回写成片（32 MP、光照提亮、眼镜保留） | ✅ 峰值增益 1.23~1.27，仅 8% 的 16px 块 >1.02 |
-| EXIF 11 个字段逐一比对 | ✅ 0 差异；ICC 字节一致 |
-| app2/app4 厂商段 | ✅ 回贴后段序列与原图一致（除重编码必变的 DQT/SOF/DHT） |
-| 媒体库 | ✅ `_size` 与新文件大小一致、4928×6560 |
-| 照片（非人像）模式 | ✅ 成片保持相机原文件（10 段全在，未回写） |
-| 实况照片 MPF | ⚠️ 未测（本次样本都是单帧，原图里没有 APP2 MPF） |
+| 云端往返 + 图回来 | ✅ 496 KB ~ 576 KB，5~9 秒 |
+| 回写成片（32 MP、只提亮、眼镜保留） | ✅ 峰值增益 1.15~1.33 |
+| EXIF / ICC / APP4 厂商段 | ✅ 整段原样回贴（除重编码必变的 DQT/SOF/DHT） |
+| 人像模式补光 | ✅ 连拍两张各自独立补光（21:51:09 / 21:51:12） |
+| 照片模式补光 | ✅ 21:53:16，含实况 |
+| **实况照片（MP4）完整** | ✅ box 链 `ftyp+moov(2轨)+free+mdat` 总和恰好等于尾部长度，零残字节；XMP 目录等式自洽 |
+| MPF 偏移平移 | ✅ `tools/mpf_check.py`：两帧/多帧全部 `FFD8` 起点、可解码、不越界 |
+| 哈苏超清 / 专业 / 理光 GR | ✅ 显式跳过，成片字节不动 |
+| `watch()` 二次补光 | ✅ 已真实触发（2.36 MB → 17.9 MB） |
 | 前置镜像 | ⚠️ 代码有自动判定，实测未触发 |
+| 中间稿白补一遍 | ⚠️ 已知代价，见上 |
 
 ### 仍待办
 
-- 双请求去重只做到「不去第二次云端」，根因（相机为何调两次）没查；
-- `MIN_PEAK = 1.03` 的低增益跳过：云端与相机判断一致时不重编码，保原文件，但只在样本里没触发；
-- 版本号 3.1.61 / 587，稳定包 zip 与 git 提交未做。
+- 中间稿会被白补一次（结果正确）：根治要在 `settled()` 里判断容器是否已写完整；
+- `MIN_PEAK = 1.03` 的低增益跳过：云端与相机判断一致时不重编码，样本里没触发过；
+- 版本号 3.1.61 / 587，稳定包 zip 与 git 提交。

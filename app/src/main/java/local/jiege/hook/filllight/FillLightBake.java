@@ -21,14 +21,12 @@ import local.jiege.hook.common.Log;
  * resolution stay the camera's; only the light changes.
  *
  * <p>The camera writes the photo a second or two after the shutter while the cloud needs five to
- * seven, so this runs afterwards: the file is located by time, re-encoded and written back over
- * itself, with every header segment of the original - Exif, XMP, ICC and the vendor blocks - copied
- * across untouched.
+ * seven, so this runs afterwards on the exact file the save queue named: it is re-encoded and written
+ * back over itself, with every header segment of the original - Exif, XMP, ICC and the vendor blocks
+ * - copied across untouched, and the pictures stored behind the still re-attached at shifted offsets.
  */
 final class FillLightBake {
     private static final String TAG = "FillLightBake";
-    /** Where the camera puts stills. */
-    private static final String DIR = "/sdcard/DCIM/Camera";
     /** The long side of the grid both pictures are reduced to. */
     private static final int GRID = 64;
     /** A fill light brightens; anything past this is the cloud having redrawn the scene. */
@@ -44,36 +42,21 @@ final class FillLightBake {
     private static final float MIN_PEAK = 1.03f;
     /** JPEG quality for the rewritten photo: q95 measurably softens 32 MP detail, q97 does not. */
     private static final int QUALITY = 97;
+    /** How long the file is watched for the camera's own full size write. */
+    private static final long WATCH_MS = 25_000L;
+    private static final long WATCH_POLL_MS = 500L;
     /** Below this the saved still and the uploaded frame are not the same picture. */
     private static final float MATCH = 0.90f;
-    /** The still lands before this junction runs, so the search window opens this far back. */
-    private static final long SLACK_MS = 6000L;
 
     private FillLightBake() {}
 
-    /** The last file written, so a second request for the same shutter does not double the gain. */
-    private static String bakedName;
-    private static long bakedAt;
-
     /**
-     * Applies the answer's lighting to the photo saved after {@code since}. Blocking and heavy -
-     * runs on the fill thread, never on the camera's.
+     * Applies the answer's lighting to exactly this photo. Blocking and heavy - runs on the fill
+     * thread, never on the camera's.
      */
-    static void bake(Context context, byte[] sent, byte[] answer, long since) {
-        if (sent == null || answer == null) return;
+    static void bake(Context context, byte[] sent, byte[] answer, File photo) {
+        if (sent == null || answer == null || photo == null || !photo.isFile()) return;
         try {
-            File photo = newest(since, true);
-            if (photo == null) {
-                Log.i(TAG, "no photo saved after " + since);
-                return;
-            }
-            // One shutter produces two of these requests; the second must not bake the same file again.
-            synchronized (FillLightBake.class) {
-                if (photo.getName().equals(bakedName) && System.currentTimeMillis() - bakedAt < 30_000L) {
-                    Log.i(TAG, photo.getName() + " already baked");
-                    return;
-                }
-            }
             Gain gain = gain(sent, answer);
             if (gain == null) {
                 Log.i(TAG, "no gain from the answer");
@@ -84,67 +67,277 @@ final class FillLightBake {
                     + photo.getName() + " untouched");
                 return;
             }
-            if (!aligns(photo, sent, gain)) return;
-            long start = System.currentTimeMillis();
-            byte[] baked = render(photo, gain);
-            if (baked == null) {
-                Log.i(TAG, "render failed for " + photo.getName());
-                return;
-            }
-            if (debug()) backup(photo);
-            try (OutputStream out = new FileOutputStream(photo)) {
-                out.write(baked);
-            }
-            synchronized (FillLightBake.class) {
-                bakedName = photo.getName();
-                bakedAt = System.currentTimeMillis();
-            }
-            MediaScannerConnection.scanFile(context, new String[]{photo.getAbsolutePath()},
-                new String[]{"image/jpeg"}, null);
-            Log.i(TAG, "baked " + photo.getName() + " " + baked.length + " B in "
-                + (System.currentTimeMillis() - start) + " ms, peak gain " + gain.max());
+            long written = apply(context, photo, sent, gain);
+            if (written <= 0) return;
+            // The camera saves a small copy first and the full 32 MP one a few seconds later, to the
+            // same name. Filling the small copy alone would be undone by the final write, so the
+            // photo is watched for a while and the lighting is put back if it changed underneath.
+            // The watch waits, so it gets its own thread: holding the fill thread here would push
+            // the next photo's upload back by the whole window.
+            watchers().execute(() -> {
+                try {
+                    watch(context, photo, sent, gain, written);
+                } catch (Throwable error) {
+                    Log.e(TAG, "watch failed for " + photo.getName(), error);
+                }
+            });
         } catch (Throwable error) {
             Log.e(TAG, "bake failed", error);
         }
     }
 
+    /** Reads the photo, multiplies the gain in and writes it back; returns the size written. */
+    private static long apply(Context context, File photo, byte[] sent, Gain gain)
+        throws java.io.IOException {
+        byte[] original = readAll(photo);
+        if (original == null) {
+            Log.i(TAG, "cannot read " + photo.getName());
+            return -1;
+        }
+        if (!aligns(original, sent, gain)) return -1;
+        long start = System.currentTimeMillis();
+        byte[] baked = render(original, gain);
+        if (baked == null) {
+            Log.i(TAG, "render failed for " + photo.getName());
+            return -1;
+        }
+        if (!framesSane(baked)) {
+            Log.i(TAG, "multi-picture offsets do not line up after the rewrite, not writing");
+            return -1;
+        }
+        long now = photo.length();
+        if (now != original.length) {
+            Log.i(TAG, photo.getName() + " grew from " + original.length + " to " + now
+                + " B while baking, not writing over a file still being saved");
+            return -1;
+        }
+        if (debug()) backup(photo);
+        try (OutputStream out = new FileOutputStream(photo)) {
+            out.write(baked);
+        }
+        MediaScannerConnection.scanFile(context, new String[]{photo.getAbsolutePath()},
+            new String[]{"image/jpeg"}, null);
+        Log.i(TAG, "baked " + photo.getName() + " " + baked.length + " B in "
+            + (System.currentTimeMillis() - start) + " ms, peak gain " + gain.max());
+        return baked.length;
+    }
+
     /**
-     * Whether the still this shutter produced has already been relit, so the camera asking for a
-     * second fill of the same photo does not cost another cloud call.
+     * Where watches run. One thread, so two photos taken a second apart do not decode and re-encode
+     * at the same time on a device already busy saving them; separate from the fill thread, so a
+     * watch never delays the next upload.
      */
-    static boolean alreadyRelit(long now) {
-        File photo = newest(now, false);
-        synchronized (FillLightBake.class) {
-            return photo != null && photo.getName().equals(bakedName) && now - bakedAt < 60_000L;
+    private static synchronized java.util.concurrent.ExecutorService watchers() {
+        if (watcher == null) {
+            watcher = java.util.concurrent.Executors.newSingleThreadExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "omnicam-watch");
+                thread.setDaemon(true);
+                return thread;
+            });
+        }
+        return watcher;
+    }
+
+    private static java.util.concurrent.ExecutorService watcher;
+
+    /** Re-applies the lighting when the camera writes the full picture over the copy that was filled. */
+    private static void watch(Context context, File photo, byte[] sent, Gain gain, long written)
+        throws java.io.IOException {
+        long deadline = System.currentTimeMillis() + WATCH_MS;
+        long expected = written;
+        int repairs = 0;
+        while (System.currentTimeMillis() < deadline && repairs < 2) {
+            sleep(WATCH_POLL_MS);
+            long size = photo.length();
+            if (size == expected || size < 1024 * 1024) continue;
+            if (!stable(photo, 700L)) continue;
+            size = photo.length();
+            if (size == expected) continue;
+            Log.i(TAG, photo.getName() + " changed on disk (" + expected + " -> " + size
+                + " B), the camera finished saving it, filling again");
+            long again = apply(context, photo, sent, gain);
+            if (again > 0) {
+                expected = again;
+                repairs++;
+            }
         }
     }
 
-    /** The newest still written after the shutter; the camera names them IMG<date>.jpg. */
-    private static File newest(long since, boolean verbose) {
-        File dir = new File(DIR);
-        File[] files = dir.listFiles();
-        if (files == null) {
-            Log.i(TAG, "cannot list " + DIR);
+    /** Whether the file's size has stopped moving. */
+    private static boolean stable(File photo, long quiet) {
+        long first = photo.length();
+        sleep(quiet);
+        return photo.length() == first;
+    }
+
+    private static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Re-attaches whatever the camera stored behind the main image, and shifts the offsets that point
+     * at it.
+     *
+     * <p>The still is not the whole file. Behind it the camera keeps a second picture - the HDR gain
+     * map, at half size - and, when the live photo is on, the video the gallery plays. Their lengths
+     * and positions are written down twice: as offsets in the multi-picture block (APP2, "MPF"),
+     * relative to that block's own byte order mark, and as an item directory in the XMP, where the
+     * still itself carries no length and is implied by the size of the file. Re-encoding the still
+     * changes its length, so everything behind it moves; the MPF offsets have to move with it, and
+     * the XMP directory stays correct on its own because it measures the still from the end of the
+     * file rather than from the front.
+     */
+    private static byte[] withTrailing(byte[] file, byte[] main) {
+        int end = mainEnd(file);
+        if (end <= 0 || end >= file.length) return main;
+        int delta = main.length - end;
+        int entries = shiftMpf(main, main.length, delta);
+        Log.i(TAG, "main image " + end + " -> " + main.length + " B, keeping "
+            + (file.length - end) + " B of extra frames, mpf entries " + entries);
+        byte[] out = new byte[main.length + file.length - end];
+        System.arraycopy(main, 0, out, 0, main.length);
+        System.arraycopy(file, end, out, main.length, file.length - end);
+        return out;
+    }
+    /**
+     * Every picture listed in a multi-picture block must really start where the block says. A block
+     * that survived the rewrite with stale offsets - or a second copy of it - would leave the gallery
+     * reading a frame out of the middle of the still, so this is checked before anything is written.
+     */
+    private static boolean framesSane(byte[] jpeg) {
+        for (int at = 0; at + 4 < Math.min(jpeg.length, 128 * 1024); at++) {
+            if (jpeg[at] != 'M' || jpeg[at + 1] != 'P' || jpeg[at + 2] != 'F' || jpeg[at + 3] != 0) {
+                continue;
+            }
+            int tiff = at + 4;
+            if (tiff + 8 > jpeg.length) return false;
+            boolean big = jpeg[tiff] == 'M';
+            int ifd = tiff + number(jpeg, tiff + 4, big, 4);
+            if (ifd + 2 > jpeg.length) return false;
+            int tags = number(jpeg, ifd, big, 2);
+            for (int i = 0; i < tags; i++) {
+                int entry = ifd + 2 + i * 12;
+                if (entry + 12 > jpeg.length) return false;
+                if (number(jpeg, entry, big, 2) != 0xB002) continue;
+                int base = tiff + number(jpeg, entry + 8, big, 4);
+                int images = number(jpeg, entry + 4, big, 4) / 16;
+                for (int k = 1; k < images; k++) {
+                    int slot = base + k * 16;
+                    if (slot + 12 > jpeg.length) return false;
+                    int size = number(jpeg, slot + 4, big, 4);
+                    int start = tiff + number(jpeg, slot + 8, big, 4);
+                    if (start + 2 > jpeg.length) return false;
+                    if ((jpeg[start] & 0xFF) != 0xFF || (jpeg[start + 1] & 0xFF) != 0xD8) return false;
+                    if (size <= 0 || start + size > jpeg.length) return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /** Offset just past the main image's end-of-image marker, or -1 when it cannot be found. */
+    private static int mainEnd(byte[] file) {
+        int at = 2;
+        while (at + 4 <= file.length && (file[at] & 0xFF) == 0xFF) {
+            int marker = file[at + 1] & 0xFF;
+            if (marker == 0xDA) break;
+            if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+                at += 2;
+                continue;
+            }
+            int length = ((file[at + 2] & 0xFF) << 8) | (file[at + 3] & 0xFF);
+            if (length < 2) return -1;
+            at += 2 + length;
+        }
+        // in the scan itself FF is either stuffed (00) or a restart mark, so FFD9 only marks the end
+        for (int i = at; i + 1 < file.length; i++) {
+            if ((file[i] & 0xFF) == 0xFF && (file[i + 1] & 0xFF) == 0xD9) return i + 2;
+        }
+        return -1;
+    }
+
+    /**
+     * Rewrites the multi-picture block for a main image of {@code mainLength} bytes: the first entry
+     * carries the main image's size, every other entry its position. Returns the number of entries
+     * touched, 0 when the picture carries no such block.
+     */
+    private static int shiftMpf(byte[] jpeg, int mainLength, int delta) {
+        int at = 2;
+        while (at + 8 <= jpeg.length && (jpeg[at] & 0xFF) == 0xFF) {
+            int marker = jpeg[at + 1] & 0xFF;
+            if (marker == 0xDA) break;
+            int length = ((jpeg[at + 2] & 0xFF) << 8) | (jpeg[at + 3] & 0xFF);
+            if (length < 2) break;
+            if (marker == 0xE2 && jpeg[at + 4] == 'M' && jpeg[at + 5] == 'P'
+                && jpeg[at + 6] == 'F' && jpeg[at + 7] == 0) {
+                return shiftEntries(jpeg, at + 8, mainLength, delta);
+            }
+            at += 2 + length;
+        }
+        return 0;
+    }
+
+    private static int shiftEntries(byte[] jpeg, int tiff, int mainLength, int delta) {
+        boolean big = jpeg[tiff] == 'M';
+        int ifd = tiff + number(jpeg, tiff + 4, big, 4);
+        int tags = number(jpeg, ifd, big, 2);
+        for (int i = 0; i < tags; i++) {
+            int entry = ifd + 2 + i * 12;
+            if (entry + 12 > jpeg.length) return 0;
+            if (number(jpeg, entry, big, 2) != 0xB002) continue;
+            int bytes = number(jpeg, entry + 4, big, 4);
+            int base = tiff + number(jpeg, entry + 8, big, 4);
+            int images = bytes / 16;
+            for (int k = 0; k < images; k++) {
+                int slot = base + k * 16;
+                if (slot + 12 > jpeg.length) return k;
+                if (k == 0) {
+                    write(jpeg, slot + 4, mainLength, big, 4);
+                } else {
+                    write(jpeg, slot + 8, number(jpeg, slot + 8, big, 4) + delta, big, 4);
+                }
+            }
+            return images;
+        }
+        return 0;
+    }
+
+    private static int number(byte[] data, int at, boolean big, int size) {
+        int value = 0;
+        for (int i = 0; i < size; i++) {
+            int octet = data[at + i] & 0xFF;
+            value = big ? (value << 8) | octet : value | (octet << (8 * i));
+        }
+        return value;
+    }
+
+    private static void write(byte[] data, int at, int value, boolean big, int size) {
+        for (int i = 0; i < size; i++) {
+            int octet = big ? (value >>> (8 * (size - 1 - i))) & 0xFF : (value >>> (8 * i)) & 0xFF;
+            data[at + i] = (byte) octet;
+        }
+    }
+
+    private static byte[] readAll(File photo) {
+        try {
+            byte[] data = new byte[(int) photo.length()];
+            try (java.io.FileInputStream in = new java.io.FileInputStream(photo)) {
+                int read = 0;
+                while (read < data.length) {
+                    int got = in.read(data, read, data.length - read);
+                    if (got <= 0) break;
+                    read += got;
+                }
+                return read == data.length ? data : null;
+            }
+        } catch (Throwable error) {
+            Log.e(TAG, "read failed for " + photo.getName(), error);
             return null;
         }
-        File best = null;
-        File newest = null;
-        for (File file : files) {
-            String name = file.getName();
-            if (!name.startsWith("IMG") || !name.endsWith(".jpg")) continue;
-            if (file.length() < 2 * 1024 * 1024) continue;
-            if (newest == null || file.lastModified() > newest.lastModified()) newest = file;
-            // The camera writes the still a moment before this junction runs, so the window opens
-            // backwards: everything from a few seconds before the request is a candidate.
-            if (file.lastModified() < since - SLACK_MS) continue;
-            if (best == null || file.lastModified() > best.lastModified()) best = file;
-        }
-        if (best == null && verbose) {
-            Log.i(TAG, "no candidate in " + DIR + " (" + files.length + " files, newest "
-                + (newest == null ? "-" : newest.getName() + " at " + newest.lastModified())
-                + ", wanted >= " + (since - SLACK_MS) + ")");
-        }
-        return best;
     }
 
     /** Per-cell luma ratio answer/sent, smoothed and clamped to [MIN_GAIN, MAX_GAIN]. */
@@ -176,9 +369,9 @@ final class FillLightBake {
      * mistake, or a front-camera still that does not share the upload's orientation, would otherwise
      * get its lighting brightened in the wrong places. Returns false when the frame cannot be matched.
      */
-    private static boolean aligns(File photo, byte[] sent, Gain gain) {
+    private static boolean aligns(byte[] original, byte[] sent, Gain gain) {
         float[][] a = luma(sent);
-        float[][] b = luma(photo, GRID);
+        float[][] b = luma(original);
         if (a == null || b == null) return true; // nothing to compare against, trust the file search
         if (a.length != b.length || a[0].length != b[0].length) return true;
         float direct = correlation(a, b);
@@ -191,7 +384,7 @@ final class FillLightBake {
             return true;
         }
         Log.i(TAG, "still does not match the upload (corr " + fmt(direct) + " / mirrored "
-            + fmt(mirrored) + "), leaving " + photo.getName() + " alone");
+            + fmt(mirrored) + "), leaving the photo alone");
         return false;
     }
 
@@ -291,26 +484,26 @@ final class FillLightBake {
     }
 
     /** Decodes the saved photo, multiplies the gain in, re-encodes, keeps the original metadata. */
-    private static byte[] render(File photo, Gain gain) {
+    private static byte[] render(byte[] original, Gain gain) {
         Bitmap full = null;
         try {
             BitmapFactory.Options options = new BitmapFactory.Options();
             options.inPreferredConfig = Bitmap.Config.ARGB_8888;
             // decoded bitmaps are immutable and setPixels() would throw
             options.inMutable = true;
-            full = BitmapFactory.decodeFile(photo.getAbsolutePath(), options);
+            full = BitmapFactory.decodeByteArray(original, 0, original.length, options);
             if (full == null) return null;
             applyGain(full, gain);
             ByteArrayOutputStream out = new ByteArrayOutputStream(16 * 1024 * 1024);
             if (!full.compress(Bitmap.CompressFormat.JPEG, QUALITY, out)) return null;
             byte[] encoded = out.toByteArray();
-            Meta meta = metadata(photo);
+            Meta meta = metadata(original);
             if (meta == null) return encoded;
             Log.i(TAG, "keeping " + meta.count + " metadata segments, " + meta.bytes.length + " B");
             byte[] result = splice(meta.bytes, encoded);
             // this byte array is about to replace a photo, so it gets checked before it is written
             if (!verify(result, full.getWidth(), full.getHeight())) return null;
-            return result;
+            return withTrailing(original, result);
         } catch (Throwable error) {
             Log.e(TAG, "render failed", error);
             return null;
@@ -360,32 +553,26 @@ final class FillLightBake {
      * and the vendor blocks (OPPO writes two APP4 "QTI Debug Metadata" segments, and a live photo
      * hangs its multi-picture MPF block on APP2). Null if the file carries none.
      */
-    private static Meta metadata(File photo) {
-        // headers live at the front: 4 MB is far more than the ~90 KB this camera writes
-        byte[] data = new byte[(int) Math.min(photo.length(), 4 * 1024 * 1024)];
-        try (java.io.FileInputStream in = new java.io.FileInputStream(photo)) {
-            int read = 0;
-            while (read < data.length) {
-                int got = in.read(data, read, data.length - read);
-                if (got <= 0) break;
-                read += got;
-            }
+    private static Meta metadata(byte[] original) {
+        try {
+            // headers live at the front: 4 MB is far more than the ~90 KB this camera writes
+            int read = Math.min(original.length, 4 * 1024 * 1024);
             if (read < 8) return null;
             ByteArrayOutputStream out = new ByteArrayOutputStream(128 * 1024);
             int count = 0;
             int at = 2;
-            while (at + 4 <= read && (data[at] & 0xFF) == 0xFF) {
-                int marker = data[at + 1] & 0xFF;
+            while (at + 4 <= read && (original[at] & 0xFF) == 0xFF) {
+                int marker = original[at + 1] & 0xFF;
                 if (marker == 0xDA) break;
                 if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
                     at += 2;
                     continue;
                 }
-                int length = ((data[at + 2] & 0xFF) << 8) | (data[at + 3] & 0xFF);
+                int length = ((original[at + 2] & 0xFF) << 8) | (original[at + 3] & 0xFF);
                 if (length < 2) break;
                 int end = Math.min(read, at + 2 + length);
                 if ((marker >= 0xE0 && marker <= 0xEF) || marker == 0xFE) {
-                    out.write(data, at, end - at);
+                    out.write(original, at, end - at);
                     count++;
                 }
                 at += 2 + length;
@@ -398,19 +585,49 @@ final class FillLightBake {
         }
     }
 
-    /** Ours, with the camera's metadata segments re-emitted right behind SOI. */
-    private static byte[] splice(byte[] meta, byte[] jpeg) {
+    /**
+     * Ours, with the camera's metadata segments re-emitted right behind SOI.
+     *
+     * <p>Only the main scan of the re-encoded picture is taken: the encoder in this process emits a
+     * multi-picture file of its own (a second frame behind the still), and copying it wholesale
+     * would leave the photo with two pictures where the camera put one. Any multi-picture block the
+     * encoder wrote is dropped too - the one carried over from the original file is the one that
+     * describes this photo.
+     */
+    private static byte[] splice(byte[] meta, byte[] encoded) {
         try {
-            int at = imageData(jpeg);
-            ByteArrayOutputStream out = new ByteArrayOutputStream(jpeg.length + meta.length);
-            out.write(jpeg, 0, 2);
+            int at = imageData(encoded);
+            int end = firstEoi(encoded);
+            if (end <= 0 || end < at) end = encoded.length;
+            ByteArrayOutputStream out = new ByteArrayOutputStream(encoded.length + meta.length);
+            out.write(encoded, 0, 2);
             out.write(meta, 0, meta.length);
-            out.write(jpeg, at, jpeg.length - at);
+            int cursor = at;
+            while (cursor + 4 <= end && (encoded[cursor] & 0xFF) == 0xFF) {
+                int marker = encoded[cursor + 1] & 0xFF;
+                if (marker == 0xDA) break;
+                int length = ((encoded[cursor + 2] & 0xFF) << 8) | (encoded[cursor + 3] & 0xFF);
+                if (length < 2) break;
+                boolean mpf = marker == 0xE2 && length > 6
+                    && encoded[cursor + 4] == 'M' && encoded[cursor + 5] == 'P'
+                    && encoded[cursor + 6] == 'F' && encoded[cursor + 7] == 0;
+                if (!mpf) out.write(encoded, cursor, 2 + length);
+                cursor += 2 + length;
+            }
+            out.write(encoded, cursor, end - cursor);
             return out.toByteArray();
         } catch (Throwable error) {
             Log.e(TAG, "splice failed", error);
-            return jpeg;
+            return encoded;
         }
+    }
+
+    /** Offset just past the first end-of-image mark, or -1 when the buffer carries none. */
+    private static int firstEoi(byte[] jpeg) {
+        for (int i = Math.max(0, imageData(jpeg)); i + 1 < jpeg.length; i++) {
+            if ((jpeg[i] & 0xFF) == 0xFF && (jpeg[i + 1] & 0xFF) == 0xD9) return i + 2;
+        }
+        return -1;
     }
 
     /**
@@ -485,30 +702,6 @@ final class FillLightBake {
             }
         } catch (Throwable error) {
             Log.e(TAG, "backup failed", error);
-        }
-    }
-
-    /** A luma grid for a file on disk, GRID on the long side. */
-    private static float[][] luma(File photo, int longSide) {
-        Bitmap small = null;
-        try {
-            BitmapFactory.Options probe = new BitmapFactory.Options();
-            probe.inJustDecodeBounds = true;
-            BitmapFactory.decodeFile(photo.getAbsolutePath(), probe);
-            if (probe.outWidth <= 0 || probe.outHeight <= 0) return null;
-            int sample = 1;
-            int longest = Math.max(probe.outWidth, probe.outHeight);
-            while (longest / (sample * 2) >= longSide) sample *= 2;
-            BitmapFactory.Options options = new BitmapFactory.Options();
-            options.inSampleSize = sample;
-            options.inPreferredConfig = Bitmap.Config.ARGB_8888;
-            small = BitmapFactory.decodeFile(photo.getAbsolutePath(), options);
-            return grid(small);
-        } catch (Throwable error) {
-            Log.e(TAG, "grid decode failed", error);
-            return null;
-        } finally {
-            if (small != null) small.recycle();
         }
     }
 

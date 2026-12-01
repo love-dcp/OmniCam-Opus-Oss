@@ -66,6 +66,8 @@ final class FillLightCloud {
     private static final long WAIT_MS = 20_000L;
     /** How often that question is repeated. */
     private static final long POLL_MS = 250L;
+    /** A still smaller than this is a thumbnail or a preview, not a photo worth a cloud call. */
+    private static final int MIN_STILL_BYTES = 900 * 1024;
 
     private static final AtomicBoolean copyFailLogged = new AtomicBoolean(false);
 
@@ -103,64 +105,113 @@ final class FillLightCloud {
     }
 
     /**
-     * The cloud's fill for the photo as a JPEG, or null when the cloud could not answer. Blocking for
-     * seconds - call it off the camera's main thread.
+     * Starts a fill for one photo the camera has just saved. Returns at once.
+     *
+     * <p>The photo is named here, not guessed at: the caller hands over the file the save queue
+     * produced, so the answer can only ever be applied to that file. Fills run one after another on
+     * a single thread because the AI unit plugin keeps a latch per call; two overlapping uploads
+     * would swap answers.
      */
-    static byte[] fill(Context context, byte[] photo) {
-        if (context == null || photo == null || photo.length == 0) return null;
-        // The camera asks for a fill more than once per shutter. Each ask is a billed cloud call, so
-        // the second one is dropped: either the first is still running, or the still it produced has
-        // already been relit.
-        if (FillLightBake.alreadyRelit(System.currentTimeMillis())) {
-            Log.i(TAG, "newest still is already relit, not calling the cloud again");
-            return null;
-        }
-        synchronized (FillLightCloud.class) {
-            if (busySince != 0) {
-                Log.i(TAG, "a fill has been running since " + busySince + ", skipping this one");
-                return null;
+    static void enqueue(Context context, java.io.File photo) {
+        if (context == null || photo == null) return;
+        fills().execute(() -> {
+            try {
+                fillFile(context, photo);
+            } catch (Throwable error) {
+                Log.e(TAG, "fill failed for " + photo.getName(), error);
             }
-            busySince = System.currentTimeMillis();
-        }
-        try {
-            return fillOnce(context, photo);
-        } finally {
-            busySince = 0;
-        }
+        });
     }
 
-    /** Start of the fill in flight, 0 when idle. */
-    private static volatile long busySince;
+    private static java.util.concurrent.ExecutorService service;
 
-    private static byte[] fillOnce(Context context, byte[] photo) {
-        if (!ensure(context)) return null;
-        Bitmap source = decode(photo);
-        if (source == null) return null;
+    private static synchronized java.util.concurrent.ExecutorService fills() {
+        if (service == null) {
+            service = java.util.concurrent.Executors.newSingleThreadExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "omnicam-fill");
+                thread.setDaemon(true);
+                return thread;
+            });
+        }
+        return service;
+    }
+
+    /** Blocking: waits for the file to settle, uploads, and writes the lighting back. */
+    private static void fillFile(Context context, java.io.File photo) {
+        byte[] jpeg = settled(photo, 800L, 25_000L);
+        if (jpeg == null) {
+            Log.i(TAG, photo.getName() + " never settled on disk, no fill");
+            return;
+        }
+        if (jpeg.length < MIN_STILL_BYTES) {
+            Log.i(TAG, photo.getName() + " is " + jpeg.length + " B, too small to fill");
+            return;
+        }
+        if (!ensure(context)) return;
+        Bitmap source = decode(jpeg);
+        if (source == null) return;
         Bitmap small = scale(source);
         if (small == null) {
             source.recycle();
-            return null;
+            return;
         }
         long start = System.currentTimeMillis();
         try {
             byte[] sent = jpeg(small);
             if (debug()) dump("sent_" + start + ".jpg", sent);
             byte[] answer = call(Long.toString(start), small);
-            Log.i(TAG, "fill took " + (System.currentTimeMillis() - start) + " ms, "
+            Log.i(TAG, "fill for " + photo.getName() + " took "
+                + (System.currentTimeMillis() - start) + " ms, "
                 + (answer == null ? "no answer" : answer.length + " bytes"));
             if (answer != null) {
                 if (debug()) dump("answer_" + start + ".jpg", answer);
-                // The photo is already on the card by now: the answer's lighting is applied there,
-                // not handed back to the camera's encode path (that junction never reaches a still).
-                FillLightBake.bake(context, sent, answer, start);
+                FillLightBake.bake(context, sent, answer, photo);
             }
-            return answer;
-        } catch (Throwable error) {
-            Log.e(TAG, "fill failed", error);
-            return null;
         } finally {
             if (small != source) small.recycle();
             source.recycle();
+        }
+    }
+
+    /**
+     * The photo's bytes once its size has stopped changing: the save queue announces a picture as
+     * soon as the row exists, and the rename to the final name follows.
+     */
+    private static byte[] settled(java.io.File photo, long quiet, long timeout) {
+        long deadline = System.currentTimeMillis() + timeout;
+        long stableSince = 0;
+        long size = -1;
+        while (System.currentTimeMillis() < deadline) {
+            long now = photo.length();
+            if (photo.isFile() && now > 0 && now == size) {
+                if (stableSince == 0) stableSince = System.currentTimeMillis();
+                if (System.currentTimeMillis() - stableSince >= quiet) break;
+            } else {
+                stableSince = 0;
+            }
+            size = now;
+            try {
+                Thread.sleep(80L);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return null;
+            }
+        }
+        try {
+            if (!photo.isFile() || photo.length() == 0) return null;
+            byte[] data = new byte[(int) photo.length()];
+            try (java.io.FileInputStream in = new java.io.FileInputStream(photo)) {
+                int read = 0;
+                while (read < data.length) {
+                    int got = in.read(data, read, data.length - read);
+                    if (got <= 0) break;
+                    read += got;
+                }
+                return read == data.length ? data : null;
+            }
+        } catch (Throwable error) {
+            Log.e(TAG, "read failed for " + photo.getName(), error);
+            return null;
         }
     }
 
