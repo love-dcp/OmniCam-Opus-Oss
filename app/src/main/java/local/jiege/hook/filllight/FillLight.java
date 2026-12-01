@@ -29,6 +29,7 @@ public final class FillLight {
     private static final int MIN_STILL_BYTES = 900 * 1024;
 
     private static volatile boolean installed;
+    private static volatile boolean skippedLogged;
 
     private FillLight() {}
 
@@ -48,7 +49,13 @@ public final class FillLight {
                     byte[] jpeg = (byte[]) result;
                     if (!isStillJpeg(jpeg)) return;
                     if (!Settings.get(ModuleSettings.AI_FILL_LIGHT)) return;
-                    if (!FillLightFaces.faceRecently()) return;
+                    if (!FillLightFaces.faceRecently()) {
+                        if (!skippedLogged) {
+                            skippedLogged = true;
+                            Log.i(TAG, "still " + jpeg.length + " B skipped: no recent face");
+                        }
+                        return;
+                    }
                     try {
                         float strength = Settings.getInt(ModuleSettings.AI_FILL_LIGHT_STRENGTH) / 100f;
                         byte[] out = FillLightEngine.render(jpeg, strength);

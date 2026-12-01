@@ -54,6 +54,7 @@ final class FillLightEngine {
         try {
             int width = source.getWidth();
             int height = source.getHeight();
+            Log.i(TAG, "still " + width + "x" + height);
             if ((long) width * height > MAX_PIXELS) {
                 Log.i(TAG, "frame too large for fill light: " + width + "x" + height);
                 return null;

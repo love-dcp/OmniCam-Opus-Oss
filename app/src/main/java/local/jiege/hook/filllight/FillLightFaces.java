@@ -3,12 +3,14 @@ package local.jiege.hook.filllight;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.hardware.camera2.params.Face;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 
@@ -17,20 +19,26 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import local.jiege.hook.common.Log;
 import local.jiege.hook.common.Settings;
+import local.jiege.settings.ModuleSettings;
 
 /**
  * The 拍前决策 half of the fill light: watches the camera's own face detection and shows a small
  * pill while a face is in frame, so the user knows the fill will engage before they press the
  * shutter.
  *
- * <p>The camera surfaces its Camera2 face statistics through
- * {@code com.oplus.camera.feature.facedetect.view.FaceView.h(Face)}, called once per detected
- * face per detection frame. Absence of calls means no face, so recency -- not a reset -- decides
+ * <p>The camera keeps the Camera2 face array in {@code FaceView.l} and redraws the overlay every
+ * detection frame. Hooking {@code onDraw} reads exactly the array the overlay is painting, and its
+ * field name is the only obfuscated dependency here. The older {@code h(Face)} hook never fired:
+ * that method exists but has no caller in the APK.
+ *
+ * <p>Absence of faces means the array is null or empty, so recency -- not a reset -- decides
  * whether a face is currently visible.
  */
 final class FillLightFaces {
     private static final String TAG = "FillLight";
     private static final String FACE_VIEW = "com.oplus.camera.feature.facedetect.view.FaceView";
+    /** Field holding the current {@code Face[]} the overlay draws (see handover 4.2). */
+    private static final String FACES_FIELD = "l";
     /** A face stops being reported the moment it leaves the frame; allow a few dropped frames. */
     private static final long FACE_TTL_MS = 2000L;
     private static final long PILL_CHECK_MS = 2200L;
@@ -38,26 +46,36 @@ final class FillLightFaces {
     private static volatile boolean installed;
     private static volatile long lastFaceAt;
     private static volatile TextView pill;
+    private static volatile boolean pillLogged;
+    private static volatile boolean probeLogged;
     private static final Handler main = new Handler(Looper.getMainLooper());
+    private static final Runnable hidePill = () -> updatePill(false);
 
     private FillLightFaces() {}
 
     static void install(ClassLoader classLoader) {
         if (installed) return;
-        installed = true;
         try {
             Class<?> faceView = XposedHelpers.findClass(FACE_VIEW, classLoader);
-            XposedBridge.hookAllMethods(faceView, "h", new XC_MethodHook() {
+            XposedBridge.hookAllMethods(faceView, "onDraw", new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam param) {
                     if (!(param.thisObject instanceof View)) return;
+                    if (!probeLogged) {
+                        probeLogged = true;
+                        Log.i(TAG, "face probe live: first onDraw");
+                    }
+                    Object faces = XposedHelpers.getObjectField(param.thisObject, FACES_FIELD);
+                    if (!(faces instanceof Face[]) || ((Face[]) faces).length == 0) return;
                     lastFaceAt = System.currentTimeMillis();
-                    ensurePill((View) param.thisObject);
+                    View view = (View) param.thisObject;
+                    ensurePill(view);
                     updatePill(true);
-                    main.removeCallbacksAndMessages(null);
-                    main.postDelayed(() -> updatePill(false), PILL_CHECK_MS);
+                    main.removeCallbacks(hidePill);
+                    main.postDelayed(hidePill, PILL_CHECK_MS);
                 }
             });
-            Log.i(TAG, "face probe installed on " + FACE_VIEW);
+            installed = true;
+            Log.i(TAG, "face probe installed on " + FACE_VIEW + ".onDraw");
         } catch (Throwable error) {
             Log.e(TAG, "face probe unavailable", error);
         }
@@ -75,11 +93,11 @@ final class FillLightFaces {
             if (existing.getParent() != null) return;
             pill = null;
         }
-        View root = faceView.getRootView();
-        if (!(root instanceof FrameLayout)) return;
+        if (hostFor(faceView) == null) return;
         main.post(() -> {
             try {
-                FrameLayout rootLayout = (FrameLayout) faceView.getRootView();
+                FrameLayout rootLayout = hostFor(faceView);
+                if (rootLayout == null || pill != null) return;
                 TextView label = new TextView(rootLayout.getContext());
                 label.setText("人脸补光");
                 label.setTextColor(Color.WHITE);
@@ -102,6 +120,10 @@ final class FillLightFaces {
                 label.setVisibility(View.GONE);
                 rootLayout.addView(label, lp);
                 pill = label;
+                if (!pillLogged) {
+                    pillLogged = true;
+                    Log.i(TAG, "face pill added to " + rootLayout.getClass().getSimpleName());
+                }
                 updatePill(true);
             } catch (Throwable error) {
                 Log.e(TAG, "pill add failed", error);
@@ -109,10 +131,25 @@ final class FillLightFaces {
         });
     }
 
+    /**
+     * The camera root is a FrameLayout on this build; the overlay's own parent chain is the
+     * fallback when the root is something else, so the pill always lands in a FrameLayout.
+     */
+    private static FrameLayout hostFor(View faceView) {
+        if (faceView instanceof FrameLayout) return (FrameLayout) faceView;
+        ViewParent parent = faceView.getParent();
+        while (parent instanceof View) {
+            if (parent instanceof FrameLayout) return (FrameLayout) parent;
+            parent = parent.getParent();
+        }
+        View root = faceView.getRootView();
+        return root instanceof FrameLayout ? (FrameLayout) root : null;
+    }
+
     private static void updatePill(boolean faceSeen) {
         TextView label = pill;
         if (label == null) return;
-        boolean want = Settings.get(local.jiege.settings.ModuleSettings.AI_FILL_LIGHT)
+        boolean want = Settings.get(ModuleSettings.AI_FILL_LIGHT)
                 && faceSeen && System.currentTimeMillis() - lastFaceAt < FACE_TTL_MS;
         main.post(() -> {
             TextView view = pill;
