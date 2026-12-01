@@ -11,6 +11,9 @@
 #   sh action.sh --check    report only, change nothing (same as apply-now.sh --check)
 #   sh action.sh --release  undo the bindings and stop the helper (the 卸载 button's first half)
 #
+# When the manager's 卸载 button has marked the module for removal (the remove file exists),
+# the 执行 press runs the full cleanup instead -- MUSE's two-press uninstall flow.
+#
 # The release path exists because KernelSU removes /data/adb/modules/<id> at the next boot only:
 # running it marks the module for removal *and* drops its mounts right away, so the phone is back
 # on the stock trees immediately and the removal completes on the next start.
@@ -29,6 +32,18 @@ done
 if [ "$(id -u)" != "0" ]; then
     echo "need root" >&2
     exit 1
+fi
+
+# The 卸载 button in the manager marks the module with this file. With it up, the 执行 press
+# means "finish the uninstall" -- MUSE's two-press flow (first press prepares, the second one
+# wipes everything): run the full cleanup instead of replaying the binds. Without the file the
+# 执行 button stays the everyday replay, which is what it is for.
+if [ -f "$MODDIR/remove" ]; then
+    echo "检测到模块已标记卸载 —— 第二次按压，执行完全清理"
+    in_init sh "$MODDIR/uninstall.sh" || exit 1
+    echo "清理完成：绑定已卸载，相机/相册数据已复原，设置应用已卸载"
+    echo "模块目录由 KernelSU 在下次重启删除；临时 root 设备可手动删除或直接重刷模块覆盖"
+    exit 0
 fi
 
 # The binds have to land in pid 1's mount namespace, otherwise only this shell sees them.

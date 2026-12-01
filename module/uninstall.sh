@@ -12,21 +12,33 @@
 #   customize.sh  writes /data/adb/.omnicam_opus_update when this zip flashes
 #                 OVER an existing /data/adb/modules/ricoh_pop_x9u (an update);
 #   service.sh    of the newly installed module clears the marker once it ran;
-#   this script   marker present (or a staged modules_update/<id>) => UPDATE:
-#                 conservative cleanup only — everything removed here is
-#                 rewritten by the new module's service.sh on the next boot.
-#                 No marker => genuine REMOVAL: full cleanup via uninstall_full.sh
-#                 (binds, staged app data, prefs, props, the settings app and
-#                 its LSPosed data).
+#   this script   a STAGED update (modules_update/<id>) with a FRESH marker
+#                 (written under 15 minutes ago -- the manager runs this script
+#                 within the same flash) => UPDATE: conservative cleanup only —
+#                 everything removed here is rewritten by the new module's
+#                 service.sh on the next boot.
+#                 Anything else => genuine REMOVAL: full cleanup via
+#                 uninstall_full.sh (binds, staged app data, prefs, props, the
+#                 settings app and its LSPosed data).
 #
-# The heuristic is deliberately biased to the safe side (a stale marker can only keep the
-# settings app alive).
+# The freshness gate is what makes removal work on a no-reboot device: a zip flashed through
+# the manager stages modules_update/ and writes the marker, and with temporary root neither is
+# ever consumed by a boot — a stale marker left behind must NOT keep the settings app alive on
+# a later, genuine uninstall. The bias stays to the safe side for the one flow that needs it:
+# the marker is only minutes old when an update actually runs this script.
 # =============================================================================
 MODDIR=${0%/*}
 MODULE_ID=ricoh_pop_x9u
 UPDATE_MARKER=/data/adb/.omnicam_opus_update
 
-if [ -d "/data/adb/modules_update/$MODULE_ID" ] || [ -f "$UPDATE_MARKER" ]; then
+IS_UPDATE=0
+if [ -d "/data/adb/modules_update/$MODULE_ID" ] && [ -f "$UPDATE_MARKER" ]; then
+    NOW=$(date +%s)
+    MT=$(stat -c %Y "$UPDATE_MARKER" 2>/dev/null || echo 0)
+    [ $((NOW - MT)) -lt 900 ] 2>/dev/null && IS_UPDATE=1
+fi
+
+if [ "$IS_UPDATE" = 1 ]; then
 # =============================================================================
 # UPDATE MODE — conservative. Everything below is rewritten by the new module's
 # service.sh on the next boot, so updates are safe. Persistent state cleaned:
