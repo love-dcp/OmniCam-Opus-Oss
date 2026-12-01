@@ -68,6 +68,13 @@ final class FillLightCloud {
     private static final long POLL_MS = 250L;
     /** A still smaller than this is a thumbnail or a preview, not a photo worth a cloud call. */
     private static final int MIN_STILL_BYTES = 900 * 1024;
+    /**
+     * How long the fill waits for the camera to finish writing the file once it looks unfinished. It
+     * posts a small draft first and writes the full picture over it about ten seconds later, so this
+     * is the window in which that second write is expected to land. Waiting costs nothing but time;
+     * baking the draft costs a whole decode and encode that the next write throws away.
+     */
+    private static final long TRAILER_MS = 12_000L;
 
     private static final AtomicBoolean copyFailLogged = new AtomicBoolean(false);
 
@@ -174,18 +181,40 @@ final class FillLightCloud {
     }
 
     /**
-     * The photo's bytes once its size has stopped changing: the save queue announces a picture as
-     * soon as the row exists, and the rename to the final name follows.
+     * The photo's bytes once the file looks finished.
+     *
+     * <p>The save queue announces a picture as soon as its row exists, and the camera then writes it
+     * in two passes: a small draft under the final name, and the full picture over it a few seconds
+     * later. A quiet size only answers the first half - the draft stops growing too - so the bytes
+     * are also checked against what the file says about itself ({@link FillLightBake#complete}), and
+     * the fill is held back, at most {@link #TRAILER_MS}, until the rest is really there. Those few
+     * seconds buy back a whole decode and encode that the next write would throw away.
      */
     private static byte[] settled(java.io.File photo, long quiet, long timeout) {
         long deadline = System.currentTimeMillis() + timeout;
         long stableSince = 0;
+        long waitingSince = 0;
         long size = -1;
+        long rejected = -1;
         while (System.currentTimeMillis() < deadline) {
             long now = photo.length();
             if (photo.isFile() && now > 0 && now == size) {
                 if (stableSince == 0) stableSince = System.currentTimeMillis();
-                if (System.currentTimeMillis() - stableSince >= quiet) break;
+                if (System.currentTimeMillis() - stableSince >= quiet && now != rejected) {
+                    byte[] data = read(photo);
+                    if (data != null && data.length == now && FillLightBake.complete(data)) return data;
+                    rejected = now;
+                    if (waitingSince == 0) {
+                        waitingSince = System.currentTimeMillis();
+                        Log.i(TAG, photo.getName() + " is " + now
+                            + " B and not finished yet, holding the fill back");
+                    }
+                }
+                if (waitingSince != 0 && System.currentTimeMillis() - waitingSince >= TRAILER_MS) {
+                    Log.i(TAG, photo.getName() + " is still not finished after " + TRAILER_MS
+                        + " ms, filling what is there");
+                    return read(photo);
+                }
             } else {
                 stableSince = 0;
             }
@@ -197,6 +226,10 @@ final class FillLightCloud {
                 return null;
             }
         }
+        return read(photo);
+    }
+
+    private static byte[] read(java.io.File photo) {
         try {
             if (!photo.isFile() || photo.length() == 0) return null;
             byte[] data = new byte[(int) photo.length()];

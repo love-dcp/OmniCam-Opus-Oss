@@ -10,7 +10,7 @@
 | `hook/filllight/FillLight.java` | 入口：挂在 `FormatConverter.getDataFromHardwareBuffer`，只留本地兜底 |
 | `hook/filllight/FillLightFaces.java` | 决策层：读 `FaceView.l` 当前人脸数组，显示预览「人脸补光」胶囊，回答「6 秒内见过人脸吗」 |
 | `hook/filllight/FillLightSave.java` | **触发器**：挂在 `in.k.a(CameraPicture)`，按模式白名单 + 帧类型 + 人脸，确定这次快门对应哪个文件 |
-| `hook/filllight/FillLightCloud.java` | 云端通道：AIUnit 上传 → 等插件回传补光图；单线程串行，`settled()` 等文件落稳 |
+| `hook/filllight/FillLightCloud.java` | 云端通道：AIUnit 上传 → 等插件回传补光图；单线程串行，`settled()` 等文件**写完**（不只是尺寸不动） |
 | `hook/filllight/FillLightBake.java` | 回写：把答案当光照测量，乘回 32 MP 原图，保住元数据与主图后面的帧 |
 | `hook/filllight/FillLightEngine.java` | 本地补光：YCbCr 皮肤色定位 → 径向柔光提亮（增益上限 2.0） |
 | `ModuleSettings` | `ai_fill_light`（默认开）、`ai_fill_light_strength`（0-100，默认 60） |
@@ -331,27 +331,31 @@ OpCamera:VideoLength="8418101"
 
 ### 写后看守：相机分两次写同一个文件名
 
-相机先落一个约 2.3~2.5 MB 的中间稿到**最终文件名**上，几秒后才覆盖成 32 MP。
-如果补的是中间稿，会被后一次写入整个盖掉。两道防线：
+相机先落一个约 2.3~2.5 MB 的中间稿到**最终文件名**上，几秒后才覆盖成 32 MP。所以「尺寸不再变化」
+回答不了「文件写完没有」——中间稿也不动。现在 `FillLightCloud.settled()` 在尺寸静默之后还要问第二个
+问题，判据不看大小，看文件**自己声明的账**：
 
-1. `FillLightCloud.settled()`：尺寸连续 800 ms 不变才读，再卡 `MIN_STILL_BYTES = 900 KB`；
-2. `FillLightBake.watch()`：写完守 25 秒，发现尺寸变了就先 `stable(700ms)` 再补一次，最多 2 次。
+1. `MPF` 入口表：entry 0 是主图，其后的每条 `(offset, size)` 必须真的落在文件里，且起始字节是 `FFD8`；
+2. `XMP Container:Directory`：主图之外各项（`GainMap` / `MotionPhoto`）的 `Length` 加起来，
+   必须 ≤ 主图 EOI 之后的实际字节数。
 
-真机确实触发过（人像连拍第一张）：
+这两份声明都写在**文件头部**，先于它们描述的数据落盘，所以小稿的典型形态就是「账先记下、钱还没到」：
 
 ```
-FillLightBake: baked IMG20261201215109.jpg 2366259 B in 619 ms, peak gain 1.22
-FillLightBake: IMG20261201215109.jpg changed on disk (2366259 -> 18342091 B), the camera finished
-               saving it, filling again
-FillLightBake: baked IMG20261201215109.jpg 17889092 B in 1058 ms, peak gain 1.22
+FillLightCloud: IMG20261201215109.jpg is 2540364 B and not finished yet, holding the fill back
+FillLightBake: a picture the block points at is not in the file yet
 ```
 
-**watch 必须待在自己的线程上。** 最开始它就跑在补光线程里，结果第一张守了 25 秒，
-第二张的云端请求被整整推迟 26 秒才发出。现在 `omnicam-watch` 单线程独立跑监视，
-`omnicam-fill` 只管上传，两张连拍互不阻塞。
+等到 32 MP 落盘后上传的就是完整文件，补光只做一次。最多等 `TRAILER_MS = 12 秒`；超时就按现状补
+（日志 `is still not finished after 12000 ms, filling what is there`），`watch()` 继续兜底。
 
-> 代价：中间稿会被补一遍（多一次解码+编码，约 1.3 秒）。结果正确，只是白做一次。
-> 想省掉这一遍，得在 `settled()` 里判断「容器还没写完整」，目前没做。
+`FillLightBake.complete()` 是这条判据的唯一实现，`mainEnd()/framesSane()` 与重写共用同一套解析。
+离线校验：`work/` 下 118 张真机成片全部通过（0 误判）；同一张文件截断成「只写完主图」「写到扫描中间」
+都会被拒。
+
+`FillLightBake.watch()` 仍在，守 25 秒处理「补完又被覆盖」的极端情况，但它不再是被依赖的主路径。
+它必须待在自己的线程上：最开始跑在补光线程里，第一张守 25 秒，把第二张的云端请求整整推迟 26 秒。
+现在 `omnicam-watch` 单线程独立跑监视，`omnicam-fill` 只管上传。
 
 ### 只回贴光照的理由
 
@@ -420,12 +424,13 @@ FillLightBake: baked IMG20261201215109.jpg 17889092 B in 1058 ms, peak gain 1.22
 | **实况照片（MP4）完整** | ✅ box 链 `ftyp+moov(2轨)+free+mdat` 总和恰好等于尾部长度，零残字节；XMP 目录等式自洽 |
 | MPF 偏移平移 | ✅ `tools/mpf_check.py`：两帧/多帧全部 `FFD8` 起点、可解码、不越界 |
 | 哈苏超清 / 专业 / 理光 GR | ✅ 显式跳过，成片字节不动 |
-| `watch()` 二次补光 | ✅ 已真实触发（2.36 MB → 17.9 MB） |
+| `watch()` 二次补光 | ✅ 已真实触发（2.36 MB → 17.9 MB）；现在只作兜底 |
+| 中间稿被识别并等待 | ✅ 离线 118 张零误判、截断样本全拒；真机待验（见下） |
 | 前置镜像 | ⚠️ 代码有自动判定，实测未触发 |
-| 中间稿白补一遍 | ⚠️ 已知代价，见上 |
 
 ### 仍待办
 
-- 中间稿会被白补一次（结果正确）：根治要在 `settled()` 里判断容器是否已写完整；
+- `settled()` 的完整判定只做了离线验证，真机日志还没抓到 `holding the fill back` 那两行
+  （2026-12-02 早上设备离线），需要一次人像实拍确认「只补一次」；
 - `MIN_PEAK = 1.03` 的低增益跳过：云端与相机判断一致时不重编码，样本里没触发过；
-- 版本号 3.1.61 / 587，稳定包 zip 与 git 提交。
+- 版本号 3.1.62 / 588，稳定包 zip 与 git 提交。

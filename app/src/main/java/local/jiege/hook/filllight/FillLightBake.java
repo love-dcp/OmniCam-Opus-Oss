@@ -179,6 +179,90 @@ final class FillLightBake {
     }
 
     /**
+     * Whether the file is finished, as opposed to merely no longer growing.
+     *
+     * <p>Those are different questions, and the camera makes the difference matter: it posts a small
+     * draft under the final name and writes the full picture over it seconds later, so a size that
+     * has stopped moving proves nothing. What does prove something is the file's own account of
+     * itself. The multi-picture block and the XMP item directory both come with the headers, before
+     * the data they describe, and both say how much sits behind the still; a draft announces those
+     * bytes and does not carry them. So the check is simply whether the promise is kept.
+     *
+     * <p>A file that declares nothing behind the still passes: there is nothing to wait for. That
+     * keeps modes and firmware that write a plain single picture working unchanged.
+     */
+    static boolean complete(byte[] jpeg) {
+        if (jpeg == null || jpeg.length < 4096) return false;
+        if ((jpeg[0] & 0xFF) != 0xFF || (jpeg[1] & 0xFF) != 0xD8) return false;
+        int end = mainEnd(jpeg);
+        if (end <= 0) {
+            Log.i(TAG, "no end of image in " + jpeg.length + " B, the file is still being written");
+            return false;
+        }
+        if (!framesSane(jpeg)) {
+            Log.i(TAG, "a picture the block points at is not in the file yet");
+            return false;
+        }
+        return containerInside(jpeg, end);
+    }
+
+    /**
+     * Whether the items the XMP item directory lists behind the still are all there. Their lengths
+     * are summed rather than matched one by one: the directory leaves the still itself without a
+     * length and measures it from the end of the file, so only the total is well defined.
+     */
+    private static boolean containerInside(byte[] jpeg, int end) {
+        String xmp = xmp(jpeg);
+        if (xmp == null) return true;
+        long promised = 0;
+        for (int at = xmp.indexOf("Semantic=\""); at >= 0; at = xmp.indexOf("Semantic=\"", at + 1)) {
+            int close = xmp.indexOf('"', at + 10);
+            if (close < 0) break;
+            if ("Primary".equals(xmp.substring(at + 10, close))) continue;
+            // the item's length follows its semantic, unless the next item starts first
+            int length = xmp.indexOf("Length=\"", close);
+            int next = xmp.indexOf("Semantic=\"", close);
+            if (length < 0 || (next >= 0 && next < length)) continue;
+            int digits = length + 8;
+            int stop = digits;
+            while (stop < xmp.length() && xmp.charAt(stop) >= '0' && xmp.charAt(stop) <= '9') stop++;
+            try {
+                promised += Long.parseLong(xmp.substring(digits, stop));
+            } catch (NumberFormatException noLength) {
+                // an item without a usable length says nothing about where the file ends
+            }
+        }
+        long carried = jpeg.length - end;
+        if (promised > carried) {
+            Log.i(TAG, "the file announces " + promised + " B behind the still but carries "
+                + carried + " B");
+            return false;
+        }
+        return true;
+    }
+
+    /** The XMP packet as text, or null when the file carries none that describes a container. */
+    private static String xmp(byte[] jpeg) {
+        int at = 2;
+        int limit = Math.min(jpeg.length, 512 * 1024);
+        while (at + 4 <= limit && (jpeg[at] & 0xFF) == 0xFF) {
+            int marker = jpeg[at + 1] & 0xFF;
+            if (marker == 0xDA) break;
+            int length = ((jpeg[at + 2] & 0xFF) << 8) | (jpeg[at + 3] & 0xFF);
+            if (length < 2) break;
+            if (marker == 0xE1 && at + 2 + length <= jpeg.length) {
+                String packet = new String(jpeg, at + 4, length - 2,
+                    java.nio.charset.StandardCharsets.ISO_8859_1);
+                if (packet.contains("<x:xmpmeta") && packet.contains("Container:Directory")) {
+                    return packet;
+                }
+            }
+            at += 2 + length;
+        }
+        return null;
+    }
+
+    /**
      * Re-attaches whatever the camera stored behind the main image, and shifts the offsets that point
      * at it.
      *
