@@ -14,6 +14,8 @@ import android.view.ViewParent;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 
+import java.lang.ref.WeakReference;
+
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
@@ -41,15 +43,22 @@ final class FillLightFaces {
     private static final String FACES_FIELD = "l";
     /** A face stops being reported the moment it leaves the frame; allow a few dropped frames. */
     private static final long FACE_TTL_MS = 4000L;
-    private static final long PILL_CHECK_MS = FACE_TTL_MS + 200L;
+    /**
+     * The overlay is not redrawn on every detection frame (in portrait mode it can stay idle for
+     * seconds while the face array keeps its last value), so the pill cannot depend on onDraw
+     * happening: after the first draw the field is re-read on this interval instead.
+     */
+    private static final long POLL_MS = 500L;
 
     private static volatile boolean installed;
     private static volatile long lastFaceAt;
     private static volatile TextView pill;
     private static volatile boolean pillLogged;
     private static volatile boolean probeLogged;
+    private static volatile boolean pillShown;
+    private static volatile boolean polling;
+    private static volatile WeakReference<View> probe = new WeakReference<>(null);
     private static final Handler main = new Handler(Looper.getMainLooper());
-    private static final Runnable hidePill = () -> updatePill(false);
 
     private FillLightFaces() {}
 
@@ -64,20 +73,52 @@ final class FillLightFaces {
                         probeLogged = true;
                         Log.i(TAG, "face probe live: first onDraw");
                     }
-                    Object faces = XposedHelpers.getObjectField(param.thisObject, FACES_FIELD);
-                    if (!(faces instanceof Face[]) || ((Face[]) faces).length == 0) return;
-                    lastFaceAt = System.currentTimeMillis();
                     View view = (View) param.thisObject;
+                    probe = new WeakReference<>(view);
                     ensurePill(view);
-                    updatePill(true);
-                    main.removeCallbacks(hidePill);
-                    main.postDelayed(hidePill, PILL_CHECK_MS);
+                    refresh(view);
+                    if (!polling) {
+                        polling = true;
+                        main.postDelayed(poll, POLL_MS);
+                    }
                 }
             });
             installed = true;
             Log.i(TAG, "face probe installed on " + FACE_VIEW + ".onDraw");
         } catch (Throwable error) {
             Log.e(TAG, "face probe unavailable", error);
+        }
+    }
+
+    /** Reads the live face array on a fixed interval; the overlay itself may not be redrawing. */
+    private static final Runnable poll = new Runnable() {
+        @Override public void run() {
+            View view = probe.get();
+            if (view == null) {
+                polling = false;
+                return;
+            }
+            if (view.isAttachedToWindow()) refresh(view);
+            main.postDelayed(this, POLL_MS);
+        }
+    };
+
+    private static void refresh(View view) {
+        if (hasFace(view)) {
+            lastFaceAt = System.currentTimeMillis();
+            ensurePill(view);
+            updatePill(true);
+        } else if (System.currentTimeMillis() - lastFaceAt > FACE_TTL_MS) {
+            updatePill(false);
+        }
+    }
+
+    private static boolean hasFace(View view) {
+        try {
+            Object faces = XposedHelpers.getObjectField(view, FACES_FIELD);
+            return faces instanceof Face[] && ((Face[]) faces).length > 0;
+        } catch (Throwable error) {
+            return false;
         }
     }
 
@@ -92,6 +133,7 @@ final class FillLightFaces {
             // The camera rebuilds its view tree on mode switches; re-home on the live root.
             if (existing.getParent() != null) return;
             pill = null;
+            pillShown = false;
         }
         if (hostFor(faceView) == null) return;
         main.post(() -> {
@@ -134,6 +176,8 @@ final class FillLightFaces {
                     pillLogged = true;
                     Log.i(TAG, "face pill added to " + rootLayout.getClass().getSimpleName());
                 }
+                // A fresh view starts hidden, so the cached state must not suppress its first fade-in.
+                pillShown = false;
                 updatePill(true);
             } catch (Throwable error) {
                 Log.e(TAG, "pill add failed", error);
@@ -161,6 +205,9 @@ final class FillLightFaces {
         if (label == null) return;
         boolean want = Settings.get(ModuleSettings.AI_FILL_LIGHT)
                 && faceSeen && System.currentTimeMillis() - lastFaceAt < FACE_TTL_MS;
+        // The poll runs twice a second; only touch the view when the state actually changes.
+        if (want == pillShown) return;
+        pillShown = want;
         main.post(() -> {
             TextView view = pill;
             if (view == null || view.getParent() == null) return;
