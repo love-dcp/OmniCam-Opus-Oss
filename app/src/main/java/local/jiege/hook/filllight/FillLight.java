@@ -88,10 +88,15 @@ public final class FillLight {
                         return;
                     }
                     try {
-                        byte[] out = cloud
-                            ? FillLightCloud.fill(context(), jpeg)
-                            : FillLightEngine.render(jpeg,
-                                Settings.getInt(ModuleSettings.AI_FILL_LIGHT_STRENGTH) / 100f);
+                        if (cloud) {
+                            // The cloud answer is not a replacement for this frame: it is a couple of
+                            // megapixels and generative, and this junction is not what the camera
+                            // saves anyway. FillLightCloud applies its lighting to the saved file.
+                            FillLightCloud.fill(context(), jpeg);
+                            return;
+                        }
+                        byte[] out = FillLightEngine.render(jpeg,
+                            Settings.getInt(ModuleSettings.AI_FILL_LIGHT_STRENGTH) / 100f);
                         if (out != null && out.length > 0) {
                             param.setResult(out);
                         }

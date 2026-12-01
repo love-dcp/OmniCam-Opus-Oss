@@ -88,6 +88,7 @@ final class FillLightCloud {
     private static Class<?> messengerClass;
     private static Field messengerImage;
     private static Field messengerAt;
+    private static Field messengerFrames;
     private static Class<?> actionInterface;
 
     private FillLightCloud() {}
@@ -107,6 +108,31 @@ final class FillLightCloud {
      */
     static byte[] fill(Context context, byte[] photo) {
         if (context == null || photo == null || photo.length == 0) return null;
+        // The camera asks for a fill more than once per shutter. Each ask is a billed cloud call, so
+        // the second one is dropped: either the first is still running, or the still it produced has
+        // already been relit.
+        if (FillLightBake.alreadyRelit(System.currentTimeMillis())) {
+            Log.i(TAG, "newest still is already relit, not calling the cloud again");
+            return null;
+        }
+        synchronized (FillLightCloud.class) {
+            if (busySince != 0) {
+                Log.i(TAG, "a fill has been running since " + busySince + ", skipping this one");
+                return null;
+            }
+            busySince = System.currentTimeMillis();
+        }
+        try {
+            return fillOnce(context, photo);
+        } finally {
+            busySince = 0;
+        }
+    }
+
+    /** Start of the fill in flight, 0 when idle. */
+    private static volatile long busySince;
+
+    private static byte[] fillOnce(Context context, byte[] photo) {
         if (!ensure(context)) return null;
         Bitmap source = decode(photo);
         if (source == null) return null;
@@ -117,11 +143,17 @@ final class FillLightCloud {
         }
         long start = System.currentTimeMillis();
         try {
-            if (debug()) dump("sent_" + start + ".jpg", jpeg(small));
+            byte[] sent = jpeg(small);
+            if (debug()) dump("sent_" + start + ".jpg", sent);
             byte[] answer = call(Long.toString(start), small);
-            if (answer != null && debug()) dump("answer_" + start + ".jpg", answer);
             Log.i(TAG, "fill took " + (System.currentTimeMillis() - start) + " ms, "
                 + (answer == null ? "no answer" : answer.length + " bytes"));
+            if (answer != null) {
+                if (debug()) dump("answer_" + start + ".jpg", answer);
+                // The photo is already on the card by now: the answer's lighting is applied there,
+                // not handed back to the camera's encode path (that junction never reaches a still).
+                FillLightBake.bake(context, sent, answer, start);
+            }
             return answer;
         } catch (Throwable error) {
             Log.e(TAG, "fill failed", error);
@@ -214,6 +246,7 @@ final class FillLightCloud {
                 messengerClass = Class.forName("local.jiege.aiunit.ClientMessenger", true, bridge);
                 messengerImage = messengerClass.getField("image");
                 messengerAt = messengerClass.getField("imageAt");
+                messengerFrames = messengerClass.getField("frames");
                 Class<?> contextBase = detectorClass.getSuperclass();
                 Class<?> connectorBase = connectorClass.getSuperclass();
 
@@ -400,22 +433,20 @@ final class FillLightCloud {
             long now = System.currentTimeMillis();
             if (debug() && now - lastLog >= 3000) {
                 lastLog = now;
-                Log.i(TAG, "still waiting at " + (now - start) + " ms, params=" + frameParams(
-                    framePackage.get(output)));
+                Log.i(TAG, "still waiting at " + (now - start) + " ms, messenger frames="
+                    + frames());
             }
             Thread.sleep(POLL_MS);
         }
         return null;
     }
 
-    /** The frame's parameter map, for the wait diagnostics. */
-    private static String frameParams(Object frame) {
+    /** How many frames the plugin has sent back so far; -1 when the field is not readable. */
+    private static int frames() {
         try {
-            Object params = frame.getClass().getMethod("getParamPackage").invoke(frame);
-            if (params == null) return "null";
-            return String.valueOf(params.getClass().getMethod("getParamMap").invoke(params));
+            return messengerFrames == null ? -1 : messengerFrames.getInt(null);
         } catch (Throwable error) {
-            return "unreadable: " + error;
+            return -1;
         }
     }
 

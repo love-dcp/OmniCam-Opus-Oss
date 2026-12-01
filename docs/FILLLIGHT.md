@@ -226,3 +226,93 @@ input.setParamInt("needGainmap", needGainMap)
 接入点仍是 `picturestore.CameraPicture.i:[B` / `lin.r.Z`，且因为云端要 5~7 秒，
 「拍完再回写」还是「堵住保存等图」是个必须先定的产品取舍。
 
+
+---
+
+## 补光图落到成片：拍完后台回写（2026-12-01 20:40 更新）
+
+上一节「仍未解决」已被推翻：**不去碰 `FormatConverter` 的返回值，改成拍完再回写成片**。
+`FillLightBake` 在云端答案回来之后，按时间找刚落盘的 `IMG*.jpg`，把答案当**光照测量**用：
+
+1. 上传帧与答案各降到 64 格长边，逐格算 luma 比值 = 增益场（3×3 均值平滑，夹在 [1.0, 2.2]）；
+2. 增益场双线性插值乘到 32 MP 原图（只乘不减，增益 ≤1.0001 的像素直接跳过）；
+3. 重编码，然后把原文件的**全部头部段原样拼回去**，覆盖写、`MediaScanner` 刷新。
+
+真机（`persist.omnicam.filldebug=1`）：
+
+```
+FillLightCloud: messenger delivered 530210 B after 4768 ms
+FillLightCloud: fill took 7382 ms, 530210 bytes
+FillLightBake: keeping 6 metadata segments, 82521 B
+FillLightBake: baked IMG20261201203742.jpg 8556437 B in 1815 ms, peak gain 1.27
+FillLightCloud: newest still is already relit, not calling the cloud again
+```
+
+### 只回贴光照的理由
+
+云端是**生成式重渲染**：同一张脸会被去眼镜、磨皮、微微改脸型。成片 32 MP 的细节本来就在，
+不该被 2 MP 的重绘结果替换，所以只取它的「光」，结构/颜色/分辨率全部留着原来的。
+
+### 元数据必须整段搬，不能只搬 Exif
+
+只拼 APP1（Exif）会丢掉：XMP、ICC（两段）、以及 OPPO 的 **两段 APP4「QTI Debug Metadata」（约 70 KB）**。
+成片文件头必须按原顺序整段回贴。只搬 Exif 时的产物还会多出 JFIF APP0 和第二段 APP1（编码器自带 +
+我们拼的），部分解析器取第一段就乱了。
+
+`FillLightBake.metadata()` 收集 SOS 之前所有 `APPn` / `COM` 段，`imageData()` 找到**第一个非头部段**
+（DQT/SOF/DHT…）作为拼接点，把编码器自己的头部全丢掉。
+
+> 踩过的坑：`imageData()` 最初把「不是 SOS 的段都当头部跳过」，于是 DQT/SOF0/DHT 全被切掉，
+> 回写出来的文件任何严格解码器都打不开（PIL 直接 `UnidentifiedImageError`），而日志里 6 段元数据
+> 看着"完全正常"。现在写盘前有 `verify()`：bounds 必须等于原图尺寸、SOF/ DQT 必须在 SOS 之前、
+> 文件必须以 `FFD9` 结尾，任一不满足就不写，照片保持原样。
+
+### JPEG 质量：95 → 97
+
+32 MP 下 q95 是肉眼可测的软化。用「边缘像素 laplacian 能量比值」量化（`tools/compare_bake.py`）：
+
+| 质量 | 相对原图细节能量 |
+|---|---|
+| q90 | 0.817 |
+| q95 | 0.892（旧版回写后的整体实测 0.918） |
+| q97 | 1.045（≈无损，>1 是振铃噪声） |
+
+代价是体积：6.3 MB → 8.5~9.2 MB（原图 16.5~17 MB）。q97 下成片仍是 4928×6560，APP1 原段 11671 B 一字未动。
+
+### 一次快门只算一次
+
+相机对一次快门会**调两次** fill（间隔约 1~8 秒，两个请求的 `sent_` 大小都不同，不是同一帧）。
+以前两次都发云端 = 双倍计费 + 二次烘焙。现在 `FillLightCloud.fill()` 先过两道闸：
+
+1. `FillLightBake.alreadyRelit(now)`——这张片已经回写过了就直接返回；
+2. 进程内 `busySince` 标志——已有请求在飞就跳过。
+
+实测第二道请求被拦成一行 `newest still is already relit, not calling the cloud again`，无第二次上传。
+
+### 对齐检查（防贴错图 / 镜像）
+
+回写前把「上传帧」和「磁盘上那张片」各降到 64 格算 Pearson 相关：
+- ≥0.90 直接过；
+- 不达标就试左右镜像，镜像更好且 ≥0.90 → 增益场转 180°（`Gain.flip()`）再贴；
+- 两个都不达标 → 判定找错文件，**不写**。
+
+实测两张片直接相关都过（前摄成片与上传帧同向，没有触发镜像分支）。
+
+### 已验证 / 未验证
+
+| 项 | 状态 |
+|---|---|
+| 云端往返 + 图回来 | ✅ 543 KB ~ 547 KB，3~5 秒 |
+| 回写成片（32 MP、光照提亮、眼镜保留） | ✅ 峰值增益 1.23~1.27，仅 8% 的 16px 块 >1.02 |
+| EXIF 11 个字段逐一比对 | ✅ 0 差异；ICC 字节一致 |
+| app2/app4 厂商段 | ✅ 回贴后段序列与原图一致（除重编码必变的 DQT/SOF/DHT） |
+| 媒体库 | ✅ `_size` 与新文件大小一致、4928×6560 |
+| 照片（非人像）模式 | ✅ 成片保持相机原文件（10 段全在，未回写） |
+| 实况照片 MPF | ⚠️ 未测（本次样本都是单帧，原图里没有 APP2 MPF） |
+| 前置镜像 | ⚠️ 代码有自动判定，实测未触发 |
+
+### 仍待办
+
+- 双请求去重只做到「不去第二次云端」，根因（相机为何调两次）没查；
+- `MIN_PEAK = 1.03` 的低增益跳过：云端与相机判断一致时不重编码，保原文件，但只在样本里没触发；
+- 版本号 3.1.61 / 587，稳定包 zip 与 git 提交未做。
