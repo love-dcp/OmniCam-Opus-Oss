@@ -1,11 +1,6 @@
 import re, sys, zipfile, shutil
 from pathlib import Path
 
-# Big binaries (.so/.bin/.apk/fonts) are stored raw: deflate on this machine's G: drive runs
-# ~50 KB/s on them (measured 2026-11-30: 75 MB .so took >10 min) and they barely compress
-# anyway. Everything else deflates as before.
-STORED_EXT = {".so", ".bin", ".apk", ".ttf", ".otf", ".webp", ".png", ".jpg", ".cube", ".mslut", ".idsig"}
-
 src, out = Path(sys.argv[1]), Path(sys.argv[2])
 if out.exists():
     out.unlink()
@@ -43,8 +38,7 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         # run. Record real Unix modes instead (create_system 3 = Unix).
         info.create_system = 3
         info.external_attr = (0o100000 | (0o755 if p.suffix == ".sh" else 0o644)) << 16
-        info.compress_type = (zipfile.ZIP_STORED if p.suffix in STORED_EXT
-                              else zipfile.ZIP_DEFLATED)
+        info.compress_type = zipfile.ZIP_DEFLATED
         with open(p, "rb") as source, z.open(info, "w") as entry:
             shutil.copyfileobj(source, entry, 4 << 20)
         print(f"packed {rel}", flush=True)
