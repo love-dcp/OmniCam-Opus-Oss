@@ -40,8 +40,8 @@ final class FillLightFaces {
     /** Field holding the current {@code Face[]} the overlay draws (see handover 4.2). */
     private static final String FACES_FIELD = "l";
     /** A face stops being reported the moment it leaves the frame; allow a few dropped frames. */
-    private static final long FACE_TTL_MS = 2000L;
-    private static final long PILL_CHECK_MS = 2200L;
+    private static final long FACE_TTL_MS = 4000L;
+    private static final long PILL_CHECK_MS = FACE_TTL_MS + 200L;
 
     private static volatile boolean installed;
     private static volatile long lastFaceAt;
@@ -113,11 +113,21 @@ final class FillLightFaces {
                 label.setBackground(background);
                 FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, h);
-                lp.gravity = Gravity.TOP | Gravity.START;
-                lp.leftMargin = dp(16, rootLayout);
+                // Top bar, horizontally centred: the left group (flash, live photo) ends at ~246 px
+                // and the menu starts at ~942 px, so the middle is the only free spot there. At the
+                // left edge the pill covered the flash button, and taps on it toggled flash instead.
+                lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
                 lp.topMargin = dp(56, rootLayout);
                 label.setAlpha(0f);
                 label.setVisibility(View.GONE);
+                // An indicator, not a button, but it must still swallow the touch: a clickable view
+                // consumes it, so a tap on the pill never falls through to the preview and moves the
+                // spot metering (that is what darkened the shot when the pill sat over the frame).
+                label.setClickable(true);
+                label.setOnClickListener(v -> { });
+                label.setFocusable(false);
+                label.setFocusableInTouchMode(false);
+                label.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
                 rootLayout.addView(label, lp);
                 pill = label;
                 if (!pillLogged) {
