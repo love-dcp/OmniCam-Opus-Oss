@@ -42,7 +42,7 @@ if [ -d "/data/adb/modules_update/$MODULE_ID" ] || [ -f "$UPDATE_MARKER" ]; then
 # =============================================================================
 say() { echo "[uninstall] $*"; }
 
-say "update detected — conservative cleanup (settings app kept)"
+say "检测到覆盖更新——执行保守清理（保留设置应用及其用户设置）"
 
 CAM=/data/user/0/com.oplus.camera
 GAL=/data/user/0/com.coloros.gallery3d
@@ -70,11 +70,11 @@ if [ -f "$PREF" ]; then
     done
     if ! grep -q '<string\|<boolean\|<int\|<long' "$PREF" 2>/dev/null; then
         rm -f "$PREF"
-        say "override_config_data.xml had only module keys -> file removed"
+        say "override_config_data.xml 只剩模块键值 -> 整个文件已删除"
     else
         [ -n "$CAM_UID" ] && chown "$CAM_UID:$CAM_UID" "$PREF"
         restorecon "$PREF" 2>/dev/null
-        say "module keys removed from override_config_data.xml"
+        say "已从 override_config_data.xml 移除模块注入的键值"
     fi
 fi
 
@@ -84,7 +84,7 @@ fi
 DB="$CAM/databases/mode_data.db"
 if [ -f "$DB" ] && grep -aq retroCamera "$DB"; then
     rm -f "$DB" "$DB-journal" "$DB-wal" "$DB-shm"
-    say "mode_data.db dropped (camera rebuilds it without GR/POP)"
+    say "已删除 mode_data.db（相机下次启动重建不含 GR/POP 的原厂模式列表）"
 fi
 
 # 1c. Characteristics cache is built from our feature flags; let the camera rebuild it.
@@ -93,9 +93,10 @@ rm -f "$CAM/shared_prefs/com.oplus.ocs.camera.camera_characteristics_cache.xml" 
 # 1d. Module-owned directories inside the camera's sandbox.
 rm -rf "$CAM/files/ricoh_gr" "$CAM/files/jiege" "$CAM/files/pop_port" "$CAM/files/mode_limit_watermark"
 rm -rf "$CAM/files/odm/etc/camera/pld_watermark"
+rm -rf "$CAM/files/omnicam"
 # rmdir only removes empty dirs: if the camera itself uses files/odm it is left alone.
 rmdir "$CAM/files/odm/etc/camera" "$CAM/files/odm/etc" "$CAM/files/odm" 2>/dev/null
-say "camera files cleaned"
+say "相机私有文件已清理"
 
 # --- 2. gallery ----------------------------------------------------------------
 am force-stop com.coloros.gallery3d 2>/dev/null
@@ -107,7 +108,7 @@ if [ -f "$GPREF" ]; then
     restorecon "$GPREF" 2>/dev/null
 fi
 rm -rf "$GAL/files/ricoh_gr_styles" "$GAL/files/jiege_ipu"
-say "gallery cleaned"
+say "相册私有文件已清理"
 
 # --- 3. hook switches ----------------------------------------------------------
 # persist.omnicam.* decides what the hooks do; the new module's own defaults apply after the
@@ -116,12 +117,12 @@ if command -v resetprop >/dev/null 2>&1; then
     getprop | awk -F'[][]' '/^\[persist\.omnicam\./ {print $2}' | while read -r P; do
         resetprop --delete "$P" 2>/dev/null
     done
-    say "persist.omnicam.* props deleted"
+    say "已删除 persist.omnicam.* 系统属性"
 else
-    say "resetprop not found; leftover persist.omnicam.* props are handled by the new module"
+    say "未找到 resetprop；遗留的 persist.omnicam.* 属性将由新模块接管"
 fi
 
-say "done — update cleanup finished, the new module re-stages everything on next boot"
+say "完成——更新清理结束，新模块将在下次启动重新布置全部文件"
 exit 0
 fi
 
@@ -134,7 +135,7 @@ if [ -f "$MODDIR/uninstall_full.sh" ]; then
 else
     # Safety net for a broken package: fall back to the conservative body above.
     say() { echo "[uninstall] $*"; }
-    say "uninstall_full.sh missing — running minimal cleanup"
+    say "缺少 uninstall_full.sh——降级执行最小清理"
     am force-stop com.oplus.camera 2>/dev/null
     am force-stop com.coloros.gallery3d 2>/dev/null
     pkill -f monopan_helper 2>/dev/null
@@ -143,6 +144,7 @@ else
            /data/user/0/com.oplus.camera/files/pop_port \
            /data/user/0/com.oplus.camera/files/mode_limit_watermark \
            /data/user/0/com.oplus.camera/files/odm/etc/camera/pld_watermark \
+           /data/user/0/com.oplus.camera/files/omnicam \
            /data/user/0/com.coloros.gallery3d/files/ricoh_gr_styles \
            /data/user/0/com.coloros.gallery3d/files/jiege_ipu \
            /data/local/tmp/monopan
@@ -151,5 +153,5 @@ else
             resetprop --delete "$P" 2>/dev/null
         done
     fi
-    say "minimal cleanup done — uninstall the settings app (local.jiege.camera) manually"
+    say "最小清理完成——请手动卸载设置应用（local.jiege.camera）"
 fi

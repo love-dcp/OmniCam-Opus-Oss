@@ -437,6 +437,7 @@ clean_camera_data() {
            "$CAM_DATA/files/pop_port" \
            "$CAM_DATA/files/fisheye_lens" \
            "$CAM_DATA/files/fisheye_capture" \
+           "$CAM_DATA/files/omnicam" \
            "$CAM_DATA/files/odm/etc/camera/pld_watermark"
     # mode_limit_watermark may also hold stock styles; remove only the realme GR artwork and
     # JSON the module copied in, then drop the directory if nothing else is left.
