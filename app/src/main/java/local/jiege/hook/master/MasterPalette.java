@@ -861,9 +861,16 @@ public final class MasterPalette {
                     return;
                 }
                 if (!present) {
-                    // The row is not on screen as a side-by-side pair (Pro page, the camera's
-                    // own off-screen parking): park the entry in the row's usual slot instead.
-                    parkEntryLandscape();
+                    // 灵感构图 off (or the camera parked the pair off-screen): when 滤镜 itself
+                    // is still on screen the entry docks just right of it -- the fixed park
+                    // slot below was measured for the row-less page and lands the button on
+                    // top of 滤镜 here. With no row at all (Pro page) the park applies.
+                    View solo = findCached("camera_menu_right_enter_button");
+                    if (solo != null && solo.isShown() && solo.getWidth() > 0 && nearScreen(solo)) {
+                        dockEntryRightOf(solo);
+                    } else {
+                        parkEntryLandscape();
+                    }
                     return;
                 }
                 View filter = pair[0];
@@ -992,7 +999,10 @@ public final class MasterPalette {
                     }
                 }
                 int gap = dp(6);
-                int top = filter.getTop() - gap - size;
+                // Below 滤镜, not above: above it sits the EV block's label, and this page
+                // leaves less than one icon of room there -- docking up is what pressed the
+                // entry against the EV label.
+                int top = filter.getBottom() + gap;
                 int right = decor.getWidth() - (filter.getLeft() + filter.getWidth());
                 FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) button.getLayoutParams();
                 params.gravity = Gravity.TOP | Gravity.END;
@@ -1106,6 +1116,53 @@ public final class MasterPalette {
             p.leftMargin = left;
             p.topMargin = top;
             return p;
+        }
+
+        /**
+         * Docks the entry as 滤镜's right-hand sibling when 灵感构图 is off and the row keeps a
+         * single icon: the park slot was measured for the row-less page and lands the button on
+         * top of 滤镜 here. Decor margins from {@link #truePos} -- the row's subtree is rotated,
+         * so plain screen readings are offset. Nothing is pushed: the preview's left edge has no
+         * room to give, and the row's open right side already holds the entry.
+         */
+        private void dockEntryRightOf(View filter) {
+            int iconSize = filter.getWidth();
+            if (iconSize <= 0) {
+                parkEntryLandscape();
+                return;
+            }
+            if (!borrowedBackground) {
+                Drawable theirs = filter.getBackground();
+                if (theirs != null && theirs.getConstantState() != null) {
+                    button.setBackground(theirs.getConstantState().newDrawable(activity.getResources()).mutate());
+                    borrowedBackground = true;
+                }
+            }
+            attachEntryToDecor();
+            int[] fp = truePos(filter);
+            int left = fp[0] + iconSize + dp(4);
+            FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) button.getLayoutParams();
+            params.gravity = Gravity.TOP | Gravity.START;
+            if (params.gravity != (Gravity.TOP | Gravity.START) || params.width != iconSize
+                    || params.height != iconSize || params.leftMargin != left
+                    || params.topMargin != fp[1]) {
+                params.width = iconSize;
+                params.height = iconSize;
+                params.leftMargin = left;
+                params.topMargin = fp[1];
+                button.setLayoutParams(params);
+            }
+            entryShown = true;
+            if (button.getVisibility() != View.VISIBLE) button.setVisibility(View.VISIBLE);
+            if (button.getAlpha() != 1f) button.setAlpha(1f);
+        }
+
+        /** True when the view rests within the decor plus the usual off-screen parking slack. */
+        private boolean nearScreen(View v) {
+            int slack = dp(48);
+            int[] p = screenPos(v);
+            return p[0] > -slack && p[0] < decor.getWidth() + slack
+                    && p[1] > -slack && p[1] < decor.getHeight() + slack;
         }
 
         /**

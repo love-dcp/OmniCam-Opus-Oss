@@ -17,6 +17,19 @@ import local.jiege.settings.ModuleSettings
 class SettingsStore(context: Context) {
     private val preferences: SharedPreferences = open(context)
 
+    init {
+        // One-time, 3.1.59: AI 灵感构图 becomes a default-on feature. Upgrades from older builds
+        // carry whatever they stored before -- frequently an explicit OFF from testing -- and a
+        // stored value beats the new default, which would keep the feature dark despite the
+        // change. Flip it once; whatever the user changes afterwards is theirs.
+        if (!preferences.getBoolean("migrated_ai_composition_default_585", false)) {
+            preferences.edit()
+                .putBoolean(ModuleSettings.AI_COMPOSITION_CLOUD, true)
+                .putBoolean("migrated_ai_composition_default_585", true)
+                .apply()
+        }
+    }
+
     fun get(key: String): Boolean = preferences.getBoolean(key, ModuleSettings.defaultValue(key))
 
     fun set(key: String, value: Boolean) {
