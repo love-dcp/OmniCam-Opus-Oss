@@ -360,6 +360,8 @@ public final class MasterPalette {
         int dialTop = -1;
         View previewMask;
         View readoutPill;
+        /** Orientation the scrim and readout were built for; a flip while the dial is open rebuilds both. */
+        Boolean dialLand;
         TextView toneValue;
         TextView saturationValue;
         TextView fallbackReadout;
@@ -587,6 +589,28 @@ public final class MasterPalette {
         private void keepDialLayout() {
             for (String id : HIDE_IDS) hideView(findCached(id));
             hideView(findParamRow());
+            // Rotation while the dial is open: the wheel re-places itself in placeDial and the
+            // mask tracks the frame below, but the scrim and the readout were built for the
+            // other orientation's geometry -- rebuild them on the flip. The wheel's first
+            // landscape frame still shows the old portrait margins (top=1311 in a 1080-tall
+            // decor reads as parked at the bottom centre), so this runs as early as possible.
+            boolean landNow = landscape();
+            if (dialLand == null) {
+                dialLand = landNow;
+            } else if (dialLand != landNow) {
+                dialLand = landNow;
+                relayoutScrimAndReadout();
+                View[] landHide = {find("camera_menu_right_enter_button"),
+                        find("ai_composition_switch_button"), find("exposure_seekbar_container")};
+                if (landNow) {
+                    for (View v : landHide) hideView(v);
+                } else {
+                    for (View v : landHide) {
+                        Integer previous = v == null ? null : hidden.remove(v);
+                        if (previous != null) v.setVisibility(previous);
+                    }
+                }
+            }
             placeDial();
             // The filter panel grows the preview card in place; the mask was cut to the
             // old size and the strip of card it no longer covers shows as a raw corner.
@@ -625,6 +649,76 @@ public final class MasterPalette {
         private boolean filterPanelUp() {
             View bubble = findCached("effect_style_bottom_control_view");
             return bubble != null && bubble.isShown();
+        }
+
+        /**
+         * Rebuilds the two overlay pieces that {@link #open} builds once and {@code placeDial}
+         * never touches: the tap-catcher scrim and the readout. The scrim's landscape form lives
+         * inside the frame's parent at the frame's bounds, its portrait form in the overlay layer
+         * with margins derived from the preview and shutter; the portrait readout pill and the
+         * landscape wrapper (arrow chip + vertical column) are different view trees, so the old
+         * one is detached and {@link #buildReadout} builds whichever the new orientation wants.
+         */
+        private void relayoutScrimAndReadout() {
+            if (scrimView != null) {
+                ViewGroup parent = (ViewGroup) scrimView.getParent();
+                if (parent != null) parent.removeView(scrimView);
+                scrimView = null;
+            }
+            View scrim = new View(activity);
+            View frame = findCached("frame_layout");
+            if (landscape() && frame != null && frame.getParent() instanceof ViewGroup) {
+                ViewGroup fp = (ViewGroup) frame.getParent();
+                ViewGroup.LayoutParams flp;
+                if (fp instanceof RelativeLayout) {
+                    flp = new RelativeLayout.LayoutParams(frame.getWidth(), frame.getHeight());
+                } else if (fp instanceof FrameLayout) {
+                    flp = new FrameLayout.LayoutParams(frame.getWidth(), frame.getHeight());
+                } else {
+                    flp = new ViewGroup.MarginLayoutParams(frame.getWidth(), frame.getHeight());
+                }
+                if (flp instanceof ViewGroup.MarginLayoutParams) {
+                    ((ViewGroup.MarginLayoutParams) flp).leftMargin =
+                            frame.getLeft() - fp.getPaddingLeft();
+                    ((ViewGroup.MarginLayoutParams) flp).topMargin =
+                            frame.getTop() - fp.getPaddingTop();
+                }
+                fp.addView(scrim, Math.min(fp.indexOfChild(frame) + 1, fp.getChildCount()), flp);
+                scrimView = scrim;
+            }
+            if (scrimView == null) {
+                View preview = findCached("preview_talkback");
+                int scrimTop = preview == null ? dp(96) : screenTop(preview);
+                int scrimHeight = preview == null
+                        ? decor.getHeight() - dp(96) : preview.getHeight();
+                View shutterNow = findShutter();
+                if (shutterNow != null) {
+                    int shutterTop = screenTop(shutterNow) - dp(8);
+                    if (shutterTop > scrimTop) {
+                        scrimHeight = Math.min(scrimHeight, shutterTop - scrimTop);
+                    }
+                }
+                FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, Math.max(scrimHeight, 0));
+                sp.topMargin = Math.max(scrimTop, 0);
+                ((ViewGroup) overlay).addView(scrim, sp);
+                scrimView = scrim;
+            }
+            scrim.setOnClickListener(v -> {
+                dismissOverlay();
+                if (openedWithFilter) hideFilterMenu();
+            });
+            if (readoutPill != null) {
+                ViewGroup parent = (ViewGroup) readoutPill.getParent();
+                if (parent != null) parent.removeView(readoutPill);
+            }
+            readoutPill = null;
+            arrowView = null;
+            toneValue = null;
+            saturationValue = null;
+            fallbackReadout = null;
+            buildReadout();
+            Log.i(TAG, "dial relaid out for " + (landscape() ? "landscape" : "portrait"));
         }
 
         /**
@@ -1668,6 +1762,7 @@ public final class MasterPalette {
                 saturationValue = null;
                 fallbackReadout = null;
             }
+            dialLand = null;
         }
 
         /** True for the bottom mode strip (大师 / POP / 视频 ...), which the camera manages itself. */
