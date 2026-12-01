@@ -964,13 +964,53 @@ public final class MasterPalette {
             }
             View filter = find("camera_menu_right_enter_button");
             View compose = find("ai_composition_switch_button");
-            if (filter == null || compose == null) return;
-            int size = filter.getWidth();
-            if (size == 0 || compose.getHeight() == 0 || filter.getHeight() == 0) return;
-            // The docked landscape entry lives in the row's own container; the portrait
-            // margins below are decor-relative, so it comes home first.
+            // The docked landscape entry lives in the row's own container, and the parked one
+            // carries landscape margins and a START gravity; the portrait values below are
+            // decor-relative, so the entry comes home before any anchor check. Anchoring first
+            // is what stranded it with stale margins whenever 灵感构图 was off -- the entry
+            // then floated mid-preview after an orientation flip.
             attachEntryToDecor();
-            if (!filter.isShown() || !compose.isShown()) {
+            int size = filter != null ? filter.getWidth() : 0;
+            if (filter == null || size == 0 || filter.getHeight() == 0 || !filter.isShown()) {
+                // No column anchor on screen (the filter panel is up, or the column is gone):
+                // take the entry off instead of leaving it wherever the last orientation left it.
+                hideEntry();
+                restoreFilterNudge();
+                return;
+            }
+            if (compose == null || compose.getHeight() == 0) {
+                // AI灵感构图 is off in settings: the column keeps 滤镜 but the dock loses its
+                // upper anchor. Park the entry in the slot 灵感构图 would occupy -- directly
+                // above 滤镜 -- so it still has a fixed home; an early return here is what
+                // left it floating mid-preview after an orientation flip.
+                restoreFilterNudge();
+                if (!borrowedBackground) {
+                    Drawable theirs = filter.getBackground();
+                    if (theirs != null && theirs.getConstantState() != null) {
+                        button.setBackground(theirs.getConstantState().newDrawable(activity.getResources()).mutate());
+                        borrowedBackground = true;
+                    }
+                }
+                int gap = dp(6);
+                int top = filter.getTop() - gap - size;
+                int right = decor.getWidth() - (filter.getLeft() + filter.getWidth());
+                FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) button.getLayoutParams();
+                params.gravity = Gravity.TOP | Gravity.END;
+                if (params.gravity != (Gravity.TOP | Gravity.END) || params.width != size
+                        || params.height != size || params.topMargin != top
+                        || params.rightMargin != right) {
+                    params.width = size;
+                    params.height = size;
+                    params.rightMargin = Math.max(right, 0);
+                    params.topMargin = top;
+                    button.setLayoutParams(params);
+                }
+                entryShown = true;
+                if (button.getVisibility() != View.VISIBLE) button.setVisibility(View.VISIBLE);
+                if (button.getAlpha() != 1f) button.setAlpha(1f);
+                return;
+            }
+            if (!compose.isShown()) {
                 // The filter panel takes this column away and parks its own hint icon in the same
                 // spot; an entry left on the old one would sit right on top of it.
                 hideEntry();
@@ -999,8 +1039,13 @@ public final class MasterPalette {
 
             FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) button.getLayoutParams();
             int right = decor.getWidth() - (filter.getLeft() + filter.getWidth());
-            if (params.width != size || params.height != size
-                    || params.topMargin != top || params.rightMargin != right) {
+            // The landscape park writes START gravity + leftMargin; this path positions by
+            // END + rightMargin, so the gravity has to come back with the margins or a
+            // rotation from the parked state keeps the stale leftMargin.
+            if (params.gravity != (Gravity.TOP | Gravity.END) || params.width != size
+                    || params.height != size || params.topMargin != top
+                    || params.rightMargin != right) {
+                params.gravity = Gravity.TOP | Gravity.END;
                 params.width = size;
                 params.height = size;
                 params.rightMargin = Math.max(right, 0);

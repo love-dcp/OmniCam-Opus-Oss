@@ -276,7 +276,6 @@ public final class ModuleSettings {
             case XPAN_CLEAN_SMALL_MASK:
             case XPAN_CLEAN_LARGE_MASK:
             case XPAN_CLEAN_ANIMATION:
-            case AI_COMPOSITION_CLOUD:
             case HIGH_PIXEL_200M_NO_FACE:
             case LEICA_WATERMARK_HASSELBLAD_BADGE:
                 return false;
@@ -300,6 +299,7 @@ public final class ModuleSettings {
             case QUICK_EV_RULER:
             case LOG_LUT:
             case OPEN_GATE:
+            case AI_COMPOSITION_CLOUD:
                 return true;
             case PHOTO_IZOOM:
                 // X9 Ultra only: on PKJ110 the readout never moved and the session channel now
