@@ -2066,6 +2066,14 @@ public final class MasterPalette {
         private void applyTop(int top, int size) {
             if (holderView == null || !(holderView.getLayoutParams() instanceof FrameLayout.LayoutParams)) return;
             FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) holderView.getLayoutParams();
+            // Portrait centers through CENTER_HORIZONTAL; coming back from a landscape flip the
+            // gravity is TOP | START with the landscape leftMargin still in it -- restore the
+            // centering gravity or the dial stays pinned near the left edge.
+            if (params.gravity != (Gravity.TOP | Gravity.CENTER_HORIZONTAL)) {
+                params.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+                params.leftMargin = 0;
+                holderView.setLayoutParams(params);
+            }
             if (params.topMargin != top) {
                 params.topMargin = top;
                 holderView.setLayoutParams(params);
@@ -2078,6 +2086,12 @@ public final class MasterPalette {
             if (holderView == null
                     || !(holderView.getLayoutParams() instanceof FrameLayout.LayoutParams)) return;
             FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) holderView.getLayoutParams();
+            // The dial opened in portrait carries CENTER_HORIZONTAL, under which leftMargin is
+            // meaningless -- after a flip the holder would stay mid-screen no matter what this
+            // writes (the drift). Absolute pinning needs TOP | START.
+            if (params.gravity != (Gravity.TOP | Gravity.START)) {
+                params.gravity = Gravity.TOP | Gravity.START;
+            }
             if (params.leftMargin != left || params.topMargin != top) {
                 params.leftMargin = left;
                 params.topMargin = top;
