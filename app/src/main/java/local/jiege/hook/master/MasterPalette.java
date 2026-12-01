@@ -7,6 +7,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.SystemClock;
@@ -18,12 +19,15 @@ import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.RelativeLayout;
 import android.widget.TextView;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 
@@ -127,6 +131,8 @@ public final class MasterPalette {
     /** The preview card photo mode draws: 14dp inset, 16dp radius. */
     private static final int CARD_INSET_DP = 14;
     private static final int CARD_RADIUS_DP = 16;
+    /** How far past the frame's bounds the mask reaches to cover the surface's bleed. */
+    private static final int MASK_EXTRA_DP = 16;
     /** Views the camera hides while its own palette is up. */
     private static final String[] HIDE_IDS = {
         "headline_view", "headline_background",
@@ -240,16 +246,17 @@ public final class MasterPalette {
         Log.i(TAG, "installed (palette path " + palettePath() + ")");
     }
 
-    private static void attach(Activity activity) {
-        if (SESSIONS.containsKey(activity)) return;
-        try {
-            Session session = new Session(activity);
-            SESSIONS.put(activity, session);
-            session.start();
-        } catch (Throwable error) {
-            Log.e(TAG, "attach failed", error);
+        private static void attach(Activity activity) {
+            if (SESSIONS.containsKey(activity)) return;
+            try {
+                Session session = new Session(activity);
+                SESSIONS.put(activity, session);
+                session.start();
+                Log.i(TAG, "session attached (" + activity.getClass().getName() + ")");
+            } catch (Throwable error) {
+                Log.e(TAG, "attach failed", error);
+            }
         }
-    }
 
     /**
      * Photo mode shows the palette together with the filter panel -- one tap on the filter entry and
@@ -324,8 +331,10 @@ public final class MasterPalette {
         TextView resetView;
         /** How far the shutter row has already been lifted out of the dial's way (portrait: up). */
         int lifted;
-        /** How far the shutter row was pushed right (landscape); see {@code liftRowX}. */
+        /** Landscape: how far the shutter row was pushed right (landscape); see {@code liftRowX}. */
         int liftedX;
+        /** Whether that push went through translationY (the rotated subtree swaps the axes). */
+        boolean liftedXSwapped;
         /** True once the entry wears the camera's own circle background instead of the fallback. */
         boolean borrowedBackground;
         /** Frames the master page has been up in a row; the entry shows on the second. */
@@ -338,6 +347,15 @@ public final class MasterPalette {
         boolean modeStripHidden;
         /** Last decision the strip sync took, so the log only speaks when it changes. */
         boolean stripWant;
+        /** Last master verdict logged, so the page-probe diagnostic speaks once per flip. */
+        Boolean lastMasterLog;
+        /** Heartbeat counters: pre-draws since the last heartbeat, and ticks so far. */
+        int preDrawCount;
+        int ticks;
+        /** Pair-presence hysteresis: the answer must hold this many frames before a re-dock. */
+        int pairFrames;
+        /** The last pair-presence verdict, so a flip starts a fresh stability count. */
+        boolean pairPresent;
         /** Last settled dial top, so the tick only re-lays out (and logs) when it actually moved. */
         int dialTop = -1;
         View previewMask;
@@ -346,6 +364,8 @@ public final class MasterPalette {
         TextView saturationValue;
         TextView fallbackReadout;
         boolean stopped;
+        /** The ↑ exit chip, hidden whenever the camera's own back arrow is on screen. */
+        View arrowView;
         /** True while the camera's filter panel is up; the palette must not outlive it. */
         boolean panelOpen;
         /** Whether the filter panel was opened from 大师模式, taken at show time. */
@@ -354,6 +374,18 @@ public final class MasterPalette {
         int filterNudge;
         /** Landscape: how far 滤镜 was pushed left for the entry; see {@code restoreFilterNudgeX}. */
         int filterNudgeX;
+        /** Which instance wore the push -- the camera keeps several views under the one id. */
+        View nudgedFilterX;
+        /** The signed translation the push applied, and whether it went through translationY. */
+        float nudgedFilterXAmount;
+        boolean nudgedFilterXAxisY;
+        /** The push the previous frame applied (screen-left pixels); undoes itself in the reading. */
+        int lastNudgeX;
+        /** The matching push on 灵感构图 (screen-right pixels), kept so it can be undone. */
+        View nudgedCompose;
+        float nudgedComposeAmount;
+        boolean nudgedComposeAxisY;
+        int lastPushComposeX;
         /** True when the filter panel opened this dial, false when the entry button did. */
         boolean openedWithFilter;
         long openedAt;
@@ -429,17 +461,15 @@ public final class MasterPalette {
             restoreFilterNudge();
             if (modeStripHidden) restoreModeStrip();
             if (paletteArmed) disarmPalette();
-            // Nothing else to put back on the camera's side: the rest of the column is read only.
-            try {
-                decor.removeView(button);
-            } catch (Throwable ignored) {
-                // already detached with the window
-            }
+            // The docked landscape entry may live in the camera's row container, not on the
+            // decor -- take it off whichever parent holds it right now.
+            detachEntry();
         }
 
         /** Keeps the entry visible only on the master page; the camera reuses one window for all of them. */
         private void refresh() {
             if (stopped) return;
+            findGen++;
             try {
                 // The window's observer is recreated when the camera re configures (rotation,
                 // mode swaps) and a listener attached once dies with it -- the entry then froze
@@ -452,6 +482,63 @@ public final class MasterPalette {
                 }
                 if (overlay != null) keepDialLayout();
                 keepAlive();
+                syncReadoutChrome();
+                // Heartbeat: every ~6 s say whether this loop is alive, whether the pre-draw
+                // listener is firing, and what the window looks like. A silent stretch with a
+                // frozen page is what the entry-missing bug looks like from the outside.
+                if (++ticks % 50 == 0) {
+                    // Stable builds keep the heartbeat lean: the full geometry probes and the
+                    // mask dump speak only when persist.omnicam.paldebug=1 asks for them.
+                    boolean debug = "1".equals(prop("persist.omnicam.paldebug", "0"));
+                    View current = activity.getWindow().getDecorView();
+                    View f = debug ? findOnScreen("camera_menu_right_enter_button") : null;
+                    View c = debug ? findOnScreen("ai_composition_switch_button") : null;
+                    String geom = "";
+                    if (debug && f != null && c != null) {
+                        ViewParent fp = f.getParent();
+                        ViewParent cp = c.getParent();
+                    View s = findShutter();
+                    String sInfo = s == null ? " shutter=null"
+                            : " shutter=" + probe(s) + " sTrue=" + truePos(s)[0] + "," + truePos(s)[1]
+                                    + chain(s, "s");
+                    geom = " GEOM f rot=" + f.getRotation() + " tx=" + f.getTranslationX()
+                            + " ty=" + f.getTranslationY() + " @" + screenPos(f)[0] + "," + screenPos(f)[1]
+                            + " pRot=" + (fp instanceof View ? ((View) fp).getRotation() : -1f)
+                            + " c rot=" + c.getRotation() + " tx=" + c.getTranslationX()
+                            + " ty=" + c.getTranslationY() + " @" + screenPos(c)[0] + "," + screenPos(c)[1]
+                            + " pcRot=" + (cp instanceof View ? ((View) cp).getRotation() : -1f)
+                            + " trueF=" + truePos(f)[0] + "," + truePos(f)[1]
+                            + " trueC=" + truePos(c)[0] + "," + truePos(c)[1]
+                            + sInfo
+                            + chain(f, "f") + chain(c, "c");
+                    }
+                    Log.i(TAG, "tick #" + ticks + " land=" + landscape()
+                            + " masterFrames=" + masterFrames + " entryShown=" + entryShown
+                            + " preDraw=" + preDrawCount + " stopped=" + stopped
+                            + " decor=" + decor.getWidth() + "x" + decor.getHeight()
+                            + (current == decor ? "" : " DECOR-REPLACED " + current.getWidth() + "x" + current.getHeight())
+                            + " filter=" + probe(f) + " compose=" + probe(c)
+                            + " btn=" + (button.getVisibility() == View.VISIBLE ? "vis" : "hidden")
+                            + "@" + button.getLeft() + "," + button.getTop()
+                            + " " + button.getWidth() + "x" + button.getHeight()
+                            + " a=" + button.getAlpha()
+                            + (button.getParent() == decor ? "" : " PARENT-CHANGED")
+                            + geom);
+                    if (debug && overlay != null) {
+                        // Corner-seam diagnosis: the filter panel grows the preview card, and
+                        // whatever junction the two frames leave shows as a sliver of raw
+                        // preview below the mask's rounded corner.
+                        View frame = find("frame_layout");
+                        Log.i(TAG, "tick #" + ticks + " MASK frame=" + probe(frame)
+                                + (frame == null ? "" : " fTrue=" + truePos(frame)[0] + "," + truePos(frame)[1]
+                                + " parent=" + frame.getParent().getClass().getSimpleName())
+                                + " mask=" + (previewMask == null ? "null" : probe(previewMask)
+                                + " mParent=" + (previewMask.getParent() == null ? "null"
+                                : previewMask.getParent().getClass().getSimpleName()))
+                                + " panel=" + filterPanelUp());
+                    }
+                    preDrawCount = 0;
+                }
             } catch (Throwable error) {
                 // A tick that throws must not end the chain: the page would keep its rows.
                 Log.e(TAG, "tick failed", error);
@@ -498,9 +585,35 @@ public final class MasterPalette {
          * so this is not a one-shot.
          */
         private void keepDialLayout() {
-            for (String id : HIDE_IDS) hideView(find(id));
+            for (String id : HIDE_IDS) hideView(findCached(id));
             hideView(findParamRow());
             placeDial();
+            // The filter panel grows the preview card in place; the mask was cut to the
+            // old size and the strip of card it no longer covers shows as a raw corner.
+            if (previewMask != null && previewMask.getParent() instanceof ViewGroup) {
+                View frame = findCached("frame_layout");
+                ViewGroup mp = (ViewGroup) previewMask.getParent();
+                ViewGroup.LayoutParams mlp = previewMask.getLayoutParams();
+                if (frame != null && (previewMask.getWidth() != frame.getWidth()
+                        || previewMask.getHeight() != frame.getHeight())) {
+                    mlp.width = frame.getWidth();
+                    mlp.height = frame.getHeight();
+                    previewMask.setLayoutParams(mlp);
+                    Log.i(TAG, "mask re-cut to " + frame.getWidth() + "x" + frame.getHeight()
+                            + " frame@" + frame.getLeft() + "," + frame.getTop());
+                }
+                if (frame != null && mlp instanceof ViewGroup.MarginLayoutParams) {
+                    int wantLeft = frame.getLeft() - mp.getPaddingLeft();
+                    int wantTop = frame.getTop() - mp.getPaddingTop();
+                    ViewGroup.MarginLayoutParams mmlp = (ViewGroup.MarginLayoutParams) mlp;
+                    if (mmlp.leftMargin != wantLeft || mmlp.topMargin != wantTop) {
+                        mmlp.leftMargin = wantLeft;
+                        mmlp.topMargin = wantTop;
+                        previewMask.setLayoutParams(mmlp);
+                        Log.i(TAG, "mask re-placed to margins " + wantLeft + "," + wantTop);
+                    }
+                }
+            }
             // Opened by the filter panel: once that panel is gone the dial has no business staying.
             if (openedWithFilter && SystemClock.uptimeMillis() - openedAt > 1200 && !filterPanelUp()) {
                 Log.i(TAG, "filter panel gone, closing the dial");
@@ -510,8 +623,50 @@ public final class MasterPalette {
 
         /** The filter panel's own name bubble, the one thing it leaves on the page while it is up. */
         private boolean filterPanelUp() {
-            View bubble = find("effect_style_bottom_control_view");
+            View bubble = findCached("effect_style_bottom_control_view");
             return bubble != null && bubble.isShown();
+        }
+
+        /**
+         * Keeps the exit chip and the readout column in step with the camera.
+         *
+         * <p>The camera draws its own back arrow while the filter panel is up; ours next to it
+         * reads as two ways out of one page, so ours only shows on the entry-button path. The
+         * readout centers on the column the camera's arrow lives in -- the same one as the flash
+         * and menu icons -- because the wrapper's width changes with the chip's visibility and a
+         * fixed margin would drift off that column in one of the two states.
+         */
+        private void syncReadoutChrome() {
+            if (overlay == null) return;
+            boolean panel = filterPanelUp();
+            if (arrowView != null) {
+                int wantVis = panel ? View.GONE : View.VISIBLE;
+                if (arrowView.getVisibility() != wantVis) arrowView.setVisibility(wantVis);
+            }
+            if (!(readoutPill instanceof LinearLayout)) return; // landscape wrapper only
+            ViewGroup.LayoutParams lp = readoutPill.getLayoutParams();
+            if (!(lp instanceof FrameLayout.LayoutParams)) return;
+            FrameLayout.LayoutParams flp = (FrameLayout.LayoutParams) lp;
+            int width = readoutPill.getWidth();
+            if (width <= 0) return;
+            int wantMargin;
+            View flash = findCached("flash_mode");
+            if (flash != null && flash.getWidth() > 0) {
+                // In the rotated subtree the on-screen reading is the pre-rotation top-left
+                // (true left + width), so the column center sits half a width back from it.
+                int center = screenPos(flash)[0] - flash.getWidth() / 2;
+                wantMargin = decor.getWidth() - center - width / 2;
+            } else {
+                wantMargin = dp(50);
+            }
+            if (flp.rightMargin != wantMargin && Math.abs(flp.rightMargin - wantMargin) > 4) {
+                // Dead-band: during page transitions the flash column wobbles a few px, and
+                // re-laying the decor child for each px of that reads as churn.
+                flp.rightMargin = wantMargin;
+                readoutPill.setLayoutParams(lp);
+                Log.i(TAG, "readout column -> margin " + wantMargin
+                        + " flashCenter=" + (flash == null ? -1 : screenPos(flash)[0] - flash.getWidth() / 2));
+            }
         }
 
         /** Keeps the lift applied every frame: the page resets the row whenever it re-lays out. */
@@ -521,8 +676,16 @@ public final class MasterPalette {
                 if (lifted != 0 && controlBar.getTranslationY() != -lifted) {
                     controlBar.setTranslationY(-lifted);
                 }
-                if (liftedX != 0 && controlBar.getTranslationX() != liftedX) {
-                    controlBar.setTranslationX(liftedX);
+                if (liftedX != 0) {
+                    // The landscape push went through the axis the row's rotation demands --
+                    // hold that same axis, or the portrait hold would undo it every frame.
+                    if (liftedXSwapped) {
+                        if (Math.round(controlBar.getTranslationY()) != -liftedX) {
+                            controlBar.setTranslationY(-liftedX);
+                        }
+                    } else if (Math.round(controlBar.getTranslationX()) != liftedX) {
+                        controlBar.setTranslationX(liftedX);
+                    }
                 }
             }
             decor.postOnAnimation(pin);
@@ -548,6 +711,19 @@ public final class MasterPalette {
         private void updateColumn() {
             if (stopped) return;
             boolean master = isMasterPage();
+            // Diagnostics: the entry's absence has to be explained by the page probe or by the
+            // hook never firing -- this speaks once per flip so the log stays readable.
+            if (lastMasterLog == null || lastMasterLog != master) {
+                lastMasterLog = master;
+                View left = findCached("camera_menu_left_switch_button");
+                View strip = findCached("master_effect_menu_layout");
+                View preview = findCached("preview_talkback");
+                Log.i(TAG, "page master=" + master
+                        + " left=" + (left != null && left.isShown())
+                        + " strip=" + (strip != null && strip.isShown())
+                        + " desc=" + (preview == null ? "null" : preview.getContentDescription())
+                        + " land=" + landscape());
+            }
             syncModeStrip(master);
             if (!master) {
                 masterFrames = 0;
@@ -575,13 +751,29 @@ public final class MasterPalette {
                     hideEntry();
                     return;
                 }
-                View filter = find("camera_menu_right_enter_button");
-                View compose = find("ai_composition_switch_button");
-                if (filter == null || compose == null || !filter.isShown() || !compose.isShown()) {
-                    hideEntry();
-                    restoreFilterNudgeX();
+                View[] pair = reuseLandscapePair();
+                boolean present = pair != null;
+                if (present != pairPresent) {
+                    // The row's presence flickers between frames while the camera settles it
+                    // (its own visibility/position toggles); re-deciding every frame is what
+                    // made the entry flash between the dock and the park. A new verdict only
+                    // counts once it has held steady for a stretch of frames.
+                    pairPresent = present;
+                    pairFrames = 0;
                     return;
                 }
+                if (pairFrames < 8) {
+                    pairFrames++;
+                    return;
+                }
+                if (!present) {
+                    // The row is not on screen as a side-by-side pair (Pro page, the camera's
+                    // own off-screen parking): park the entry in the row's usual slot instead.
+                    parkEntryLandscape();
+                    return;
+                }
+                View filter = pair[0];
+                View compose = pair[1];
                 int iconSize = filter.getWidth() > 0 ? filter.getWidth() : dp(32);
                 if (!borrowedBackground) {
                     Drawable theirs = filter.getBackground();
@@ -591,30 +783,85 @@ public final class MasterPalette {
                     }
                 }
                 int gap = dp(4);
-                // 滤镜 and 灵感构图 share one parent, so their layout coordinates are directly
-                // comparable; the push is computed from the LAYOUT position (which excludes the
-                // translation this very push applies -- measuring the translated position made
-                // the push oscillate between frames). The camera does move the pair with its own
-                // translations, so compose's visual left is layout + translation.
-                ViewParent parent = filter.getParent();
-                int parentX = parent instanceof View ? screenPos((View) parent)[0] : 0;
-                int composeLeft = parentX + compose.getLeft() + Math.round(compose.getTranslationX());
-                int filterRestRight = parentX + filter.getLeft() + filter.getWidth();
-                int iconLeft = composeLeft - gap - iconSize;
-                int nudge = Math.max(0, filterRestRight - iconLeft + gap);
-                if (Math.round(filter.getTranslationX()) != -nudge) filter.setTranslationX(-nudge);
-                filterNudgeX = -nudge;
-                FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) button.getLayoutParams();
-                params.gravity = Gravity.TOP | Gravity.START;
-                int left = iconLeft;
-                int top = screenPos(compose)[1] + (compose.getHeight() - iconSize) / 2;
-                if (params.width != iconSize || params.height != iconSize
-                        || params.topMargin != top || params.leftMargin != left) {
-                    params.width = iconSize;
-                    params.height = iconSize;
-                    params.leftMargin = left;
-                    params.topMargin = top;
-                    button.setLayoutParams(params);
+                // The row lives in a 90°-rotated subtree, where getLocationOnScreen reads x a
+                // constant 96px off (see truePos) -- so the geometry comes from truePos, with the
+                // pushes this module applied last frame undone: the reading then holds still
+                // instead of chasing itself.
+                int[] fp = truePos(filter);
+                int[] cp = truePos(compose);
+                int filterRestRight = fp[0] + filter.getWidth() + lastNudgeX;
+                int composeRestLeft = cp[0] - lastPushComposeX;
+                // Split the opening between the two icons: pushing only 滤镜 left carried it
+                // past the preview's edge, which the user called out.
+                int total = (iconSize + gap * 2) - (composeRestLeft - filterRestRight);
+                if (total < 0) total = 0;
+                if (total > iconSize * 2) {
+                    // The real spacing this page leaves between the icons is under one icon
+                    // wide. A push this large is a bogus reading (mid-slide, half-docked) --
+                    // chasing it is what flew the whole row 83k px off screen. Undo whatever
+                    // the last frame pushed and park the entry in the pair's usual slot.
+                    Log.i(TAG, "entry push looked bogus (" + total + "px), parking instead");
+                    restoreFilterNudgeX();
+                    parkEntryLandscape();
+                    return;
+                }
+                int pushF = total / 2;
+                int pushC = total - pushF;
+                // Which local axis moves a view LEFT on screen? Measured on this page: the row
+                // is the portrait column reused under a 90°-rotated ancestor -- writing
+                // translationX there moved the icon 54px UP the screen instead. Sum the
+                // ancestors' rotations: an odd multiple of 90° swaps the axes.
+                float rotation = 0f;
+                for (ViewParent p = filter.getParent(); p instanceof View && p != decor; p = ((View) p).getParent()) {
+                    rotation += ((View) p).getRotation();
+                }
+                boolean axisSwapped = ((Math.round(rotation) / 90) % 2) != 0;
+                if (axisSwapped) {
+                    // Local +Y maps to screen -X: +pushF moves 滤镜 left, -pushC moves
+                    // 灵感构图 right.
+                    if (Math.round(filter.getTranslationY()) != pushF) filter.setTranslationY(pushF);
+                    if (Math.round(compose.getTranslationY()) != -pushC) compose.setTranslationY(-pushC);
+                } else {
+                    if (Math.round(filter.getTranslationX()) != -pushF) filter.setTranslationX(-pushF);
+                    if (Math.round(compose.getTranslationX()) != pushC) compose.setTranslationX(pushC);
+                }
+                nudgedFilterX = filter;
+                nudgedFilterXAmount = axisSwapped ? pushF : -pushF;
+                nudgedFilterXAxisY = axisSwapped;
+                nudgedCompose = compose;
+                nudgedComposeAmount = axisSwapped ? -pushC : pushC;
+                nudgedComposeAxisY = axisSwapped;
+                filterNudgeX = -pushF;
+                lastNudgeX = pushF;
+                lastPushComposeX = pushC;
+                // Dock the entry INSIDE the row's own container, as a sibling of the two icons.
+                // The subtree is rotated, and every screen-coordinate reading of it (both
+                // getLocationOnScreen and a full transform walk) comes out 96px right of what
+                // actually renders -- decor margins can never hit the gap. As a sibling the
+                // entry inherits the row's exact transform, so local layout coordinates land it
+                // precisely between the two icons no matter what that transform is.
+                ViewGroup row = (ViewGroup) filter.getParent();
+                if (row != null && button.getParent() != row) {
+                    detachEntry();
+                    // The row is drawn rotated; counter-rotate the glyph so it reads upright.
+                    button.setRotation(axisSwapped ? -rotation : 0f);
+                    row.addView(button, rowParamsFor(row, filter, iconSize));
+                    Log.i(TAG, "entry moved into the row container (" + axisSwapped + ")");
+                }
+                ViewGroup.MarginLayoutParams mlp =
+                        (ViewGroup.MarginLayoutParams) button.getLayoutParams();
+                int wantLeft = filter.getLeft() - row.getPaddingLeft();
+                int wantTop = compose.getBottom() + Math.round(compose.getTranslationY())
+                        + gap - row.getPaddingTop();
+                if (mlp.width != iconSize || mlp.height != iconSize
+                        || mlp.leftMargin != wantLeft || mlp.topMargin != wantTop) {
+                    mlp.width = iconSize;
+                    mlp.height = iconSize;
+                    mlp.leftMargin = wantLeft;
+                    mlp.topMargin = wantTop;
+                    button.setLayoutParams(mlp);
+                    Log.i(TAG, "entry docked (landscape pair) local=" + wantLeft + "," + wantTop
+                            + " push=" + pushF + "/" + pushC);
                 }
                 entryShown = true;
                 if (button.getVisibility() != View.VISIBLE) button.setVisibility(View.VISIBLE);
@@ -626,6 +873,9 @@ public final class MasterPalette {
             if (filter == null || compose == null) return;
             int size = filter.getWidth();
             if (size == 0 || compose.getHeight() == 0 || filter.getHeight() == 0) return;
+            // The docked landscape entry lives in the row's own container; the portrait
+            // margins below are decor-relative, so it comes home first.
+            attachEntryToDecor();
             if (!filter.isShown() || !compose.isShown()) {
                 // The filter panel takes this column away and parks its own hint icon in the same
                 // spot; an entry left on the old one would sit right on top of it.
@@ -668,6 +918,84 @@ public final class MasterPalette {
             if (button.getAlpha() != 1f) button.setAlpha(1f);
         }
 
+        /** Takes the entry off whichever container currently holds it. */
+        private void detachEntry() {
+            ViewParent parent = button.getParent();
+            if (parent instanceof ViewGroup) {
+                try {
+                    ((ViewGroup) parent).removeView(button);
+                } catch (Throwable ignored) {
+                    // container already tearing down
+                }
+            }
+        }
+
+        /** Puts the entry back on the decor with its starting FrameLayout parameters. */
+        private void attachEntryToDecor() {
+            if (button.getParent() == decor) return;
+            detachEntry();
+            button.setRotation(0f);
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(32), dp(32));
+            lp.gravity = Gravity.TOP | Gravity.END;
+            lp.rightMargin = dp(16);
+            lp.topMargin = dp(700);
+            decor.addView(button, lp);
+        }
+
+        /**
+         * Parameters placing a view where {@code like} sits in {@code row}'s coordinate space
+         * (same column, same top): the icons' own container may pad its content, and the entry
+         * starts without rules, so its margins are read off the sibling's laid-out position.
+         */
+        private ViewGroup.LayoutParams rowParamsFor(View row, View like, int size) {
+            int left = like.getLeft() - ((ViewGroup) row).getPaddingLeft();
+            int top = like.getTop() - ((ViewGroup) row).getPaddingTop();
+            ViewGroup.LayoutParams src = like.getLayoutParams();
+            if (src instanceof RelativeLayout.LayoutParams) {
+                RelativeLayout.LayoutParams p = new RelativeLayout.LayoutParams(size, size);
+                p.leftMargin = left;
+                p.topMargin = top;
+                return p;
+            }
+            if (src instanceof FrameLayout.LayoutParams) {
+                FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(size, size);
+                p.leftMargin = left;
+                p.topMargin = top;
+                return p;
+            }
+            ViewGroup.MarginLayoutParams p = new ViewGroup.MarginLayoutParams(size, size);
+            p.leftMargin = left;
+            p.topMargin = top;
+            return p;
+        }
+
+        /**
+         * Parks the entry where the 滤镜 / 灵感构图 pair usually sits, for every landscape
+         * sub-state that takes the row away (Pro page, the camera's own off-screen parking).
+         */
+        private void parkEntryLandscape() {
+            restoreFilterNudgeX();
+            attachEntryToDecor();
+            int iconSize = dp(32);
+            FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) button.getLayoutParams();
+            params.gravity = Gravity.TOP | Gravity.START;
+            int left = dp(230);
+            int top = decor.getHeight() - iconSize - dp(16);
+            if (params.width != iconSize || params.height != iconSize
+                    || params.topMargin != top || params.leftMargin != left) {
+                params.width = iconSize;
+                params.height = iconSize;
+                params.leftMargin = left;
+                params.topMargin = top;
+                button.setLayoutParams(params);
+                Log.i(TAG, "entry parked (landscape fallback) left=" + left + " top=" + top
+                        + " decor=" + decor.getWidth() + "x" + decor.getHeight());
+            }
+            entryShown = true;
+            if (button.getVisibility() != View.VISIBLE) button.setVisibility(View.VISIBLE);
+            if (button.getAlpha() != 1f) button.setAlpha(1f);
+        }
+
         /** Takes the entry off the page without touching anything the camera owns. */
         private void hideEntry() {
             if (!entryShown) return;
@@ -686,14 +1014,31 @@ public final class MasterPalette {
             filterNudge = 0;
         }
 
-        /** Landscape twin of {@link #restoreFilterNudge}: undoes the 滤镜 push to the left. */
+        /** Landscape twin of {@link #restoreFilterNudge}: undoes the pushes on 滤镜/灵感构图. */
         private void restoreFilterNudgeX() {
-            if (filterNudgeX == 0) return;
-            View filter = find("camera_menu_right_enter_button");
-            if (filter != null && Math.round(filter.getTranslationX()) == filterNudgeX) {
-                filter.setTranslationX(0f);
+            if (nudgedFilterX != null) {
+                if (nudgedFilterXAxisY) {
+                    if (Math.round(nudgedFilterX.getTranslationY()) == Math.round(nudgedFilterXAmount)) {
+                        nudgedFilterX.setTranslationY(0f);
+                    }
+                } else if (Math.round(nudgedFilterX.getTranslationX()) == Math.round(nudgedFilterXAmount)) {
+                    nudgedFilterX.setTranslationX(0f);
+                }
             }
+            if (nudgedCompose != null) {
+                if (nudgedComposeAxisY) {
+                    if (Math.round(nudgedCompose.getTranslationY()) == Math.round(nudgedComposeAmount)) {
+                        nudgedCompose.setTranslationY(0f);
+                    }
+                } else if (Math.round(nudgedCompose.getTranslationX()) == Math.round(nudgedComposeAmount)) {
+                    nudgedCompose.setTranslationX(0f);
+                }
+            }
+            nudgedFilterX = null;
+            nudgedCompose = null;
             filterNudgeX = 0;
+            lastNudgeX = 0;
+            lastPushComposeX = 0;
         }
 
         /**
@@ -745,10 +1090,39 @@ public final class MasterPalette {
             if (view != null && view.getVisibility() == View.VISIBLE) view.setVisibility(View.GONE);
         }
 
+        /** One-line probe for the heartbeat: presence, shown-ness and bounds of a camera view. */
+        private String probe(View view) {
+            if (view == null) return "null";
+            return (view.isShown() ? "shown" : "hidden")
+                    + "@" + view.getLeft() + "," + view.getTop()
+                    + " " + view.getWidth() + "x" + view.getHeight();
+        }
+
+        /** The ancestor chain of a view: each level's class hint, layout, translation and rotation. */
+        private String chain(View view, String tag) {
+            StringBuilder builder = new StringBuilder();
+            ViewParent parent = view.getParent();
+            int level = 0;
+            while (parent instanceof View && level < 6) {
+                View node = (View) parent;
+                builder.append(' ').append(tag).append(level).append('=')
+                        .append(node.getClass().getSimpleName())
+                        .append(" L").append(node.getLeft()).append(',').append(node.getTop())
+                        .append(" T").append(Math.round(node.getTranslationX())).append(',')
+                        .append(Math.round(node.getTranslationY()))
+                        .append(" R").append(Math.round(node.getRotation()));
+                parent = node.getParent();
+                level++;
+            }
+            return builder.toString();
+        }
+
         final ViewTreeObserver.OnPreDrawListener preDraw = this::onPreDraw;
 
         /** Pre-draw is where this belongs: it is the last point before the frame the user sees. */
         private boolean onPreDraw() {
+            preDrawCount++;
+            findGen++;
             try {
                 updateColumn();
             } catch (Throwable error) {
@@ -768,11 +1142,11 @@ public final class MasterPalette {
          */
         private boolean isMasterPage() {
             try {
-                View left = find("camera_menu_left_switch_button");
+                View left = findCached("camera_menu_left_switch_button");
                 if (left != null && left.isShown()) return true;
-                View strip = find("master_effect_menu_layout");
+                View strip = findCached("master_effect_menu_layout");
                 if (strip != null && strip.isShown()) return true;
-                View preview = find("preview_talkback");
+                View preview = findCached("preview_talkback");
                 CharSequence desc = preview == null ? null : preview.getContentDescription();
                 return desc != null && desc.toString().contains(MASTER);
             } catch (Throwable error) {
@@ -829,11 +1203,10 @@ public final class MasterPalette {
                 hideView(findParamRow());
                 boolean land = landscape();
                 if (land) {
-                    // Landscape pushes the control panel right, photo-style; the thumbnail would
-                    // end up parked on the picture, and 滤镜/灵感构图 plus the exposure scale
-                    // would sit under the dial and the tap-catcher. Photo mode leaves its own
-                    // equivalents out while the palette is up, and so does this page.
-                    hideView(find("thumbnail"));
+                    // 滤镜/灵感构图 plus the exposure scale would sit under the dial and the
+                    // tap-catcher. Photo mode leaves its own equivalents out while the palette
+                    // is up, and so does this page -- but the last-shot thumbnail stays: it
+                    // lives in the left band clear of the picture, and the user asked it back.
                     hideView(find("camera_menu_right_enter_button"));
                     hideView(find("ai_composition_switch_button"));
                     hideView(find("exposure_seekbar_container"));
@@ -868,21 +1241,42 @@ public final class MasterPalette {
                 if (land) {
                     // Landscape: the shutter sits in the left column, not under the picture, so
                     // the tap-catcher covers exactly the preview and leaves the rest of the page
-                    // (shutter, parameter column) live.
+                    // (shutter, parameter column) live. It is attached INSIDE the frame's own
+                    // parent at the frame's layout bounds: screen-coordinate readings of this
+                    // page's rotated subtree are unreliable (they once parked the catcher on a
+                    // 330px strip on the far right, where taps on the picture landed on
+                    // nothing), while a sibling of the frame inherits the exact transform.
                     View frame = find("frame_layout");
-                    if (frame != null && frame.getWidth() > 0) {
-                        scrimParams.leftMargin = Math.max(frame.getLeft(), 0);
-                        scrimParams.width = frame.getWidth();
-                        scrimParams.topMargin = Math.max(screenTop(frame), 0);
-                        scrimParams.height = Math.max(frame.getHeight(), 0);
+                    if (frame != null && frame.getParent() instanceof ViewGroup) {
+                        ViewGroup fp = (ViewGroup) frame.getParent();
+                        ViewGroup.LayoutParams flp;
+                        if (fp instanceof RelativeLayout) {
+                            flp = new RelativeLayout.LayoutParams(frame.getWidth(), frame.getHeight());
+                        } else if (fp instanceof FrameLayout) {
+                            flp = new FrameLayout.LayoutParams(frame.getWidth(), frame.getHeight());
+                        } else {
+                            flp = new ViewGroup.MarginLayoutParams(frame.getWidth(), frame.getHeight());
+                        }
+                        if (flp instanceof ViewGroup.MarginLayoutParams) {
+                            ((ViewGroup.MarginLayoutParams) flp).leftMargin =
+                                    frame.getLeft() - fp.getPaddingLeft();
+                            ((ViewGroup.MarginLayoutParams) flp).topMargin =
+                                    frame.getTop() - fp.getPaddingTop();
+                        }
+                        // One level above the frame: over the picture, under anything the page
+                        // stacks on it (the zoom rail keeps working while the palette is up).
+                        fp.addView(scrim, Math.min(fp.indexOfChild(frame) + 1, fp.getChildCount()), flp);
+                        scrimView = scrim;
                     }
                 }
                 scrim.setOnClickListener(v -> {
                     dismissOverlay();
                     if (openedWithFilter) hideFilterMenu();
                 });
-                layer.addView(scrim, scrimParams);
-                scrimView = scrim;
+                if (scrimView == null) {
+                    layer.addView(scrim, scrimParams);
+                    scrimView = scrim;
+                }
 
                 FrameLayout holder = new FrameLayout(activity);
                 holder.setClipChildren(true);
@@ -973,8 +1367,10 @@ public final class MasterPalette {
                 bg.setCornerRadius(dp(24));
                 column.setBackground(bg);
                 column.setPadding(dp(10), dp(18), dp(10), dp(18));
-                toneValue = text(15, Color.WHITE);
-                saturationValue = text(15, Color.WHITE);
+                toneValue = text(11, Color.WHITE);
+                toneValue.setTypeface(Typeface.DEFAULT_BOLD);
+                saturationValue = text(11, Color.WHITE);
+                saturationValue.setTypeface(Typeface.DEFAULT_BOLD);
                 column.addView(verticalLabel("影调"));
                 column.addView(toneValue);
                 LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(
@@ -982,12 +1378,36 @@ public final class MasterPalette {
                 gap.topMargin = dp(14);
                 column.addView(verticalLabel("饱和度"), gap);
                 column.addView(saturationValue);
+                // The exit chip above the readout, photo mode's own affordance.
+                TextView arrow = text(16, Color.WHITE);
+                arrow.setText("↑");
+                arrow.setGravity(Gravity.CENTER);
+                GradientDrawable arrowBg = new GradientDrawable();
+                arrowBg.setShape(GradientDrawable.OVAL);
+                arrowBg.setColor(0xFF262626);
+                arrow.setBackground(arrowBg);
+                arrow.setOnClickListener(v -> {
+                    dismissOverlay();
+                    if (openedWithFilter) hideFilterMenu();
+                });
+                arrowView = arrow;
+                LinearLayout wrapper = new LinearLayout(activity);
+                wrapper.setOrientation(LinearLayout.VERTICAL);
+                wrapper.setGravity(Gravity.CENTER_HORIZONTAL);
+                wrapper.addView(arrow, new LinearLayout.LayoutParams(dp(40), dp(40)));
+                LinearLayout.LayoutParams arrowGap = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                arrowGap.topMargin = dp(14);
+                wrapper.addView(column, arrowGap);
                 FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                         Gravity.CENTER_VERTICAL | Gravity.END);
-                lp.rightMargin = dp(14);
-                decor.addView(column, lp);
-                readoutPill = column;
+                // Same column as the camera's own back arrow (and the flash / menu icons above
+                // it): measured on device, that column centers at x=2164, and 50dp of air puts
+                // the wrapper's center on it exactly.
+                lp.rightMargin = dp(50);
+                decor.addView(wrapper, lp);
+                readoutPill = wrapper;
                 updateReadout();
                 return;
             }
@@ -1050,7 +1470,7 @@ public final class MasterPalette {
 
         /** A label written one character per line -- photo mode's vertical readout style. */
         private TextView verticalLabel(String title) {
-            TextView label = text(13, 0xFFCCCCCC);
+            TextView label = text(9, 0xFFAAAAAA);
             StringBuilder builder = new StringBuilder();
             for (int i = 0; i < title.length(); i++) {
                 if (i > 0) builder.append('\n');
@@ -1066,9 +1486,45 @@ public final class MasterPalette {
         private void maskPreview() {
             View frame = find("frame_layout");
             if (frame == null || frame.getWidth() <= 0 || frame.getHeight() <= 0) return;
+            // Bleed margin: the surface draws ~38 px past the frame's top edge in landscape
+            // (read on device as a raw sliver at the card's screen-right corner), so the mask
+            // reaches that far past the bounds it mirrors and cuts the card inside itself.
+            int extra = dp(MASK_EXTRA_DP);
+            PreviewCardMask mask = new PreviewCardMask(activity,
+                    dp(CARD_INSET_DP), dp(CARD_RADIUS_DP), extra);
+            // Attached INSIDE the frame's own parent at the frame's layout bounds -- the same
+            // trick as the tap-catcher. Screen-coordinate readings of this page's rotated
+            // subtree are unreliable (they once painted the mask's black inset strip as a
+            // floating band beside the preview's right edge), while a sibling of the frame
+            // inherits the exact transform and lands the mask on the real edges.
+            if (frame.getParent() instanceof ViewGroup) {
+                ViewGroup fp = (ViewGroup) frame.getParent();
+                // The mask paints past its own bounds (see the bleed note above); RelativeLayout
+                // also shrinks a negatively-margined child back to its own width, so the view
+                // keeps the frame's exact bounds and only the drawn black reaches further.
+                fp.setClipChildren(false);
+                fp.setClipToPadding(false);
+                ViewGroup.LayoutParams flp;
+                if (fp instanceof RelativeLayout) {
+                    flp = new RelativeLayout.LayoutParams(frame.getWidth(), frame.getHeight());
+                } else if (fp instanceof FrameLayout) {
+                    flp = new FrameLayout.LayoutParams(frame.getWidth(), frame.getHeight());
+                } else {
+                    flp = new ViewGroup.MarginLayoutParams(frame.getWidth(), frame.getHeight());
+                }
+                if (flp instanceof ViewGroup.MarginLayoutParams) {
+                    ((ViewGroup.MarginLayoutParams) flp).leftMargin =
+                            frame.getLeft() - fp.getPaddingLeft();
+                    ((ViewGroup.MarginLayoutParams) flp).topMargin =
+                            frame.getTop() - fp.getPaddingTop();
+                }
+                fp.addView(mask, Math.min(fp.indexOfChild(frame) + 1, fp.getChildCount()), flp);
+                previewMask = mask;
+                return;
+            }
             int[] pos = screenPos(frame);
-            PreviewCardMask mask = new PreviewCardMask(activity, dp(CARD_INSET_DP), dp(CARD_RADIUS_DP));
-            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(frame.getWidth(), frame.getHeight());
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                    frame.getWidth() + 2 * extra, frame.getHeight() + 2 * extra);
             lp.leftMargin = pos[0];
             lp.topMargin = pos[1];
             decor.addView(mask, lp);
@@ -1141,6 +1597,7 @@ public final class MasterPalette {
                 // window already gone
             }
             overlay = null;
+            Log.i(TAG, "dial dismissed tone=" + tone + " saturation=" + saturation);
             // Taking the panel away makes the camera rebuild its tables, and the dial's values go
             // back to zero with them -- which is why a shot taken after closing the palette came
             // out untouched while the dial was clearly moving the preview. The pair is written
@@ -1163,6 +1620,15 @@ public final class MasterPalette {
                 controlBar.setTranslationX(0f);
                 controlBar = null;
             }
+            // The landscape tap-catcher lives in the camera's own container, not in the layer --
+            // take it off whichever parent holds it, or it would stay behind on the page.
+            if (scrimView != null && scrimView.getParent() instanceof ViewGroup) {
+                try {
+                    ((ViewGroup) scrimView.getParent()).removeView(scrimView);
+                } catch (Throwable ignored) {
+                    // container already tearing down
+                }
+            }
             scrimView = null;
             holderView = null;
             resetView = null;
@@ -1181,7 +1647,10 @@ public final class MasterPalette {
             hidden.clear();
             if (previewMask != null) {
                 try {
-                    decor.removeView(previewMask);
+                    // The landscape mask lives in the frame's own container, not on the decor.
+                    if (previewMask.getParent() instanceof ViewGroup) {
+                        ((ViewGroup) previewMask.getParent()).removeView(previewMask);
+                    }
                 } catch (Throwable ignored) {
                     // window already gone
                 }
@@ -1194,6 +1663,7 @@ public final class MasterPalette {
                     // window already gone
                 }
                 readoutPill = null;
+                arrowView = null;
                 toneValue = null;
                 saturationValue = null;
                 fallbackReadout = null;
@@ -1258,29 +1728,20 @@ public final class MasterPalette {
                 int dialLeft = dp(8);
                 int wideTop = Math.max((decor.getHeight() - size) / 2, dp(24));
                 setHolderPos(dialLeft, wideTop);
-                int shift = 0;
                 View shutter = findShutter();
+                int shift = 0;
                 if (shutter != null && shutter.getWidth() > 0) {
-                    // getLeft() is parent-relative here; the rest position is read in decor
-                    // coordinates after the previous push has been dropped (resetLift above).
-                    shift = Math.max(0, dialLeft + size + dp(12) - screenPos(shutter)[0]);
+                    // The row subtree is rotated 90°: the location readings report where the
+                    // unrotated top-left corner lands, which is the screen top-RIGHT of the
+                    // rendered box -- the real left edge is the reading minus the view's width
+                    // (measured: shutter reading 537, real left 339 = 537-198).
+                    int realShutterLeft = rowRotated(shutter)
+                            ? truePos(shutter)[0] - shutter.getWidth()
+                            : screenPos(shutter)[0];
+                    shift = Math.max(0, dialLeft + size + dp(12) - realShutterLeft);
                 }
                 liftRowX(shift);
                 centreOnDialX(resetView, dialLeft, wideTop, size, false);
-                if (scrimView != null && frame != null && frame.getWidth() > 0) {
-                    // The pushed shutter sits left of the preview; the tap-catcher starts past
-                    // it so the shutter stays live.
-                    FrameLayout.LayoutParams sp = (FrameLayout.LayoutParams) scrimView.getLayoutParams();
-                    int left = screenPos(frame)[0];
-                    if (shutter != null && shift > 0) {
-                        left = Math.max(left, screenPos(shutter)[0] + shutter.getWidth() + dp(8));
-                    }
-                    sp.leftMargin = left;
-                    sp.width = Math.max(decor.getWidth() - left, 0);
-                    sp.topMargin = Math.max(screenPos(frame)[1], 0);
-                    sp.height = Math.max(frame.getHeight(), 0);
-                    scrimView.setLayoutParams(sp);
-                }
                 if (wideTop != dialTop || shift != liftedX) {
                     dialTop = wideTop;
                     Log.i(TAG, "dial placed (landscape) top=" + wideTop + " left=" + dialLeft
@@ -1345,9 +1806,26 @@ public final class MasterPalette {
             if (row.getParent() instanceof ViewGroup) {
                 ((ViewGroup) row.getParent()).setClipChildren(false);
             }
-            row.setTranslationX(px);
+            boolean swapped = rowRotated(row);
+            if (swapped) {
+                // The row sits in the 90°-rotated subtree, where local +Y moves a view LEFT on
+                // screen -- right is local -Y. Writing translationX here moved it vertically.
+                row.setTranslationY(-px);
+            } else {
+                row.setTranslationX(px);
+            }
             liftedX = px;
+            liftedXSwapped = swapped;
             controlBar = row;
+        }
+
+        /** True when the view sits under an odd multiple of 90° of ancestor rotation. */
+        private boolean rowRotated(View view) {
+            float rotation = 0f;
+            for (ViewParent p = view.getParent(); p instanceof View && p != decor; p = ((View) p).getParent()) {
+                rotation += ((View) p).getRotation();
+            }
+            return ((Math.round(rotation) / 90) % 2) != 0;
         }
 
         /** The shutter actually on screen: master mode swaps {@code shutter_button} for a stand-in. */
@@ -1446,8 +1924,182 @@ public final class MasterPalette {
         }
 
         private View find(String idName) {
-            int id = activity.getResources().getIdentifier(idName, "id", activity.getPackageName());
+            int id = idOf(idName);
             return id == 0 ? null : decor.findViewById(id);
+        }
+
+        /** Identifier lookups are string queries into the resources; the names never change. */
+        final java.util.HashMap<String, Integer> idCache = new java.util.HashMap<>();
+
+        private int idOf(String name) {
+            Integer hit = idCache.get(name);
+            if (hit == null) {
+                int id = activity.getResources().getIdentifier(name, "id", activity.getPackageName());
+                idCache.put(name, id);
+                return id;
+            }
+            return hit;
+        }
+
+        /**
+         * Find with a one-pass memo: the pre-draw and the tick each open a new generation, and
+         * within one pass several hot paths ask for the same views (the page probe, the panel
+         * bubble, the preview frame). {@code findViewById} is a tree walk, and at frame rate the
+         * repeats read as jank. Only id-less views are ever added at runtime, so a memo cannot
+         * go stale inside a single synchronous pass.
+         */
+        final java.util.HashMap<String, View> findMemo = new java.util.HashMap<>();
+        long findGen;
+        long memoGen = -1;
+
+        private View findCached(String name) {
+            if (memoGen != findGen) {
+                findMemo.clear();
+                memoGen = findGen;
+            }
+            if (findMemo.containsKey(name)) return findMemo.get(name);
+            View view = find(name);
+            findMemo.put(name, view);
+            return view;
+        }
+
+        /**
+         * The camera keeps several views under one id -- the parked portrait column sits
+         * off-screen below the window while the landscape row is visible, and
+         * {@code findViewById} answers the parked one first. Of all the instances under the id,
+         * this returns the one actually inside the window, so the entry docks against what the
+         * user sees rather than against a parked copy.
+         */
+        private View findOnScreen(String idName) {
+            int id = idOf(idName);
+            if (id == 0) return null;
+            List<View> matches = new ArrayList<>();
+            collectById(decor, id, matches);
+            int slack = dp(48);
+            for (View view : matches) {
+                if (!view.isShown()) continue;
+                int[] at = screenPos(view);
+                if (at[0] > -slack && at[0] < decor.getWidth() + slack
+                        && at[1] > -slack && at[1] < decor.getHeight() + slack) {
+                    return view;
+                }
+            }
+            return null;
+        }
+
+        /**
+         * Finds the 滤镜 / 灵感构图 instances that form the visible landscape row: both on screen,
+         * side by side on one line. The camera also keeps a parked portrait column under the same
+         * ids, and its copies pass an on-screen check often enough that docking against them read
+         * a vertical gap as a horizontal push (216px every other frame). Only a side-by-side pair
+         * counts; anything else is answered with null and the entry parks instead.
+         */
+        private View[] findLandscapePair() {
+            int filterId = idOf("camera_menu_right_enter_button");
+            int composeId = idOf("ai_composition_switch_button");
+            if (filterId == 0 || composeId == 0) return null;
+            List<View> filters = new ArrayList<>();
+            List<View> composes = new ArrayList<>();
+            collectById(decor, filterId, filters);
+            collectById(decor, composeId, composes);
+            int slack = dp(48);
+            for (View f : filters) {
+                if (!f.isShown() || f.getWidth() <= 0) continue;
+                int[] fp = screenPos(f);
+                if (fp[0] < -slack || fp[0] > decor.getWidth() + slack
+                        || fp[1] < -slack || fp[1] > decor.getHeight() + slack) {
+                    continue;
+                }
+                for (View c : composes) {
+                    if (!c.isShown() || c.getWidth() <= 0) continue;
+                    int[] cp = screenPos(c);
+                    if (cp[0] < -slack || cp[0] > decor.getWidth() + slack
+                            || cp[1] < -slack || cp[1] > decor.getHeight() + slack) {
+                        continue;
+                    }
+                    // Same line, compose to the right of filter, within one icon's reach.
+                    if (Math.abs(cp[1] - fp[1]) > f.getHeight() / 2) continue;
+                    int dx = cp[0] - (fp[0] + f.getWidth());
+                    if (dx < 0 || dx > f.getWidth() * 3) continue;
+                    return new View[] {f, c};
+                }
+            }
+            return null;
+        }
+
+        /**
+         * The pair from the last scan, reused while it stays valid: the pre-draw runs at frame
+         * rate and a steady state that re-scans the whole tree twice per frame reads as jank.
+         * The validity check is O(1) on the cached instances; the moment either icon stops
+         * being the visible side-by-side pair the full scan runs again.
+         */
+        View[] lastPair;
+
+        private View[] reuseLandscapePair() {
+            if (lastPair != null) {
+                View f = lastPair[0];
+                View c = lastPair[1];
+                if (f.getWidth() > 0 && f.isShown() && c.isShown() && f.getParent() == c.getParent()) {
+                    int slack = dp(48);
+                    int[] fp = screenPos(f);
+                    int[] cp = screenPos(c);
+                    boolean onScreen = fp[0] > -slack && fp[0] < decor.getWidth() + slack
+                            && fp[1] > -slack && fp[1] < decor.getHeight() + slack
+                            && cp[0] > -slack && cp[0] < decor.getWidth() + slack
+                            && cp[1] > -slack && cp[1] < decor.getHeight() + slack;
+                    int dx = cp[0] - (fp[0] + f.getWidth());
+                    if (onScreen && Math.abs(cp[1] - fp[1]) <= f.getHeight() / 2
+                            && dx >= 0 && dx <= f.getWidth() * 3) {
+                        return lastPair;
+                    }
+                }
+                lastPair = null;
+            }
+            lastPair = findLandscapePair();
+            return lastPair;
+        }
+
+        /**
+         * Exact position of a view's top-left corner in decor coordinates, accumulated through
+         * every ancestor's layout offset, translation and rotation. The landscape row lives in a
+         * 90°-rotated subtree, and {@code getLocationOnScreen} reads its x a constant 96px off
+         * (checked against the bounds the system itself reports for the rendered icons) -- this
+         * walk reproduces the render transform exactly instead.
+         */
+        private int[] truePos(View view) {
+            float x = view.getLeft() + view.getTranslationX();
+            float y = view.getTop() + view.getTranslationY();
+            ViewParent p = view.getParent();
+            while (p instanceof View && p != decor) {
+                View node = (View) p;
+                float rot = node.getRotation();
+                if (rot != 0f) {
+                    float pivotX = node.getPivotX();
+                    float pivotY = node.getPivotY();
+                    double rad = Math.toRadians(rot);
+                    float cos = (float) Math.cos(rad);
+                    float sin = (float) Math.sin(rad);
+                    float px = x - pivotX;
+                    float py = y - pivotY;
+                    x = pivotX + px * cos - py * sin;
+                    y = pivotY + px * sin + py * cos;
+                }
+                x += node.getLeft() + node.getTranslationX();
+                y += node.getTop() + node.getTranslationY();
+                p = node.getParent();
+            }
+            return new int[] {Math.round(x), Math.round(y)};
+        }
+
+        private void collectById(View view, int id, List<View> out) {
+            if (view == null) return;
+            if (view.getId() == id) out.add(view);
+            if (view instanceof ViewGroup) {
+                ViewGroup group = (ViewGroup) view;
+                for (int i = 0; i < group.getChildCount(); i++) {
+                    collectById(group.getChildAt(i), id, out);
+                }
+            }
         }
 
         private View findByIds(String[] ids) {
@@ -1477,25 +2129,36 @@ public final class MasterPalette {
         }
     }
 
-    /** Black outside an inset rounded rectangle: the card photo mode draws over its own preview. */
+    /**
+     * Black outside an inset rounded rectangle: the card photo mode draws over its own preview.
+     *
+     * <p>The card rectangle can sit inside a larger view: the camera's preview surface bleeds
+     * past {@code frame_layout}'s own bounds (measured ~38 px past the top edge in landscape),
+     * and that junction strip shows as raw corners unless the mask extends over it.
+     */
     private static final class PreviewCardMask extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final float inset;
         private final float radius;
+        /** Black border around the frame's own bounds: covers the surface's bleed past them. */
+        private final float extra;
 
-        PreviewCardMask(Context context, float inset, float radius) {
+        PreviewCardMask(Context context, float inset, float radius, float extra) {
             super(context);
             this.inset = inset;
             this.radius = radius;
+            this.extra = extra;
             paint.setColor(0xFF000000);
             setClickable(false);
             setFocusable(false);
         }
 
         @Override protected void onDraw(Canvas canvas) {
+            // The black border reaches MASK_EXTRA past the view's own bounds -- the surface
+            // bleeds that far past the frame -- so the parent must not clip this view.
             Path path = new Path();
             path.setFillType(Path.FillType.EVEN_ODD);
-            path.addRect(0f, 0f, getWidth(), getHeight(), Path.Direction.CW);
+            path.addRect(-extra, -extra, getWidth() + extra, getHeight() + extra, Path.Direction.CW);
             path.addRoundRect(inset, 0f, getWidth() - inset, getHeight(), radius, radius, Path.Direction.CW);
             canvas.drawPath(path, paint);
         }
