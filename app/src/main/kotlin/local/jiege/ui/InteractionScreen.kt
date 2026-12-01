@@ -103,7 +103,7 @@ internal fun InteractionScreen(
                     store = store,
                     key = ModuleSettings.AI_FILL_LIGHT,
                     title = "AI 人像补光",
-                    summary = "拍前检测人脸，背光/暗光时自动提亮面部阴影",
+                    summary = "预览检测到人脸时提示补光；成片提亮待渲染管线支持",
                 )
             }
         }

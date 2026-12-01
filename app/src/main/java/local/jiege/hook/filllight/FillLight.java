@@ -24,6 +24,13 @@ import local.jiege.settings.ModuleSettings;
 public final class FillLight {
     private static final String TAG = "FillLight";
     private static final String CONVERTER = "com.oplus.camera.jni.FormatConverter";
+    /**
+     * The JPEG this junction hands over is a 3072x4096 copy; the camera saves 4928x6560 from its own
+     * encoder, so replacing these bytes never reaches the photo (proved by the vendor APP2/APP4
+     * segments still being intact on a "filled" shot). Off until the fill moves into the capture
+     * pipeline; {@code setprop persist.omnicam.fillstill 1} re-enables it for experiments.
+     */
+    private static final String PROP = "persist.omnicam.fillstill";
 
     /** The saver hands over thumbnails too; only a full frame is worth the transform. */
     private static final int MIN_STILL_BYTES = 900 * 1024;
@@ -42,6 +49,10 @@ public final class FillLight {
         }
         try {
             Class<?> converter = XposedHelpers.findClass(CONVERTER, classLoader);
+            if (!stillEnabled()) {
+                Log.i(TAG, "still fill off: the saver's JPEG never comes through " + CONVERTER);
+                return;
+            }
             XposedBridge.hookAllMethods(converter, "getDataFromHardwareBuffer", new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam param) {
                     Object result = param.getResult();
@@ -71,6 +82,18 @@ public final class FillLight {
             Log.i(TAG, "fill light installed on " + CONVERTER);
         } catch (Throwable error) {
             Log.e(TAG, "fill light unavailable", error);
+        }
+    }
+
+    /** {@code persist.omnicam.fillstill}, default off; see {@link #PROP}. */
+    private static boolean stillEnabled() {
+        try {
+            Class<?> type = Class.forName("android.os.SystemProperties");
+            Object value = type.getMethod("get", String.class, String.class)
+                .invoke(null, PROP, "0");
+            return !"0".equals(String.valueOf(value).trim());
+        } catch (Throwable error) {
+            return false;
         }
     }
 
