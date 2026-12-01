@@ -123,3 +123,106 @@
 
 - 强度只有默认值 60，设置页暂无滑杆。
 - 曾经的成片路径在相机线程同步跑，12.6 MP 约 1.5 s；现在默认关闭，不再产生这笔开销。
+
+---
+
+## 云端补光（2026-12-01 17:45 更新）
+
+> **完整交接见 [`docs/FILLLIGHT-HANDOVER.md`](FILLLIGHT-HANDOVER.md)。** 这里只留结论。
+
+### 已打通
+
+从相机进程成功调起系统 AI 单元 `cloud_fill_light`（单元 185618458 / 版本 1014，插件
+`plugin-cloud_fill_light-...-full-domestic-33-aall-release.apk`）：
+
+```
+AIUnit-60-SubScheduleCoord: onProcessAdmit: allow cloud_fill_light
+AIUnit-60-PluginCloudUnit(cloud_fill_light): preCheck ... kErrorNone
+AIUnit-Plugin-FillLightEngine: FILLLIGHT FillLightEngine processInner
+AIUnit-60-PluginCloudUnit(cloud_fill_light): process end ... code: ProcessResult(errCode=0)
+```
+
+这推翻了「相机 APK 没有 aiunit/filllight 包所以走不通」的早期判断——通用单元 + bridge 反射是可行的。
+
+### 仍卡住：插件读到的 `methodType` 是空串
+
+插件读的 key 是**双前缀** `custom::custom::filllight_method`，读不到就 `sendErrorCallbackMessage` 后直接返回，
+`cost 0~3 ms`、不上传、无 `imgUrl`。
+
+参数传递链本身完整（`AiClient.applyFramePackage` → `FramePackage.mergeParam(inputSlot.d)` → `ParamPackage.mergeParam`，全程不二次加前缀），
+`FrameInputSlot.i(String,String)` 会加一次 `custom::`，所以写入端应产出一个双前缀 key。
+待验证的是「反射究竟有没有走到 `base.k.i`」，以及 `timeoutValue` / `needGainmap` / `asyncPollInterval`
+这三个插件用 `getParamInt` 读的参数**必须传 Integer 而不是 String**。
+
+### 落盘核验：用户反馈的「有点效果」不是本模块
+
+`IMG20261201172436 / 172448 / 172635` 与对照 `164429` 全部为 4928×6560，
+APP2 厂商段（88 + 564）**四张都完好**。`Bitmap.compress` 重编码绝不会写 OPPO 的 APP2，
+所以四张都没有本模块的字节。日志同向印证：三次均为 `FillLightCloud: no imgUrl in the answer`。
+
+### 输出形态
+
+结果写在插件自己 `new` 的 `FramePackage` 共享内存里：`imgUrl`（JPEG 字节，不是 Bitmap）、
+`gainmapUrl`（`needGainmap=1` 时才有）。当前代码读 `output.framePackage.removeShareMemory("imgUrl")`
+位置是对的，日志 `removeShareMemory: not found for imgUrl` 说明只是没人往里放。
+
+---
+
+## 云端补光：全链路打通（2026-12-01 20:10）
+
+`FillLightCloud` 现在能从相机进程拿到**云端补光后的整张图**，真机跑通：
+`fill took 6792 ms, 543421 bytes`。
+
+### 三个真凶，全部由相册自己的调用方反汇编确认
+
+参照物是相册编辑器里的 `com.oplus.aiunit.filllight.client.FillLightClient.handleFillLightInput`
+（`work/gallery3d/dump8.txt` 偏移 `0ac5e0`）——线上唯一被证明可用的调用：
+
+```
+input.setCustomParam("custom::filllight_method", "method_fill_light")
+input.setCustomParam("pkg", pkg)
+input.setCustomParam("uid", uid)        // 相册给的是随机 UUID，不是账号
+input.setCustomParam("requestId", ...)
+input.setParamInt("timeoutValue", timeout)
+input.setParamInt("needGainmap", needGainMap)
+```
+
+| # | 之前写法 | 问题 | 现在 |
+|---|---|---|---|
+| 1 | `custom("custom::requestId", …)` | `FrameInputSlot.i` 自己会加 `custom::`，于是成了双前缀，插件读不到 requestId/uid/pkg | key 传 `requestId` / `uid` / `pkg`，只有 `filllight_method` 保留 `custom::`（插件按双前缀读） |
+| 2 | `setParam("timeoutValue", Integer)` | `base.k.i` 签名是 `(String,String)`，传 Integer 直接 `IllegalArgumentException`（17:51 日志实锤） | 本版 SDK 没有 `setParamInt`，改为直接写 `ParamPackage.setParam`（不加前缀）。插件用 `getParamInt` → `getParamStr` + `parseInt`，存 String 完全可行 |
+| 3 | 读完 `process()` 就走 | `process()` 在云端第一条「成功（无图）」就到了，图 3~4 秒后才回传 | 见下：靠 client messenger 收 |
+
+顺带纠正交接文档的两个误判：
+- `ParamPackage.getParamInt` 是 `Integer.parseInt(getParamStr(k))`，**不是** `(Integer) map.get(k)`，所以传 String 不会变 0；
+- `methodType` 为空时插件并不会走「methodType is null」分支——`getParamStr` 缺 key 返回 `""`（不是 null），
+  于是进 `hashCode` 派发、三个分支都不匹配、直接 `return kErrorNone`，这才是 `cost 0~3 ms` 的来源。
+
+### 结果回传必须自带 client messenger
+
+插件把补光图 `addShareMemory("imgUrl", bytes)` 进**自己 new 的** FramePackage，然后
+`bridge.sendOnData(...)` → `IAIMessenger.send(frame)`。这个 messenger 是从 frame 的
+`package:client_messenger` 参数里取的；`AIContext` 这条路**不会**替我们塞，所以插件打
+`sendCallbackMessage messenger == null`，图永远回不来（这才是 `removeShareMemory: not found` 的真因，
+不是读太早）。
+
+解法：`tools/aibridge/src/local/jiege/aiunit/ClientMessenger.java`，`extends IAIMessenger.Stub`，
+把收到的 frame 里的 `imgUrl` 存进静态字段。占位类 `com/oplus/aiunit/core/FramePackage.java`、
+`com/oplus/aiunit/core/callback/IAIMessenger.java` 只为编译，不进 dex。
+`ParamPackage.setParam` 对 IBinder 会同时写 `key` 和 `key::class`（值 = `getInterfaceDescriptor()+"$Stub"`），
+而 `getParamCallback` 正是用 `key::class` 反射 `asInterface` —— 所以只要 stub 的 DESCRIPTOR 对，
+服务端就能把它代理成 `IAIMessenger`。
+
+### 云端真的会挑图：3000603「图像检测结果不通过」
+
+同一套参数，背景里有墙上人像挂画时连续三次被拒；换成干净白墙后立刻 `code:0 成功`。
+所以拿不到图时先看上传的那张图（`persist.omnicam.filldebug=1` 会把 `sent_*.jpg` / `answer_*.jpg`
+落到 `/sdcard/DCIM/omnicam_fill/`），不要先怀疑参数。
+
+### 仍未解决：补光图到不了成片
+
+`FormatConverter.getDataFromHardwareBuffer` 的返回值被替换后，落盘依旧是 4928×6560 / 17 MB，
+而补光结果是 1538×2048（按发送尺寸返回）。和上一轮结论一致：这个出口不是成片。
+接入点仍是 `picturestore.CameraPicture.i:[B` / `lin.r.Z`，且因为云端要 5~7 秒，
+「拍完再回写」还是「堵住保存等图」是个必须先定的产品取舍。
+
