@@ -183,12 +183,14 @@ final class FillLightCloud {
     /**
      * The photo's bytes once the file looks finished.
      *
-     * <p>The save queue announces a picture as soon as its row exists, and the camera then writes it
-     * in two passes: a small draft under the final name, and the full picture over it a few seconds
-     * later. A quiet size only answers the first half - the draft stops growing too - so the bytes
-     * are also checked against what the file says about itself ({@link FillLightBake#complete}), and
-     * the fill is held back, at most {@link #TRAILER_MS}, until the rest is really there. Those few
-     * seconds buy back a whole decode and encode that the next write would throw away.
+     * <p>A quiet size on its own is weak evidence: the save queue announces a picture as soon as its
+     * row exists, and the camera then writes a 12 MP draft under the final name and the full picture
+     * over it minutes later. That draft is a complete, self-consistent JPEG - its own multi-picture
+     * block and XMP item directory both describe exactly what it carries - so no inspection of the
+     * bytes can tell it apart from a finished photo. What the check here does catch is a file cut
+     * short: half a picture whose frames are not in it yet, which {@link FillLightBake#complete}
+     * rejects. The draft is filled as it stands, and {@link FillLightBake} keeps watching the file,
+     * putting the lighting back into whatever the camera writes over it.
      */
     private static byte[] settled(java.io.File photo, long quiet, long timeout) {
         long deadline = System.currentTimeMillis() + timeout;

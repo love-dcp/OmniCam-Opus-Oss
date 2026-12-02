@@ -10,8 +10,8 @@
 | `hook/filllight/FillLight.java` | 入口：挂在 `FormatConverter.getDataFromHardwareBuffer`，只留本地兜底 |
 | `hook/filllight/FillLightFaces.java` | 决策层：读 `FaceView.l` 当前人脸数组，显示预览「人脸补光」胶囊，回答「6 秒内见过人脸吗」 |
 | `hook/filllight/FillLightSave.java` | **触发器**：挂在 `in.k.a(CameraPicture)`，按模式白名单 + 帧类型 + 人脸，确定这次快门对应哪个文件 |
-| `hook/filllight/FillLightCloud.java` | 云端通道：AIUnit 上传 → 等插件回传补光图；单线程串行，`settled()` 等文件**写完**（不只是尺寸不动） |
-| `hook/filllight/FillLightBake.java` | 回写：把答案当光照测量，乘回 32 MP 原图，保住元数据与主图后面的帧 |
+| `hook/filllight/FillLightCloud.java` | 云端通道：AIUnit 上传 → 等插件回传补光图；单线程串行，`settled()` 等尺寸稳定 |
+| `hook/filllight/FillLightBake.java` | 回写：把答案当光照测量，乘回原图，保住元数据与主图后面的帧；补完守 10 分钟，相机覆盖大稿后自动重补 |
 | `hook/filllight/FillLightEngine.java` | 本地补光：YCbCr 皮肤色定位 → 径向柔光提亮（增益上限 2.0） |
 | `ModuleSettings` | `ai_fill_light`（默认开）、`ai_fill_light_strength`（0-100，默认 60） |
 | `InteractionScreen.kt` | 设置项「AI 人像补光」 |
@@ -329,33 +329,51 @@ OpCamera:VideoLength="8418101"
 
 另：哈苏超清没有前置摄像头，别拿前置去测这个模式。
 
-### 写后看守：相机分两次写同一个文件名
+### 相机分两次写同一个文件名，第二次要等两三分钟
 
-相机先落一个约 2.3~2.5 MB 的中间稿到**最终文件名**上，几秒后才覆盖成 32 MP。所以「尺寸不再变化」
-回答不了「文件写完没有」——中间稿也不动。现在 `FillLightCloud.settled()` 在尺寸静默之后还要问第二个
-问题，判据不看大小，看文件**自己声明的账**：
-
-1. `MPF` 入口表：entry 0 是主图，其后的每条 `(offset, size)` 必须真的落在文件里，且起始字节是 `FFD8`；
-2. `XMP Container:Directory`：主图之外各项（`GainMap` / `MotionPhoto`）的 `Length` 加起来，
-   必须 ≤ 主图 EOI 之后的实际字节数。
-
-这两份声明都写在**文件头部**，先于它们描述的数据落盘，所以小稿的典型形态就是「账先记下、钱还没到」：
+人像模式前置先落一个约 2.3~2.5 MB 的 12 MP 稿到**最终文件名**上，2~3 分钟后才覆盖成
+32 MP（4928×6560、14 MB）。这与「放宽 25MP」开关**无关**：关掉 25MP 后仍是同样两段
+（2.29 MB → 14.53 MB，`4928×6560`）。28 秒采样的实测曲线：
 
 ```
-FillLightCloud: IMG20261201215109.jpg is 2540364 B and not finished yet, holding the fill back
-FillLightBake: a picture the block points at is not in the file yet
+2405532  ← 快门后 0.3 s，12 MP 稿
+2405532 × 13
+2289763  ← 我们补光回写（重编码后略小）
+2289763 × 22
+（约 2 分钟后）
+14533554 ← 相机覆盖成 32 MP
 ```
 
-等到 32 MP 落盘后上传的就是完整文件，补光只做一次。最多等 `TRAILER_MS = 12 秒`；超时就按现状补
-（日志 `is still not finished after 12000 ms, filling what is there`），`watch()` 继续兜底。
+**12 MP 稿是自洽的完整图，不是「账记了钱没到」。** 把相机的小稿抓下来实测：
 
-`FillLightBake.complete()` 是这条判据的唯一实现，`mainEnd()/framesSane()` 与重写共用同一套解析。
-离线校验：`work/` 下 118 张真机成片全部通过（0 误判）；同一张文件截断成「只写完主图」「写到扫描中间」
-都会被拒。
+```
+draft_28.jpg  2431150 B  PASS  tail 173466 B, announces 173388
+```
 
-`FillLightBake.watch()` 仍在，守 25 秒处理「补完又被覆盖」的极端情况，但它不再是被依赖的主路径。
-它必须待在自己的线程上：最开始跑在补光线程里，第一张守 25 秒，把第二张的云端请求整整推迟 26 秒。
-现在 `omnicam-watch` 单线程独立跑监视，`omnicam-fill` 只管上传。
+3076×4096、自带 173 KB 增益图、`XMP Container:Directory` 里 `GainMap` 的 `Length` 与尾部
+正好对齐。它自己声明的一切都在文件里，所以任何「查文件是否写完整」的判据都会放行——包括
+`complete()`。而且 12 MP 是合法最终尺寸（关掉高像素时相机就只输出它），与 32 MP 的稿子
+只差 4 个像素宽，从内容上分不开。
+
+结论：**不能预判，只能守。** 现在的做法是补完立即登记，由 `omnicam-watch` 每 2 秒
+`stat` 一次、守 10 分钟；文件尺寸变了且稳定 1.2 秒，就按新的图再补一遍：
+
+```
+FillLightBake: IMG….jpg changed on disk (2289763 -> 14533554 B), the camera finished saving it, filling again
+FillLightBake: baked IMG….jpg 14152362 B in 1817 ms, peak gain 1.18
+```
+
+单张最多重补 3 次（草稿 → 32 MP → 可能的 HDR 合并后再一次）。监视在一个共享线程上轮询
+所有待守照片，所以连拍时每张都有自己的监视、互不阻塞，也不占补光线程。
+
+**第一次没写成也要登记。** 回写失败有三种：文件正被相机写（`grew from … to …`）、读到半张图
+（`not whole`）、上传帧和落盘帧对不上（`aligns` 不过）。前两种等下去就会好，所以 `bake()`
+即使 `apply()` 返回 -1 也把照片登记进监视列表，并把当前尺寸记为「已处理」——下一轮只在相机
+再写一次时才动手，不会反复读一张正在写的大文件。`apply()` 由监视调用而失败时同理。
+
+`complete()` 仍然保留，但它现在的作用是**不写半张图**：`apply()` 在写入前先问一次，
+若 MPF 指向的帧还不在文件里就跳过，等下一轮。离线校验过 `work/` 下 118 张真机成片全部
+通过（0 误判），而同一张截断成「只写完主图」「写到扫描中间」都会被拒。
 
 ### 只回贴光照的理由
 
@@ -424,13 +442,15 @@ FillLightBake: a picture the block points at is not in the file yet
 | **实况照片（MP4）完整** | ✅ box 链 `ftyp+moov(2轨)+free+mdat` 总和恰好等于尾部长度，零残字节；XMP 目录等式自洽 |
 | MPF 偏移平移 | ✅ `tools/mpf_check.py`：两帧/多帧全部 `FFD8` 起点、可解码、不越界 |
 | 哈苏超清 / 专业 / 理光 GR | ✅ 显式跳过，成片字节不动 |
-| `watch()` 二次补光 | ✅ 已真实触发（2.36 MB → 17.9 MB）；现在只作兜底 |
-| 中间稿被识别并等待 | ✅ 离线 118 张零误判、截断样本全拒；真机待验（见下） |
+| `watch()` 二次补光 | ✅ 已真实触发（2.36 MB 稿 → 17.9 MB 那次）；现在守 10 分钟，覆盖 2~3 分钟才落的大稿 |
+| 大稿早到时不白补 | ✅ 09:15:26 那张：补光直接落在 32 MP（6 段头 / 82828 B），一次云端、一次回写，5 分钟后文件仍是补光后的 14.1 MB |
+| 中间稿能否被预判 | ❌ 12 MP 稿自洽（`draft_28.jpg` PASS，尾部 173466 / 声明 173388），判据原理上无效 |
+| 大稿延迟 | ⚠️ 实测 2~3 分钟（关不关 25MP 都一样，`4928×6560`），但也观察到十几秒就落盘的情况，取决于后台队列 |
+| `complete()` 防半张图 | ✅ 离线 118 张零误判、截断样本全拒 |
 | 前置镜像 | ⚠️ 代码有自动判定，实测未触发 |
 
 ### 仍待办
 
-- `settled()` 的完整判定只做了离线验证，真机日志还没抓到 `holding the fill back` 那两行
-  （2026-12-02 早上设备离线），需要一次人像实拍确认「只补一次」；
+- 真机抓到一次「补完 → 2~3 分钟后大稿覆盖 → 自动重补」的完整日志（3.1.63 装好后那次大稿早到，没触发）；
 - `MIN_PEAK = 1.03` 的低增益跳过：云端与相机判断一致时不重编码，样本里没触发过；
-- 版本号 3.1.62 / 588，稳定包 zip 与 git 提交。
+- 版本号 3.1.63 / 589，稳定包 zip 与 git 提交。

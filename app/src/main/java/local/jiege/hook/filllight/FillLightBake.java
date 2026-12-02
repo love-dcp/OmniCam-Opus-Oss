@@ -42,9 +42,22 @@ final class FillLightBake {
     private static final float MIN_PEAK = 1.03f;
     /** JPEG quality for the rewritten photo: q95 measurably softens 32 MP detail, q97 does not. */
     private static final int QUALITY = 97;
-    /** How long the file is watched for the camera's own full size write. */
-    private static final long WATCH_MS = 25_000L;
-    private static final long WATCH_POLL_MS = 500L;
+    /**
+     * How long a filled photo is kept under watch for the camera's own full size write.
+     *
+     * <p>Ten minutes, because that write is not a few seconds away as it first looked. On the device
+     * a portrait still lands as a 12 MP draft within a second and the 32 MP one follows anywhere
+     * from two to three minutes later, while the photo queue drains in the background; the draft is
+     * a complete, self-consistent picture, so nothing about it says more is coming. A 25 s window
+     * caught it only when the queue happened to be empty.
+     */
+    private static final long WATCH_MS = 10 * 60 * 1000L;
+    /** A stat every two seconds is enough to notice a write that takes minutes. */
+    private static final long WATCH_POLL_MS = 2_000L;
+    /** A size has to hold still this long before it counts as the camera being done with it. */
+    private static final long WATCH_QUIET_MS = 1_200L;
+    /** Rewrites allowed per photo: the draft, the full one, and one for an hdr merge after it. */
+    private static final int WATCH_REPAIRS = 3;
     /** Below this the saved still and the uploaded frame are not the same picture. */
     private static final float MATCH = 0.90f;
 
@@ -68,19 +81,13 @@ final class FillLightBake {
                 return;
             }
             long written = apply(context, photo, sent, gain);
-            if (written <= 0) return;
-            // The camera saves a small copy first and the full 32 MP one a few seconds later, to the
-            // same name. Filling the small copy alone would be undone by the final write, so the
-            // photo is watched for a while and the lighting is put back if it changed underneath.
-            // The watch waits, so it gets its own thread: holding the fill thread here would push
-            // the next photo's upload back by the whole window.
-            watchers().execute(() -> {
-                try {
-                    watch(context, photo, sent, gain, written);
-                } catch (Throwable error) {
-                    Log.e(TAG, "watch failed for " + photo.getName(), error);
-                }
-            });
+            // The camera posts a 12 MP draft under the final name and writes the 32 MP picture over
+            // it minutes later. Filling the draft alone would be undone by that write, so the photo
+            // stays registered and the lighting is put back whenever the file changes underneath.
+            // It is registered even when nothing was written: that happens when this first try
+            // landed on a file the camera was still writing, and the watch is what waits for its
+            // next write instead of dropping the photo for good.
+            keepWatching(context, photo, sent, gain, written > 0 ? written : photo.length());
         } catch (Throwable error) {
             Log.e(TAG, "bake failed", error);
         }
@@ -95,6 +102,12 @@ final class FillLightBake {
             return -1;
         }
         if (!aligns(original, sent, gain)) return -1;
+        if (!complete(original)) {
+            // Half a picture: the frames the block points at are not in the file. Waiting a moment
+            // and reading again is the watch's job, so nothing is written now.
+            Log.i(TAG, photo.getName() + " is " + original.length + " B and not whole, not baking yet");
+            return -1;
+        }
         long start = System.currentTimeMillis();
         byte[] baked = render(original, gain);
         if (baked == null) {
@@ -122,52 +135,106 @@ final class FillLightBake {
         return baked.length;
     }
 
+    /** A filled photo the camera may still overwrite, and what to put back when it does. */
+    private static final class Watch {
+        final Context context;
+        final File photo;
+        final byte[] sent;
+        final Gain gain;
+        long written;
+        long deadline;
+        int repairs;
+
+        Watch(Context context, File photo, byte[] sent, Gain gain, long written) {
+            this.context = context;
+            this.photo = photo;
+            this.sent = sent;
+            this.gain = gain;
+            this.written = written;
+            this.deadline = System.currentTimeMillis() + WATCH_MS;
+        }
+    }
+
     /**
-     * Where watches run. One thread, so two photos taken a second apart do not decode and re-encode
-     * at the same time on a device already busy saving them; separate from the fill thread, so a
-     * watch never delays the next upload.
+     * Where watches live. One entry per filled photo, drained by a single thread: a photo taken a
+     * second after another still gets its own watch, and neither blocks an upload, because nothing
+     * here waits on a file - the loop only stats it every couple of seconds.
      */
-    private static synchronized java.util.concurrent.ExecutorService watchers() {
-        if (watcher == null) {
-            watcher = java.util.concurrent.Executors.newSingleThreadExecutor(runnable -> {
-                Thread thread = new Thread(runnable, "omnicam-watch");
-                thread.setDaemon(true);
-                return thread;
-            });
-        }
-        return watcher;
-    }
+    private static final java.util.List<Watch> watching = new java.util.ArrayList<>();
+    private static Thread keeper;
 
-    private static java.util.concurrent.ExecutorService watcher;
-
-    /** Re-applies the lighting when the camera writes the full picture over the copy that was filled. */
-    private static void watch(Context context, File photo, byte[] sent, Gain gain, long written)
-        throws java.io.IOException {
-        long deadline = System.currentTimeMillis() + WATCH_MS;
-        long expected = written;
-        int repairs = 0;
-        while (System.currentTimeMillis() < deadline && repairs < 2) {
-            sleep(WATCH_POLL_MS);
-            long size = photo.length();
-            if (size == expected || size < 1024 * 1024) continue;
-            if (!stable(photo, 700L)) continue;
-            size = photo.length();
-            if (size == expected) continue;
-            Log.i(TAG, photo.getName() + " changed on disk (" + expected + " -> " + size
-                + " B), the camera finished saving it, filling again");
-            long again = apply(context, photo, sent, gain);
-            if (again > 0) {
-                expected = again;
-                repairs++;
+    private static void keepWatching(Context context, File photo, byte[] sent, Gain gain,
+        long written) {
+        Watch watch = new Watch(context, photo, sent, gain, written);
+        synchronized (watching) {
+            watching.add(watch);
+            if (keeper == null) {
+                keeper = new Thread(FillLightBake::keepAll, "omnicam-watch");
+                keeper.setDaemon(true);
+                keeper.start();
             }
+            watching.notifyAll();
         }
     }
 
-    /** Whether the file's size has stopped moving. */
-    private static boolean stable(File photo, long quiet) {
-        long first = photo.length();
+    /** Stats every watched photo, and puts the lighting back into the ones that changed. */
+    private static void keepAll() {
+        while (true) {
+            Watch[] batch;
+            synchronized (watching) {
+                if (watching.isEmpty()) {
+                    try {
+                        watching.wait();
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    continue;
+                }
+                batch = watching.toArray(new Watch[0]);
+            }
+            long now = System.currentTimeMillis();
+            for (Watch watch : batch) {
+                if (now > watch.deadline) {
+                    synchronized (watching) {
+                        watching.remove(watch);
+                    }
+                    Log.i(TAG, "stopped watching " + watch.photo.getName() + ", "
+                        + watch.repairs + " rewrite(s) after the fill");
+                    continue;
+                }
+                long size = watch.photo.length();
+                if (size == watch.written || size < 1024 * 1024) continue;
+                if (!settled(watch.photo, size, WATCH_QUIET_MS)) continue;
+                if (watch.repairs >= WATCH_REPAIRS) continue;
+                size = watch.photo.length();
+                if (size == watch.written) continue;
+                Log.i(TAG, watch.photo.getName() + " changed on disk (" + watch.written + " -> "
+                    + size + " B), the camera finished saving it, filling again");
+                try {
+                    long again = apply(watch.context, watch.photo, watch.sent, watch.gain);
+                    if (again > 0) {
+                        watch.written = again;
+                        watch.repairs++;
+                    } else {
+                        // Nothing written, so the file was busy or not the picture we measured.
+                        // The size just seen counts as handled: the next attempt waits for the
+                        // camera to write again instead of hammering a file it is still saving.
+                        watch.written = watch.photo.length();
+                    }
+                } catch (Throwable error) {
+                    Log.e(TAG, "refill failed for " + watch.photo.getName(), error);
+                    watch.written = watch.photo.length();
+                }
+            }
+            sleep(WATCH_POLL_MS);
+        }
+    }
+
+    /** Whether the size found a moment ago still holds: writes here are minutes, not milliseconds. */
+    private static boolean settled(File photo, long size, long quiet) {
         sleep(quiet);
-        return photo.length() == first;
+        return photo.length() == size;
     }
 
     private static void sleep(long millis) {
