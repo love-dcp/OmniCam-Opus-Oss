@@ -45,13 +45,19 @@ final class FillLightBake {
     /**
      * How long a filled photo is kept under watch for the camera's own full size write.
      *
-     * <p>Ten minutes, because that write is not a few seconds away as it first looked. On the device
-     * a portrait still lands as a 12 MP draft within a second and the 32 MP one follows anywhere
-     * from two to three minutes later, while the photo queue drains in the background; the draft is
-     * a complete, self-consistent picture, so nothing about it says more is coming. A 25 s window
-     * caught it only when the queue happened to be empty.
+     * <p>This is not how long the fill takes. The photo is lit a few seconds after the shutter -
+     * a 5 to 9 s cloud round trip and a 2 s rewrite - and the watch only exists because the camera
+     * may put a second, larger copy over the same name afterwards: a portrait still lands as a
+     * 12 MP draft within a second and the 32 MP one follows anywhere from ten seconds to three
+     * minutes later while the photo queue drains. Until then the watched photo already has its
+     * lighting; all the watch does is stat it every couple of seconds and put the lighting back
+     * if the camera overwrote it.
+     *
+     * <p>Four minutes, against a worst case of three that three clean runs ever showed. It was ten
+     * earlier, which cost nothing to run but read as "the fill takes ten minutes", so it is now
+     * sized to the measurement rather than padded.
      */
-    private static final long WATCH_MS = 10 * 60 * 1000L;
+    private static final long WATCH_MS = 4 * 60 * 1000L;
     /** A stat every two seconds is enough to notice a write that takes minutes. */
     private static final long WATCH_POLL_MS = 2_000L;
     /** A size has to hold still this long before it counts as the camera being done with it. */
@@ -82,8 +88,10 @@ final class FillLightBake {
             }
             long written = apply(context, photo, sent, gain);
             // The camera posts a 12 MP draft under the final name and writes the 32 MP picture over
-            // it minutes later. Filling the draft alone would be undone by that write, so the photo
-            // stays registered and the lighting is put back whenever the file changes underneath.
+            // it seconds to minutes later. Filling the draft alone would be undone by that write,
+            // so the photo stays registered and the lighting is put back whenever the file changes
+            // underneath. None of this delays the lighting: it is already in the photo when the
+            // watch is registered.
             // It is registered even when nothing was written: that happens when this first try
             // landed on a file the camera was still writing, and the watch is what waits for its
             // next write instead of dropping the photo for good.

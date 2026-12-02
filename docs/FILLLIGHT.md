@@ -11,7 +11,7 @@
 | `hook/filllight/FillLightFaces.java` | 决策层：读 `FaceView.l` 当前人脸数组，显示预览「人脸补光」胶囊，回答「6 秒内见过人脸吗」 |
 | `hook/filllight/FillLightSave.java` | **触发器**：挂在 `in.k.a(CameraPicture)`，按模式白名单 + 帧类型 + 人脸，确定这次快门对应哪个文件 |
 | `hook/filllight/FillLightCloud.java` | 云端通道：AIUnit 上传 → 等插件回传补光图；单线程串行，`settled()` 等尺寸稳定 |
-| `hook/filllight/FillLightBake.java` | 回写：把答案当光照测量，乘回原图，保住元数据与主图后面的帧；补完守 10 分钟，相机覆盖大稿后自动重补 |
+| `hook/filllight/FillLightBake.java` | 回写：把答案当光照测量，乘回原图，保住元数据与主图后面的帧；快门后约 9 秒出片，随后后台守 4 分钟，相机覆盖大稿后自动重补 |
 | `hook/filllight/FillLightEngine.java` | 本地补光：YCbCr 皮肤色定位 → 径向柔光提亮（增益上限 2.0） |
 | `ModuleSettings` | `ai_fill_light`（默认开）、`ai_fill_light_strength`（0-100，默认 60） |
 | `InteractionScreen.kt` | 设置项「AI 人像补光」 |
@@ -362,12 +362,17 @@ draft_28.jpg  2431150 B  PASS  tail 173466 B, announces 173388
 只差 4 个像素宽，从内容上分不开。
 
 结论：**不能预判，只能守。** 现在的做法是补完立即登记，由 `omnicam-watch` 每 2 秒
-`stat` 一次、守 10 分钟；文件尺寸变了且稳定 1.2 秒，就按新的图再补一遍：
+`stat` 一次、守 4 分钟；文件尺寸变了且稳定 1.2 秒，就按新的图再补一遍：
 
 ```
 FillLightBake: IMG….jpg changed on disk (2289763 -> 14533554 B), the camera finished saving it, filling again
 FillLightBake: baked IMG….jpg 14152362 B in 1817 ms, peak gain 1.18
 ```
+
+**这 4 分钟不是等出片。** 快门 0.3 秒落稿 → 云端 5~9 秒 → 回写 1.7 秒，照片在相册里 **7~11 秒**
+就已经是补光版了（3.1.64 的连拍：10:42:59 快门，10:43:08 第一张 baked）。守的是相机稍后
+可能把 32 MP 盖上来这件事，期间相册里一直是补光状态。窗口定 4 分钟是因为实测最坏 2~3 分钟
+（3.1.65 前是 10 分钟，本身不慢，但容易被读成"补光要等 10 分钟"，所以按实测收紧）。
 
 单张最多重补 3 次（草稿 → 32 MP → 可能的 HDR 合并后再一次）。监视在一个共享线程上轮询
 所有待守照片，所以连拍时每张都有自己的监视、互不阻塞，也不占补光线程。
@@ -471,7 +476,7 @@ FillLightBake: baked IMG….jpg 14152362 B in 1817 ms, peak gain 1.18
 | MPF 偏移平移 | ✅ `tools/mpf_check.py`：两帧/多帧全部 `FFD8` 起点、可解码、不越界 |
 | 哈苏超清 / 专业 / 理光 GR | ✅ 显式跳过，成片字节不动 |
 | `watch()` 二次补光 | ✅ 连拍 5 张全程验证：前两张补小稿 → 被 32 MP 覆盖 → 各重补一次（`1 rewrite(s)`）；后三张直接吃 32 MP（`0 rewrite(s)`） |
-| 10 分钟守视生命周期 | ✅ 5 张全部按登记时间 +10 分钟准时 `stopped watching`，不早不晚 |
+| 4 分钟守视生命周期 | ✅ 3.1.64 的 5 张按登记时间 +10 分钟准时退出（当时窗口是 10 分钟）；3.1.65 收紧到 4 分钟，逻辑未变 |
 | 连拍不串答案 | ✅ 5 张 5~8 秒串行，5 个独立 `requestId`，亮度/结构均一致 |
 | 大稿早到时不白补 | ✅ 09:15:26 / 10:29:23 两张：补光直接落在 32 MP（6 段头），一次云端、一次回写，之后文件不再变 |
 | 中间稿能否被预判 | ❌ 12 MP 稿自洽（`draft_28.jpg` PASS，尾部 173466 / 声明 173388），判据原理上无效 |
