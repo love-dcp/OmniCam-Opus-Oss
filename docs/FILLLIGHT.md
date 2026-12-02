@@ -13,11 +13,24 @@
 | `hook/filllight/FillLightCloud.java` | 云端通道：AIUnit 上传 → 等插件回传补光图；单线程串行，`settled()` 等尺寸稳定 |
 | `hook/filllight/FillLightBake.java` | 回写：把答案当光照测量，乘回原图，保住元数据与主图后面的帧；快门后约 9 秒出片，随后后台守 4 分钟，相机覆盖大稿后自动重补 |
 | `hook/filllight/FillLightEngine.java` | 本地补光：YCbCr 皮肤色定位 → 径向柔光提亮（增益上限 2.0） |
-| `ModuleSettings` | `ai_fill_light`（默认开）、`ai_fill_light_strength`（0-100，默认 60） |
-| `InteractionScreen.kt` | 设置项「AI 人像补光」 |
+| `ModuleSettings` | `ai_fill_light`（默认开）、`ai_fill_light_strength`（0-100，默认 60）、`ai_fill_light_scene`（默认关） |
+| `InteractionScreen.kt` | 设置项「AI 人像补光」「AI 环境补光」 |
 
-总开关：设置项开 **且** `persist.omnicam.fillcloud != 0`（关掉它 = 不走云端，只留本地兜底）。
+总开关：**任意一个**设置项开 **且** `persist.omnicam.fillcloud != 0`（关掉 prop = 不走云端，只留本地兜底）。
 `persist.omnicam.filldebug=1` 会把上传帧/答案/原图留到 `/sdcard/DCIM/omnicam_fill/`。
+
+### 人像补光与环境补光是两个开关
+
+`ai_fill_light`（默认开）只管"画面里有过脸"的照片；`ai_fill_light_scene`（默认关）让**没有人脸**的
+照片也走同一条云端链。闸门在 `FillLightSave.consider()`：
+
+```java
+if (!FillLightFaces.faceRecently() && !Settings.get(AI_FILL_LIGHT_SCENE)) return;
+```
+
+两个开关互相独立：只开环境补光、关掉人像补光，风景照和有人脸的照片都会补；反过来只补有人脸的。
+环境补光默认关，因为每张照片都要上传（约 430 KB）并等 5~9 秒，而相机的自动测光已经把正常曝光的
+场景处理好了；`MIN_PEAK = 1.03` 会在云端认为"没什么可改"时直接跳过重编码。
 
 ## 人脸探测（已修，真机验证通过）
 

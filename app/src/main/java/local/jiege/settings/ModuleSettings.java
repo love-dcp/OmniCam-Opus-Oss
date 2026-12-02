@@ -173,6 +173,12 @@ public final class ModuleSettings {
     public static final String AI_FILL_LIGHT = "ai_fill_light";
     /** AI 人像补光强度, 0-100 percent (integer). */
     public static final String AI_FILL_LIGHT_STRENGTH = "ai_fill_light_strength";
+    /**
+     * AI 环境补光: also fill stills with no face in view. Off by default, because every such photo
+     * becomes a cloud round trip (a few seconds and roughly half a megabyte each) and the camera's
+     * own metering already handles a scene that is exposed correctly.
+     */
+    public static final String AI_FILL_LIGHT_SCENE = "ai_fill_light_scene";
 
     /** Watermark: the XPAN watermark applies only in XPAN mode (saved aside and cleared in other modes). */
     public static final String XPAN_WATERMARK_ISOLATION = "xpan_watermark_isolation";
@@ -308,6 +314,9 @@ public final class ModuleSettings {
             case AI_COMPOSITION_CLOUD:
             case AI_FILL_LIGHT:
                 return true;
+            case AI_FILL_LIGHT_SCENE:
+                // Off unless asked for: it uploads every still, not just the ones with a face.
+                return false;
             case PHOTO_IZOOM:
                 // X9 Ultra only: on PKJ110 the readout never moved and the session channel now
                 // crashes every shutter press.
