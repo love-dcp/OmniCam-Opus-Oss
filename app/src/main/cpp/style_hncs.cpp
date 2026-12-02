@@ -311,10 +311,17 @@ public:
         renderPlan(plan, {scene[0] * scale, scene[1] * scale, scene[2] * scale}, false, out);
     }
 
+    // The direct HLG rendition (scene light / kHncsHdrPeak, no downstream compensation) was
+    // tuned for the X9U master chain, whose HDRTransform lifts it to the target. The X10
+    // chain this module's device runs does not: captures came out ~1.4 EV dark with crushed
+    // shadows (2026-12-02, five-look same-scene test -- only hncs was dark, every style on
+    // the shared invertOutput path was right). The preview bake never takes this branch and
+    // matches what the user sees, so capture renders display-linear and lets invertOutput
+    // compensate, exactly like the other styles.
     bool renderHdr(const Vec3 &pp, float out[3]) const override {
-        Vec3 scene = xform(ppToP3Scene, pp);
-        renderPlan(plan, {scene[0] * scale, scene[1] * scale, scene[2] * scale}, true, out);
-        return true;
+        (void)pp;
+        (void)out;
+        return false;
     }
 };
 
