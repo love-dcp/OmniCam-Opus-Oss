@@ -130,6 +130,15 @@ sh /data/adb/modules/ricoh_pop_x9u/apply-now.sh   # 停相机、重绑、校验�
 - **但效果为零**：开/关两种状态下 `SurfaceControl.setExtendedRangeBrightness` 的 `desiredRatio` 都是 5.0，`currentBufferRatio` 爬升曲线一致。`HdrTransformPreview.tolerance` 置 `-INF` 让变换逐帧跑确实改变了缓冲区内容（截图直方图整体下移，mean 91→55），但面板实际输出没变，肉眼看不出差别。
 - 结论：这个版本上 EDR 比例不取决于 `setEdrFlags` 的 type 位（或两条策略在同一条件下给出同一个 5.0），**开关在本机是空转的**，保留但默认关。
 
+**3.1.74 追查：亮度到底是谁算的（反汇编结论）**
+
+- `setExtendedRangeBrightness(currentBufferRatio, desiredRatio)` 的值由相机 app 自己算：`mn.f0`（"PreviewHDRControl"）→ 目标值来自 `mn.f0.d()` → `BaseMode.V9()`（照片）/ `qm.r0.V9()`（视频，`u2` 时）→ `CameraConfig.i(1.0f, "com.oplus.camera.preview.hdr(.video).brightness.ratio")`。
+- 厂商配置 `oplus_camera_config` 里这两个值**写死为 5**。X8U 的 `oplus_camera_config` 是加密的，模块的 post-fs-data 对 PKJ110 只绑 `camera_unit_config` / `camera_unit_feature_config.protobuf` / `oplus_camera_algo_switch_config`，**不绑 oplus_camera_config**，所以改配置文件这条路不通，只能走 Java 钩子。
+- **flags 的 type 位完全不参与这条计算**——这就是 flags 转换永远不改变亮度的原因。之前的设计假设（策略由 flags 选出并决定比例）在 7.006.352 上不成立。
+- 修法（3.1.74）：`ViewfinderHdr` 里追加 hook `BaseMode.V9()` 与 `qm.r0.V9()`，返回值低于 8 时抬到 8。注意两个实现都要钩（`invoke-virtual` 按对象分派，只钩基类拦不到子类覆写）；且必须用 `Symbols.get().loader().loadClass()` 加载，`Class.forName` 走模块 classloader 会 `ClassNotFoundException`。
+- 实测：`desiredRatio` 从 5.0 变 **8.0**，请求层生效；但面板输出肉眼仍看不出变化（可能被系统 EDR 策略或当前亮度状态封顶，也可能场景里没有超过 SDR 白的高光）。开关保持默认关。
+- 教训：Hook 相机 app 的类一律用 `Symbols.get().loader()`；`hookAllMethods` 返回 `Set<Unhook>`，取计数要 `.size()`。
+
 **重要教训：模块偏好文件的真实位置与 root 编辑陷阱**
 
 - 模块设置不在 `/data/data/local.jiege.camera/shared_prefs/`，ColorOS/LSPosed 把它重定向到 `/data/misc/apexdata/5948a477-a1d3-4b8c-9e9e-1604a9e4e79a/prefs/local.jiege.camera/module_settings.xml`。

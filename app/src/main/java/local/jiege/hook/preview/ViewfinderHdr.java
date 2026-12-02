@@ -21,6 +21,7 @@ public final class ViewfinderHdr {
     private static final int TYPE_MASK = 0xFFFF0000;
     private static final int TYPE_HDR_EDR = 8 << 16;
     private static final int TYPE_HDR_IMAGE = 1 << 16;
+    private static final float DESIRED_RATIO = 8f;
     private static final java.util.concurrent.atomic.AtomicInteger seen =
             new java.util.concurrent.atomic.AtomicInteger();
 
@@ -49,6 +50,25 @@ public final class ViewfinderHdr {
                     if ((flags & TYPE_MASK) == TYPE_HDR_EDR) param.args[2] = (flags & ~TYPE_MASK) | TYPE_HDR_IMAGE;
                 }
             });
+            // The brightness the viewfinder asks for never reads the layer flags: the mode itself
+            // reports it from BaseMode.V9() / qm.r0.V9(), which parse
+            // com.oplus.camera.preview.hdr(.video).brightness.ratio out of the vendor config
+            // ("5" on 7.006.352, and the PKJ110 copy of that file is encrypted so it cannot be
+            // rebound). Raise the answer instead; 8 stays under the panel's HBM headroom.
+            XC_MethodHook raiseRatio = new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    float ratio = (Float) param.getResult();
+                    if (ratio < DESIRED_RATIO) param.setResult(DESIRED_RATIO);
+                }
+            };
+            for (String holder : new String[] {"com.oplus.camera.module.BaseMode", "qm.r0"}) {
+                try {
+                    int count = XposedBridge.hookAllMethods(Symbols.get().loader().loadClass(holder), "V9", raiseRatio).size();
+                    Log.i("ViewfinderHdr", "raise " + holder + ".V9 hooked=" + count);
+                } catch (Throwable error) {
+                    Log.i("ViewfinderHdr", "raise " + holder + ".V9 absent: " + error.getClass().getSimpleName());
+                }
+            }
         });
         Log.i("ViewfinderHdr", "HDR preview hook installed");
     }
