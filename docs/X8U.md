@@ -101,6 +101,7 @@ sh /data/adb/modules/ricoh_pop_x9u/apply-now.sh   # 停相机、重绑、校验�
 | 移轴模式 | **不提供** | 需要 `camera_unit_config` / feature protobuf 的 `tilt_shift_mode` 行与决策节点，X8U 那套配置来自 Muse（不含移轴） |
 | 专业视频 OpenGate | 可用 | `OpenGateX8u`：`q9.g.p()` 恒答真让入口进配置，`getSupportedList` 在分辨率行末尾补 `video_size_open_gate`；实测 3072x4096，与 Log 可共存 |
 | 专业视频 Log LUT | 可用（含直出烧录） | `LogLut` / `LogLutDirect`（r580 版）：LUT 药丸、面板、自定义 cube 导入都在；直出开 → LUT 合进成片，直出关 → 平灰 Log，4K 与片门全开都一样。见下节 |
+| 相册编辑片门全开视频 | 可用 | `VideoEditorOver4k`：摘掉相册「长边 > 3840 不给编辑」那道门，导出再按片段原尺寸 3072×4096 出片。相册 17.24.84 实机通过，见 `docs/VIDEO_EDITOR_OVER4K.md` |
 | 快门声强制流 | 降级 | `audio_policy_volumes.xml` 按 PMA110 原件生成，X8U 用原厂响度 |
 | AI 灵感构图 | 可用（要先开三道门） | 相机 7.006.352 的授权表里没有 `ai_composition` 这一行，模块不加载、入口不出现；`AiComposition.installGates` 补上后照片模式立即进入构图引导，云端建议已实机出框。见下节 |
 | 快启键、快捷 EV 尺、水印、相册 | 可用 | 纯 Java/Kotlin 与云端能力 |

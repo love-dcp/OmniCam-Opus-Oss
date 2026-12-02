@@ -23,6 +23,7 @@ import local.jiege.hook.gallery.GalleryCameraMoreGroup;
 import local.jiege.hook.gallery.GalleryMoreSeries;
 import local.jiege.hook.watermark.FilmFrame;
 import local.jiege.hook.gallery.GallerySortSize;
+import local.jiege.hook.gallery.VideoEditorOver4k;
 import local.jiege.hook.gallery.VideoOliveDuration;
 import local.jiege.hook.gallery.WatermarkSeriesUnlock;
 import local.jiege.hook.preview.ProFocusPeaking;
@@ -113,6 +114,7 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
             Symbols.install("gallery", classLoader, param.appInfo.sourceDir, param.appInfo.dataDir);
             AddressNavigation.installGallery(classLoader);
             VideoOliveDuration.installGallery();
+            VideoEditorOver4k.installGallery(classLoader);
             if (!UnmountedGuard.filesMounted()) {
                 UnmountedGuard.installGallery();
                 return;

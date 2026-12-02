@@ -6,6 +6,14 @@
   - 2026-11-29 曾为清除临时 bind 挂载直接 `adb reboot`，违反下面第 5 条；事后 root 侥幸还在，但这个动作本身不允许再出现。
   - 清挂载的替代做法：`am force-stop com.oplus.camera` + `killall cameraserver` 后 `umount -l`；若 `umount` 报 `Operation not permitted`（命名空间不同），**停下来问用户**，不要自行重启。
 
+## 协作约定
+
+- **Muse 版代码在 `E:\OmniCam-Muse-main`**（`/e/OmniCam-Muse-main`）。要查「Muse 版修过什么」直接去那里，
+  不要拿本仓库 `work/muse_r580/` 那几个拷贝当全貌 —— 那只是当年搬过来的片段。Muse 的 `docs/` 里通常
+  已经有完整实验记录，移植前先读，比重新实验快得多。
+- 移植前先确认符号：本仓库 `assets/symbols.json` 常常已经带着 Muse 那批符号（r580 移植时整段搬过），
+  只缺 Java 与入口调用。用 `grep` 找符号时注意别被超时打断后当成「不存在」。
+
 ## 设备：OPPO Find X8 Ultra（PKJ110）
 
 - **这台机器用的是临时 root（temporary root），绝对不能硬重启。**
