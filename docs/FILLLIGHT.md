@@ -32,6 +32,25 @@ if (!FillLightFaces.faceRecently() && !Settings.get(AI_FILL_LIGHT_SCENE)) return
 环境补光默认关，因为每张照片都要上传（约 430 KB）并等 5~9 秒，而相机的自动测光已经把正常曝光的
 场景处理好了；`MIN_PEAK = 1.03` 会在云端认为"没什么可改"时直接跳过重编码。
 
+#### 云端不接受没有人的画面（实测，3.1.66）
+
+打开环境补光拍一张照片模式的无脸场景（`IMG20261202142151.jpg`，红牛罐 + 桌面），插件回的是：
+
+```
+AIUnit-Plugin-FillLightEngine: FILLLIGHT decryptData:
+  {"code":3000607,"message":"无人物主体","reqId":"17961925167660a81685302039426678"}
+FillLightCloud: no imgUrl in the answer
+FillLightCloud: fill for IMG…142151.jpg took 22726 ms, no answer
+```
+
+**`cloud_fill_light` 只做人物补光**，没有人物主体就回 `3000607`、不下发图片。所以原来那道
+人脸门控不是产品上的保守选择，是服务端的硬限制 —— 环境补光接云端没有意义，只会白传 647 KB、
+白等 22 秒（`WAIT_MS = 20_000` 加上首帧往返；插件把错误吞了，`process()` 回的是 `kErrorNone`，
+相机侧读不到这个 code，只能靠超时兜底）。
+
+要真正的环境补光，只能走本地：`FillLightBake` 已经在 32 MP 全图上做解码/逐像素/重编码
+（实测 1340 ms），把"增益"从云端答案换成自己算的阴影提升曲线即可，不需要网络。
+
 ## 人脸探测（已修，真机验证通过）
 
 早先挂在 `FaceView.h(Face)`，该方法在整个 APK 里**没有调用者**，所以 hook 装上了但永不触发、胶囊不显示。
