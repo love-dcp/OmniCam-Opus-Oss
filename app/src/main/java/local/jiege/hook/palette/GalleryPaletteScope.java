@@ -328,8 +328,16 @@ final class GalleryPaletteScope {
             masterPhoto = masterCapture(mode);
             SoftLight.galleryPhoto(activity, uri, masterPhoto);
             boolean palette = info == null || paletteSemantics(info) || masterPhoto;
+            if (!srcImagePresent) {
+                // Without src.image there is nothing for the takeover to fix, and the SDK
+                // pipeline's own path black-screens huge captures (56MP at 原尺寸: the
+                // editor churns its texture pool every filter switch until the GL context
+                // dies). Hand the session to the editor's own render engine — the path
+                // stock uses, proven stable by the module-off control test.
+                palette = false;
+            }
             paletteMode = palette;
-            capturedFilter = capturedFilterId(info);
+            capturedFilter = palette ? capturedFilterId(info) : null;
             readMainShape(uri);
             Log.i(TAG, "editing " + uri + ": " + (palette ? "palette" : "filter") + " mode"
                 + (srcImagePresent ? ", src " + srcShapeW + "x" + srcShapeH + " exif=" + srcExifDegrees : ", no src.image")
@@ -342,7 +350,8 @@ final class GalleryPaletteScope {
                     writer.write(android.text.format.DateFormat.format("HH:mm:ss.SSS", System.currentTimeMillis())
                         + " editing " + uri + ": src=" + (srcImagePresent ? srcShapeW + "x" + srcShapeH : "none")
                         + " exif=" + srcExifDegrees + " len=" + srcImageLength
-                        + " mainPortrait=" + mainPortrait + " master=" + masterPhoto + "\n");
+                        + " mainPortrait=" + mainPortrait + " master=" + masterPhoto
+                        + " engine=" + (palette ? "sdk-pipeline" : "editor") + "\n");
                     writer.close();
                 }
             } catch (Throwable ignored) {

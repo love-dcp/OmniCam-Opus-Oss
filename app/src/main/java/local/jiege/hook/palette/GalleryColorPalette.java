@@ -98,8 +98,14 @@ public final class GalleryColorPalette {
         heldOutputTexture = null;
         heldSource = null;
         heldShaped = null;
+        heldShapedAlt = null;
+        shapedFlip = false;
         lastSrcIn = null;
         lastSrcOut = null;
+        lastOutputGeometry = null;
+        lastWriteDecision = null;
+        lastInputDecision = null;
+        lastRestyleDiag = null;
         SRC_LOGGED.set(false);
         SRC_FAILED.set(false);
         SWAP_LOGGED.set(false);
@@ -197,9 +203,29 @@ public final class GalleryColorPalette {
                                 } catch (Throwable ignored) {
                                     // cache warm-up is best-effort
                                 }
+                                if (!"provided-null".equals(lastInputDecision)) {
+                                    lastInputDecision = "provided-null";
+                                    trace("input swap: provided==null, left alone "
+                                        + input.getWidth() + "x" + input.getHeight());
+                                }
                                 return;
                             }
+                            // warm the cache for the original-entry layer regardless
                             android.graphics.Bitmap main = GalleryPaletteScope.capturedMainDecode(input);
+                            if (!GalleryPaletteScope.srcImagePresent) {
+                                // No src.image: the provided input IS the finished photo (the
+                                // gallery's own template). Swapping it for our decode would only
+                                // change the aspect the pipeline renders at (the template is 3:4
+                                // for a 2:3 photo), forcing a letterboxed write-back on every
+                                // filter switch - on 61-megapixel captures that churn (50 MB per
+                                // switch, doubled uploads) freezes the editor. Leave it alone.
+                                if (!"no-src".equals(lastInputDecision)) {
+                                    lastInputDecision = "no-src";
+                                    trace("input swap: no src.image, left alone "
+                                        + input.getWidth() + "x" + input.getHeight());
+                                }
+                                return;
+                            }
                             if (main == null || main == input) return;
                             if (SWAP_LOGGED.compareAndSet(false, true)) {
                                 Log.i(TAG, "palette input swapped: src " + input.getWidth() + "x" + input.getHeight()
@@ -330,6 +356,26 @@ public final class GalleryColorPalette {
                     @Override protected Object replaceHookedMethod(MethodHookParam param) {
                         android.graphics.Bitmap input = (android.graphics.Bitmap) param.args[1];
                         if (input == null) return null;  // the caller turns this into failProcess
+                        // Photos without a src.image block have no broken capture-side meta for
+                        // the native stage to trip on - the stock BasicTone stage works and,
+                        // critically, renders into its reusable output buffer. Our pass-through
+                        // (a fresh input.copy() per run) makes every filter switch hand the
+                        // pipeline a brand-new bitmap, and each becomes a fresh GPU upload the
+                        // native side never frees - on 50MP+ captures that leaks hundreds of MB
+                        // of GPU memory per switch until the editor black-screens. Stock handles
+                        // these sessions; only the sideways-src takeover stays replaced.
+                        if (!GalleryPaletteScope.srcImagePresent) {
+                            if (!"tone-stock".equals(lastRestyleDiag)) {
+                                lastRestyleDiag = "tone-stock";
+                                trace("basic tone: no src.image, stock stage runs");
+                            }
+                            try {
+                                return XposedBridge.invokeOriginalMethod(
+                                    param.method, param.thisObject, param.args);
+                            } catch (Throwable error) {
+                                return null;  // the caller turns this into failProcess
+                            }
+                        }
                         int[] panel = panelValues(sdkLoader, param.thisObject);
                         android.graphics.Bitmap restyled = panel == null ? null : toneSaturation(input, panel[0], panel[1]);
                         if (restyled == null && panel != null && (panel[0] != 0 || panel[1] != 0)) {
@@ -645,7 +691,12 @@ public final class GalleryColorPalette {
     /** The letterboxed copy of heldSource in the editor texture's shape (palette output guard). */
     private static android.graphics.Bitmap heldSource;
     private static android.graphics.Bitmap heldShaped;
+    /** The alternate letterbox buffer: two slots alternate so a write never recycles a bitmap a render may still read. */
+    private static android.graphics.Bitmap heldShapedAlt;
+    private static boolean shapedFlip;
     private static String lastOutputGeometry;
+    private static String lastWriteDecision;
+    private static String lastInputDecision;
 
     private static final java.util.concurrent.atomic.AtomicBoolean OUT_LOGGED =
         new java.util.concurrent.atomic.AtomicBoolean();
@@ -685,6 +736,7 @@ public final class GalleryColorPalette {
                         android.graphics.Bitmap result = (android.graphics.Bitmap) param.args[1];
                         Object outputTexture = param.args[2];
                         if (result == null || result.isRecycled() || outputTexture == null) return;
+                        if (!GalleryPaletteScope.srcImagePresent) return;  // no src.image: the stock write path is already correct
                         try {
                             int bw = result.getWidth(), bh = result.getHeight();
                             int tw = XposedHelpers.getIntField(outputTexture, "l");
@@ -711,6 +763,13 @@ public final class GalleryColorPalette {
                                     param.thisObject, new Object[] { accessor, shaped, outputTexture });
                             }
                             param.setResult(null);  // both writes done (or attempted) above
+                            String decision = (rerouted ? "reroute+" : "")
+                                + (shaped != null ? "letterbox " : "stock ") + bw + "x" + bh
+                                + " into " + tw + "x" + th;
+                            if (!decision.equals(lastWriteDecision)) {
+                                lastWriteDecision = decision;
+                                trace("write " + decision);
+                            }
                             if (OUT_LOGGED.compareAndSet(false, true)) {
                                 Log.i(TAG, "palette output " + (rerouted ? "re-routed to an upright texture and letterboxed "
                                     : "letterboxed ") + bw + "x" + bh
@@ -741,6 +800,24 @@ public final class GalleryColorPalette {
             android.graphics.Bitmap result) {
         try {
             int w = result.getWidth(), h = result.getHeight();
+            // staleness first: the editor re-seeding the output map (GL context loss makes it
+            // rebuild its pool) means the held texture is dead — writing into it every frame
+            // would render nothing (a black photo forever). Drop it and rebuild below.
+            if (heldOutputTexture != null) {
+                Object current = XposedHelpers.callMethod(accessor, "getArg",
+                    "global_key_output_source_map", "");
+                if (current instanceof Object[] && ((Object[]) current).length > 0
+                        && ((Object[]) current)[0] != heldOutputTexture) {
+                    try {
+                        XposedHelpers.callMethod(accessor, "reuse", heldOutputTexture);
+                    } catch (Throwable ignored) {
+                        // pool recycling is best-effort
+                    }
+                    heldOutputTexture = null;
+                    Log.i(TAG, "palette output texture re-seeded by the editor, rebuilt");
+                    trace("output texture re-seeded by the editor, rebuilt");
+                }
+            }
             if (heldOutputTexture != null) {
                 int hw = XposedHelpers.getIntField(heldOutputTexture, "l");
                 int hh = XposedHelpers.getIntField(heldOutputTexture, "k");
@@ -759,6 +836,7 @@ public final class GalleryColorPalette {
                     w, h, android.graphics.Bitmap.Config.ARGB_8888);
                 heldOutputTexture = XposedHelpers.callMethod(accessor, "toTexture", seed, false);
                 if (heldOutputTexture == null) return false;
+                trace("output texture created " + w + "x" + h);
             }
             Object current = XposedHelpers.callMethod(accessor, "getArg",
                 "global_key_output_source_map", "");
@@ -784,8 +862,10 @@ public final class GalleryColorPalette {
     /**
      * The result drawn centered into a tw x th bitmap at a uniform scale, black bands filling the
      * rest. The editor's canvas fits the output texture uniformly, so content drawn at its own
-     * aspect inside the texture displays at the correct shape. Cached per source bitmap: the
-     * panel re-renders every slider frame off one cached input, and each copy is ~50 MB.
+     * aspect inside the texture displays at the correct shape. Two buffers alternate: each filter
+     * switch renders a new result bitmap, and allocating a ~50 MB target per switch churned the
+     * heap hard enough to stall the editor on 61-megapixel captures. The alternate buffer keeps
+     * the previous write intact while a render in flight may still read it.
      */
     private static android.graphics.Bitmap letterbox(android.graphics.Bitmap source, int tw, int th) {
         if (source == heldSource && heldShaped != null && !heldShaped.isRecycled()
@@ -799,17 +879,25 @@ public final class GalleryColorPalette {
                     && config != android.graphics.Bitmap.Config.RGBA_1010102) {
                 config = android.graphics.Bitmap.Config.ARGB_8888;
             }
-            android.graphics.Bitmap out = android.graphics.Bitmap.createBitmap(
-                tw, th, config, true, source.getColorSpace());
+            android.graphics.Bitmap out = shapedFlip ? heldShapedAlt : heldShaped;
+            shapedFlip = !shapedFlip;
+            if (out == null || out.isRecycled() || out.getWidth() != tw || out.getHeight() != th
+                    || out.getConfig() != config) {
+                if (out != null && out != heldShaped && out != heldShapedAlt) out.recycle();
+                out = android.graphics.Bitmap.createBitmap(tw, th, config, true, source.getColorSpace());
+                trace("letterbox buffer allocated " + tw + "x" + th + " for source "
+                    + source.getWidth() + "x" + source.getHeight());
+            }
             android.graphics.Canvas canvas = new android.graphics.Canvas(out);
             canvas.drawColor(android.graphics.Color.BLACK);
             float scale = Math.min(tw / (float) source.getWidth(), th / (float) source.getHeight());
             float dw = source.getWidth() * scale, dh = source.getHeight() * scale;
             android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG);
             canvas.drawBitmap(source, (tw - dw) / 2f, (th - dh) / 2f, paint);
-            if (heldShaped != null && heldShaped != out) heldShaped.recycle();
-            heldSource = source;
+            // the written buffer becomes the current one; the other slot keeps the last write
+            heldShapedAlt = heldShaped;
             heldShaped = out;
+            heldSource = source;
             return out;
         } catch (Throwable error) {
             return null;
@@ -835,6 +923,13 @@ public final class GalleryColorPalette {
                 "com.oplus.tbluniformeditor.plugins.colorpalette.BitmapColorPaletteManager", galleryLoader,
                 "passThroughToOutput", accessorType, textureType, textureType, new XC_MethodHook() {
                     @Override protected void beforeHookedMethod(MethodHookParam param) {
+                        // Only the sideways-src takeover (src.image present) needs a hand-made
+                        // 标准 render. Fresh captures without a src.image block have an upright
+                        // input texture, and injecting a differently-shaped decoded bitmap into
+                        // the texture write breaks the editor's geometry contract - it then
+                        // re-seeds its output pool (a 5460x7280 texture on 50MP captures) and
+                        // the reroute/letterbox loop leaks GPU memory to a black screen.
+                        if (!GalleryPaletteScope.srcImagePresent) return;
                         android.graphics.Bitmap main = GalleryPaletteScope.cachedMain();
                         if (main == null || main.isRecycled()) {
                             // Editor-saved photos carry no src.image, so the input swap never
@@ -891,6 +986,7 @@ public final class GalleryColorPalette {
                 "com.oplus.tbluniformeditor.plugins.colorpalette.ColorPaletteAlgoImpl", galleryLoader,
                 "getOutputInfo", accessorType, new XC_MethodHook() {
                     @Override protected void afterHookedMethod(MethodHookParam param) {
+                        if (!GalleryPaletteScope.srcImagePresent) return;  // no src.image: stock geometry is already correct
                         if (!Boolean.TRUE.equals(param.getResult())) return;
                         Object accessor = param.args[0];
                         String before = describeOutputGeometry(accessor);
@@ -952,5 +1048,6 @@ public final class GalleryColorPalette {
         if (state.equals(lastOutputGeometry)) return;
         lastOutputGeometry = state;
         Log.i(TAG, "palette output geometry " + state);
+        trace("geometry " + state);
     }
 }
