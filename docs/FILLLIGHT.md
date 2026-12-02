@@ -13,28 +13,16 @@
 | `hook/filllight/FillLightCloud.java` | 云端通道：AIUnit 上传 → 等插件回传补光图；单线程串行，`settled()` 等尺寸稳定 |
 | `hook/filllight/FillLightBake.java` | 回写：把答案当光照测量，乘回原图，保住元数据与主图后面的帧；快门后约 9 秒出片，随后后台守 4 分钟，相机覆盖大稿后自动重补 |
 | `hook/filllight/FillLightEngine.java` | 本地补光：YCbCr 皮肤色定位 → 径向柔光提亮（增益上限 2.0） |
-| `ModuleSettings` | `ai_fill_light`（默认开）、`ai_fill_light_strength`（0-100，默认 60）、`ai_fill_light_scene`（默认关） |
-| `InteractionScreen.kt` | 设置项「AI 人像补光」「AI 环境补光」 |
+| `ModuleSettings` | `ai_fill_light`（默认开）、`ai_fill_light_strength`（0-100，默认 60） |
+| `InteractionScreen.kt` | 设置项「AI 人像补光」 |
 
-总开关：**任意一个**设置项开 **且** `persist.omnicam.fillcloud != 0`（关掉 prop = 不走云端，只留本地兜底）。
+总开关：设置项开 **且** `persist.omnicam.fillcloud != 0`（关掉它 = 不走云端，只留本地兜底）。
 `persist.omnicam.filldebug=1` 会把上传帧/答案/原图留到 `/sdcard/DCIM/omnicam_fill/`。
 
-### 人像补光与环境补光是两个开关
+### 只能补人脸：云端不接受没有人的画面（实测）
 
-`ai_fill_light`（默认开）只管"画面里有过脸"的照片；`ai_fill_light_scene`（默认关）让**没有人脸**的
-照片也走同一条云端链。闸门在 `FillLightSave.consider()`：
-
-```java
-if (!FillLightFaces.faceRecently() && !Settings.get(AI_FILL_LIGHT_SCENE)) return;
-```
-
-两个开关互相独立：只开环境补光、关掉人像补光，风景照和有人脸的照片都会补；反过来只补有人脸的。
-环境补光默认关，因为每张照片都要上传（约 430 KB）并等 5~9 秒，而相机的自动测光已经把正常曝光的
-场景处理好了；`MIN_PEAK = 1.03` 会在云端认为"没什么可改"时直接跳过重编码。
-
-#### 云端不接受没有人的画面（实测，3.1.66）
-
-打开环境补光拍一张照片模式的无脸场景（`IMG20261202142151.jpg`，红牛罐 + 桌面），插件回的是：
+`cloud_fill_light` 只做人物补光。绕开人脸门控、把一张照片模式的无脸场景（`IMG20261202142151.jpg`，
+红牛罐 + 桌面）直接上传，插件 3 秒就回：
 
 ```
 AIUnit-Plugin-FillLightEngine: FILLLIGHT decryptData:
@@ -43,13 +31,15 @@ FillLightCloud: no imgUrl in the answer
 FillLightCloud: fill for IMG…142151.jpg took 22726 ms, no answer
 ```
 
-**`cloud_fill_light` 只做人物补光**，没有人物主体就回 `3000607`、不下发图片。所以原来那道
-人脸门控不是产品上的保守选择，是服务端的硬限制 —— 环境补光接云端没有意义，只会白传 647 KB、
-白等 22 秒（`WAIT_MS = 20_000` 加上首帧往返；插件把错误吞了，`process()` 回的是 `kErrorNone`，
-相机侧读不到这个 code，只能靠超时兜底）。
+所以 `FillLightSave.consider()` 里的人脸门控不是产品上的保守选择，是服务端的硬限制：没有脸就没有
+结果，强行上传只会白传约 650 KB、再白等 22 秒（`WAIT_MS = 20_000` 加首帧往返；插件把错误吞了，
+`process()` 返回的是 `kErrorNone`，相机侧读不到 3000607，只能靠超时兜底）。
 
-要真正的环境补光，只能走本地：`FillLightBake` 已经在 32 MP 全图上做解码/逐像素/重编码
-（实测 1340 ms），把"增益"从云端答案换成自己算的阴影提升曲线即可，不需要网络。
+3.1.66 曾加过「AI 环境补光」开关（`ai_fill_light_scene`）验证这条路，实测后已撤掉。
+
+以后若要做环境补光，只能走本地：`FillLightBake` 已在 32 MP 全图上做解码/逐像素/重编码
+（实测 1340 ms），把增益来源从云端答案换成自己算的阴影提升曲线即可，不需要网络。代价是效果为
+「修图式提亮」，不是 AI 重打光。
 
 ## 人脸探测（已修，真机验证通过）
 

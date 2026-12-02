@@ -73,11 +73,8 @@ final class FillLightSave {
             Log.i(TAG, "mode " + mode + " is not filled, leaving the photo alone");
             return;
         }
-        // A face is what the fill was built for. Without one the still is only filled when the user
-        // asked for scene fill, since that path uploads every photo it is given.
-        if (!FillLightFaces.faceRecently()
-            && !Settings.get(ModuleSettings.AI_FILL_LIGHT_SCENE)) {
-            Log.i(TAG, "no face in view and scene fill is off, no fill for this still");
+        if (!FillLightFaces.faceRecently()) {
+            Log.i(TAG, "no face in view, no fill for this still");
             return;
         }
         String path = resolve(field(picture, "g"));
@@ -167,8 +164,7 @@ final class FillLightSave {
     /** The feature switch, the setting, and the property that turns the upload on. */
     private static boolean enabled() {
         try {
-            if (!Settings.get(ModuleSettings.AI_FILL_LIGHT)
-                && !Settings.get(ModuleSettings.AI_FILL_LIGHT_SCENE)) return false;
+            if (!Settings.get(ModuleSettings.AI_FILL_LIGHT)) return false;
             Class<?> type = Class.forName("android.os.SystemProperties");
             Object value = type.getMethod("get", String.class, String.class)
                 .invoke(null, PROP_CLOUD, "0");

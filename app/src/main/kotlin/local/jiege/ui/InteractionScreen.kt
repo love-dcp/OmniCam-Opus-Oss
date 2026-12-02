@@ -105,13 +105,6 @@ internal fun InteractionScreen(
                     title = "AI 人像补光",
                     summary = "画面里有人脸时，成片自动补光（云端，约 5~9 秒）",
                 )
-                UiDivider()
-                CouiSettingSwitch(
-                    store = store,
-                    key = ModuleSettings.AI_FILL_LIGHT_SCENE,
-                    title = "AI 环境补光",
-                    summary = "没有人脸的照片也补光；每张都会上传云端，默认关闭",
-                )
             }
         }
         item(key = "memory_and_keylaunch") {
