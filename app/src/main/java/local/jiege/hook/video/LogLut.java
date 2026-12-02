@@ -61,6 +61,20 @@ public final class LogLut {
     private static volatile boolean reportedVisible;
     private static volatile boolean reportedPanel;
     private static volatile boolean reportedLoad;
+    /** Last zoom the camera applied, kept from Zoom.updateZoom. */
+    private static volatile float currentZoom = 1f;
+    /** Which side of the cutoff the last reported log state was on, for a single change line. */
+    private static volatile int reportedLensSide;
+    /**
+     * Log is kept on the main lens and on 3x, and dropped at 6x. Open gate leaves the ultra tele
+     * out of the session, so the 6x chip is 3x centre-cropped and upscaled, and it reaches the
+     * encoder as 8 bit BT.709: measured HEVC Main / yuv420p / BT.709 with the shadows on the floor
+     * (p1 = 16), while 1x and 3x are Main10 / BT.2020 / HLG with lifted shadows (p1 = 45..46), and
+     * 6x at 4K is Main10 / HLG again. Reporting "off" here keeps the pref honest; note that on
+     * 7.006.352 the corner badge and the encoder both ignore it, so a 6x clip still comes out
+     * graded no matter what this answers.
+     */
+    private static final float LOG_LENS_CUTOFF = 5f;
 
     private LogLut() {}
 
@@ -112,19 +126,35 @@ public final class LogLut {
         });
 
         // Gate 3: pref_log_video_key, which nothing in this build ever writes. Report it as "on"
-        // so the presenter's checkLogPreviewVisible() gets past its second condition.
+        // for the main lens and 3x so the presenter's checkLogPreviewVisible() gets past its second
+        // condition, and as "off" at 6x -- see LOG_LENS_CUTOFF.
         XposedBridge.hookAllMethods(model == null ? Object.class : model, "e",
             new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 if (!enabled() || LogLutDirect.masterModeActive()) return;
                 Object stock = param.getResult();
-                if (!"on".equals(stock)) param.setResult("on");
-                if (!reportedE) {
+                boolean mainLens = currentZoom < LOG_LENS_CUTOFF;
+                String wanted = mainLens ? "on" : "off";
+                if (!wanted.equals(stock)) param.setResult(wanted);
+                int side = mainLens ? 1 : 2;
+                if (reportedLensSide != side) {
+                    reportedLensSide = side;
                     reportedE = true;
-                    Log.i(TAG, "pref_log_video_key reported as on (stock " + stock + ")");
+                    Log.i(TAG, "pref_log_video_key reported as " + wanted + " at zoom "
+                            + currentZoom + " (stock " + stock + ")");
                 }
             }
         });
+
+        // The zoom the camera is about to apply. Zoom.updateZoom(float, boolean) is the call that
+        // carries it; nothing else reports a value that survives the lens switch.
+        Log.guard(TAG, "log zoom gate", () -> XposedBridge.hookMethod(
+            Symbols.get().method("Zoom.updateZoom"), new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args.length < 1 || !(param.args[0] instanceof Float)) return;
+                    currentZoom = (Float) param.args[0];
+                }
+            }));
 
         // The bake-in path is the point of this whole class: install it first, so a broken
         // observation hook below cannot take it down with it.

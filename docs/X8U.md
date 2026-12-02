@@ -120,6 +120,28 @@ sh /data/adb/modules/ricoh_pop_x9u/apply-now.sh   # 停相机、重绑、校验�
 
 四条都成功落盘。所以**片门全开与 Log 是可以共存的**，直出开关在两条分辨率上都说了算。
 
+### 片门全开只覆盖 1×/3×，6 档和 60fps 都没有 Log 管线（2026-12-02）
+
+OG 走物理单摄会话，原厂只放超广、主摄、3× 三颗（`docs/MODULE.md` 的「专业视频 OpenGate」一节）。`OpenGateLenses` 在画幅为 `video_size_open_gate` 时关掉 `ZoomConfig.ultraTele`，于是变焦条上的 6 档**没有超长焦可切**，落到 3× 传感器上做 2 倍数码裁切——日志 `OCAM_ZoomSeekBar: initZoomPointMap, supportUltraTele: false ... clickPoints [1.0, 3.0, 6.0]`，之后所有 AF 统计都挂在 `[cam4/...]`，而物理相机 4 就是 3× 长焦。
+
+拿 ffmpeg 逐段解出来的编码事实：
+
+| 规格 | profile / pix_fmt / 色彩 | 暗部 p1 | 结论 |
+|---|---|---|---|
+| OG 1× 30fps，直出关 | Main10 / yuv420p10le / BT.2020 / HLG | 46 | 平灰 Log |
+| OG 3× 30fps，直出关 | Main10 / HLG | 45 | 平灰 Log |
+| OG 3× 30fps，直出开 | Main10 / HLG | 34 | Log + LUT 烧录 |
+| OG 6× 30fps | **Main / yuv420p / BT.709（8bit）** | 16 | 普通视频，无 Log |
+| 4K 6× 30fps | Main10 / HLG | 49 | 有 Log |
+| OG 1×/3×/6× 60fps | **Main / yuv420p / BT.709** | 22 / 73 / 103 | 全部 8bit，Log 没生效 |
+
+两点结论：
+
+- **6 档在 OG 下是数码变焦，糊是必然的**，不是对焦问题。实测 `[cam4] truePhysicalDistance 2827`（2.8 m）说明画面是实时的，只是 3× 中心裁掉 1/4 再放大 2 倍，细节只剩四分之一。档位保留，不做隐藏。
+- **60fps 与 Log 互斥**，OG 与 4K 都一样，选 Log 录出来仍是 BT.709 8bit；想要的平灰 Log 只能用 30fps（或 24fps）配 1×/3×。
+
+因此 `LogVideoModel.e()` 那条 `LOG_LENS_CUTOFF = 5f` 的档位门**确实触发了，但什么也改不了**：实机日志是 `pref_log_video_key reported as off at zoom 6.0 (stock on)` → 切回 1× 打 `reported as on at zoom 1.0 (stock on)`，说明 `Zoom.updateZoom` 与 `e()` 都正常挂钩（顺带纠正：这一版原厂返回的是 `on`，不是早期记录的 `off`）。然而右上角仍显示 `OG·30·Log`，成片也仍是 8bit BT.709——那个角标和编码管线都不读这条 pref。所以 6× 下"选了 Log 却是彩色"是硬件管线的限制，不是软件开关漏了。留着它只对旧版本有意义。
+
 挡住这件事的有三处，都是实测出来的：
 
 1. **原厂 type1 录制器存不出 Log 视频。** 把整个 LogLut 钩子关掉（`persist.omnicam.loglut=0`）再录 Log，取景器跑满全程，停录后 `DCIM/Camera` 什么都没有；换成钩子强制走的 type2（App MediaCodec）就正常落盘。因此 `LogLutDirect.wantsDirectAppCodec()` 不再把"直出开"和"选了 LUT"作为前置条件——**只要 pro video + Log，就走 type2**，直出只决定要不要把 LUT 合进帧。
