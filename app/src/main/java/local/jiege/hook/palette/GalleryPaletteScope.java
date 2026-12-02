@@ -46,6 +46,30 @@ final class GalleryPaletteScope {
     private static volatile boolean photoPalette = true;
     private static volatile boolean masterPhoto;
 
+    /**
+     * State the src-rotation layers need (X8U captures store src.image in sensor orientation —
+     * sideways — and the native stage that would rotate it fails its meta read, so the palette
+     * session renders the photo rotated a quarter turn; see GalleryColorPalette).
+     */
+    /** True when the photo being edited carries a src.image block. */
+    static volatile boolean srcImagePresent;
+    /** The src.image block's byte length, so the decode hooks can pick exactly that decode. */
+    static volatile int srcImageLength;
+    /** The raw src.image bytes as read at editor open — the decode hooks match against these. */
+    static volatile byte[] srcBytes;
+    /** The src decode's stored shape, before any rotation. */
+    static volatile int srcShapeW, srcShapeH;
+    /** True once the container hook has re-encoded this session's block upright. */
+    static volatile boolean containerRotated;
+    /** Whether the finished photo displays portrait — the src decode must be rotated to match. */
+    static volatile boolean mainPortrait;
+    /**
+     * Set while the module itself reads the src.image block or decodes it for re-encoding: the
+     * rotation hooks must not touch those (a re-encode decode rotated twice would stand sideways
+     * again, and the diagnostic read must report the block as stored).
+     */
+    static volatile boolean internalRead;
+
     private GalleryPaletteScope() {}
 
     static void install(ClassLoader classLoader) {
@@ -113,6 +137,13 @@ final class GalleryPaletteScope {
 
     private static boolean paletteCapture(Activity activity, Uri uri, ClassLoader classLoader) {
         if (uri == null) return true;
+        srcImagePresent = false;
+        srcImageLength = 0;
+        srcBytes = null;
+        srcShapeW = 0;
+        srcShapeH = 0;
+        containerRotated = false;
+        mainPortrait = false;
         Object container = null;
         try {
             container = XposedHelpers.newInstance(XposedHelpers.findClass(CONTAINER, classLoader));
@@ -120,10 +151,14 @@ final class GalleryPaletteScope {
             if (!(Boolean) XposedHelpers.callMethod(container, "setDataSource", activity, uri, read)) return true;
             byte[] info = (byte[]) XposedHelpers.callMethod(container, "getExtensionData", FILTER_INFO);
             byte[] mode = (byte[]) XposedHelpers.callMethod(container, "getExtensionData", "capture.mode");
+            readSrcBlock(container, uri);
             masterPhoto = masterCapture(mode);
             SoftLight.galleryPhoto(activity, uri, masterPhoto);
             boolean palette = info == null || paletteSemantics(info) || masterPhoto;
-            Log.i(TAG, "editing " + uri + ": " + (palette ? "palette" : "filter") + " mode");
+            readMainShape(uri);
+            Log.i(TAG, "editing " + uri + ": " + (palette ? "palette" : "filter") + " mode"
+                + (srcImagePresent ? ", src " + srcShapeW + "x" + srcShapeH : ", no src.image")
+                + " mainPortrait=" + mainPortrait);
             return palette;
         } catch (Throwable error) {
             Log.e(TAG, "filter.info read failed for " + uri, error);
@@ -136,6 +171,63 @@ final class GalleryPaletteScope {
                     // closing a container that failed to open
                 }
             }
+        }
+    }
+
+    /**
+     * Reads the src.image block once at editor open — the exact bytes and stored shape the
+     * decode hooks below match against. The internalRead guard keeps the rotation layers off
+     * this read: it must report the block as stored (sideways on X8U captures).
+     */
+    private static void readSrcBlock(Object container, Uri uri) {
+        internalRead = true;
+        try {
+            byte[] data = (byte[]) XposedHelpers.callMethod(container, "getExtensionData", "src.image");
+            srcImagePresent = data != null;
+            srcImageLength = data == null ? 0 : data.length;
+            srcBytes = data;
+            if (data == null || data.length == 0) return;
+            android.graphics.BitmapFactory.Options shape = new android.graphics.BitmapFactory.Options();
+            shape.inJustDecodeBounds = true;
+            android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, shape);
+            srcShapeW = shape.outWidth;
+            srcShapeH = shape.outHeight;
+        } catch (Throwable error) {
+            Log.i(TAG, "src.image read failed: " + error);
+        } finally {
+            internalRead = false;
+        }
+    }
+
+    /**
+     * The finished photo's displayed orientation, from its bounds plus EXIF: the src.image decode
+     * must stand the same way for the editor's palette session to build upright textures (X8U
+     * captures store the source in sensor orientation; the meta that would rotate it is the part
+     * this device cannot read). Header reads only, a few kilobytes.
+     */
+    private static void readMainShape(Uri uri) {
+        try {
+            android.app.Application app = android.app.AndroidAppHelper.currentApplication();
+            if (app == null) return;
+            android.content.ContentResolver resolver = app.getContentResolver();
+            android.graphics.BitmapFactory.Options bounds = new android.graphics.BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            try (java.io.InputStream in = resolver.openInputStream(uri)) {
+                if (in != null) android.graphics.BitmapFactory.decodeStream(in, null, bounds);
+            }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return;
+            int orientation = 1;
+            try (java.io.InputStream in = resolver.openInputStream(uri)) {
+                if (in != null) orientation = new android.media.ExifInterface(in)
+                    .getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1);
+            } catch (Throwable ignored) {
+                // no readable EXIF: treat as upright
+            }
+            boolean storedPortrait = bounds.outHeight > bounds.outWidth;
+            boolean swaped = orientation >= 5;  // 5..8 rotate a quarter turn
+            mainPortrait = swaped ? !storedPortrait : storedPortrait;
+        } catch (Throwable ignored) {
+            // the decode hook then falls back to the source's own EXIF only
         }
     }
 
