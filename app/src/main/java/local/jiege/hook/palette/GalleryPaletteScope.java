@@ -45,6 +45,14 @@ final class GalleryPaletteScope {
 
     private static volatile boolean photoPalette = true;
     private static volatile boolean masterPhoto;
+    /**
+     * Whether the session being edited runs the palette machinery (palette mode) or the stock
+     * filter editor (filter mode). The src-rotation layers must only serve palette mode: the
+     * filter editor applies its own quarter-turn to the sensor-oriented block (handing it an
+     * upright re-encode stands the photo sideways again), while the palette pipeline's native
+     * rotation is the broken one on this device. Reset and set per editor open.
+     */
+    static volatile boolean paletteMode;
 
     /**
      * State the src-rotation layers need (X8U captures store src.image in sensor orientation —
@@ -61,16 +69,172 @@ final class GalleryPaletteScope {
     static volatile int srcShapeW, srcShapeH;
     /** True once the container hook has re-encoded this session's block upright. */
     static volatile boolean containerRotated;
+    /** The src block's own EXIF quarter-turn (6→90, 8→270, 3→180), or -1 when it states none. */
+    static volatile int srcExifDegrees = -1;
     /** Whether the finished photo displays portrait — the src decode must be rotated to match. */
     static volatile boolean mainPortrait;
     /**
-     * Set while the module itself reads the src.image block or decodes it for re-encoding: the
+     * The filter the photo was captured with (filter.info +28, mapped to the editor's master name
+     * for master photos), or null. The palette re-render must not apply it again: the capture
+     * already has it baked in, and this device's pipeline cannot start from src.image (the native
+     * meta read fails), so the SDK hooks use this to keep the editor's automatic re-selection of
+     * the captured style a no-op.
+     */
+    static volatile String capturedFilter;
+    /** The edited photo's media URI, from the editor-open read — the main decode reads from it. */
+    private static volatile String editedUri;
+    /** One decoded main image at a time: (uri, size) -> upright bitmap in the pipeline's shape. */
+    private static android.graphics.Bitmap mainCache;
+    private static String mainCacheKey;
+    /**
+     * Set while the module itself reads the src.image block or decodes it for re-encode: the
      * rotation hooks must not touch those (a re-encode decode rotated twice would stand sideways
      * again, and the diagnostic read must report the block as stored).
      */
     static volatile boolean internalRead;
 
     private GalleryPaletteScope() {}
+
+    /** The cached upright main decode, for render paths that bypass the pipeline input. */
+    static android.graphics.Bitmap cachedMain() {
+        synchronized (GalleryPaletteScope.class) {
+            return mainCache != null && !mainCache.isRecycled() ? mainCache : null;
+        }
+    }
+
+    /** Drops the cached main-image decode; called on every editor open, before the photo is known. */
+    private static void dropMainCache() {
+        synchronized (GalleryPaletteScope.class) {
+            mainCache = null;  // not recycled: a render in flight may still hold it
+            mainCacheKey = null;
+        }
+    }
+
+    /**
+     * The edited photo's own rendered JPEG, decoded upright (EXIF orientation applied) at the
+     * template's working size and in its config/color space. This is the replacement the palette
+     * pipeline renders from instead of the decoded src.image (that one is the un-toned sensor
+     * image, stored sideways, and the native stage that would tone and rotate it is exactly the
+     * broken one on this device). Null when the decode fails.
+     */
+    static android.graphics.Bitmap capturedMainDecode(android.graphics.Bitmap template) {
+        String uri = editedUri;
+        if (uri == null) return null;
+        // cap at the pipeline's own working scale: a full-size decode of a 61-megapixel capture
+        // (~200 MB RGBA) would risk killing the gallery process
+        int target = Math.min(Math.max(template.getWidth(), template.getHeight()), 4096);
+        String key = uri + "@" + target;
+        synchronized (GalleryPaletteScope.class) {
+            if (mainCache != null && key.equals(mainCacheKey) && !mainCache.isRecycled()) {
+                return mainCache;
+            }
+            mainCache = null;
+            mainCacheKey = null;
+            android.graphics.Bitmap decoded = decodeMain(uri, target);
+            if (decoded == null) return null;
+            android.graphics.Bitmap shaped = intoTemplate(decoded, template);
+            android.graphics.Bitmap out = shaped == null ? decoded : shaped;
+            mainCache = out;
+            mainCacheKey = key;
+            return out;
+        }
+    }
+
+    /**
+     * Same decode without a pipeline template (plain ARGB_8888, upright), for render paths that
+     * bypass the pipeline input — the pass-through guard when the input swap never ran.
+     */
+    static android.graphics.Bitmap capturedMainDecode(int target) {
+        String uri = editedUri;
+        if (uri == null || target <= 0) return null;
+        String key = uri + "@" + target;
+        synchronized (GalleryPaletteScope.class) {
+            if (mainCache != null && key.equals(mainCacheKey) && !mainCache.isRecycled()) {
+                return mainCache;
+            }
+            mainCache = null;
+            mainCacheKey = null;
+            android.graphics.Bitmap decoded = decodeMain(uri, target);
+            if (decoded == null) return null;
+            mainCache = decoded;
+            mainCacheKey = key;
+            return decoded;
+        }
+    }
+
+    /** Media-store decode at a power-of-two sample, rotated per EXIF, scaled so the long side is target. */
+    private static android.graphics.Bitmap decodeMain(String uri, int target) {
+        try {
+            android.net.Uri parsed = Uri.parse(uri);
+            android.app.Application app = android.app.AndroidAppHelper.currentApplication();
+            if (app == null) return null;
+            android.content.ContentResolver resolver = app.getContentResolver();
+            android.graphics.BitmapFactory.Options bounds = new android.graphics.BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            try (java.io.InputStream in = resolver.openInputStream(parsed)) {
+                if (in != null) android.graphics.BitmapFactory.decodeStream(in, null, bounds);
+            }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+            int orientation = 1;
+            try (java.io.InputStream in = resolver.openInputStream(parsed)) {
+                if (in != null) orientation = new android.media.ExifInterface(in)
+                    .getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1);
+            } catch (Throwable ignored) {
+                // no readable EXIF: treat as upright
+            }
+            int longSide = Math.max(bounds.outWidth, bounds.outHeight);
+            int sample = 1;
+            while (longSide / (sample * 2) >= target) sample *= 2;
+            android.graphics.BitmapFactory.Options options = new android.graphics.BitmapFactory.Options();
+            options.inSampleSize = sample;
+            android.graphics.Bitmap raw = null;
+            try (java.io.InputStream in = resolver.openInputStream(parsed)) {
+                if (in != null) raw = android.graphics.BitmapFactory.decodeStream(in, null, options);
+            }
+            if (raw == null) return null;
+            android.graphics.Matrix matrix = new android.graphics.Matrix();
+            switch (orientation) {
+                case 6: matrix.postRotate(90); break;
+                case 3: matrix.postRotate(180); break;
+                case 8: matrix.postRotate(270); break;
+                default: break;
+            }
+            float scale = target / (float) Math.max(raw.getWidth(), raw.getHeight());
+            if (Math.abs(scale - 1f) > 0.01f) matrix.postScale(scale, scale);
+            android.graphics.Bitmap out = android.graphics.Bitmap.createBitmap(
+                raw, 0, 0, raw.getWidth(), raw.getHeight(), matrix, true);
+            if (out != raw) raw.recycle();
+            return out;
+        } catch (Throwable error) {
+            Log.i(TAG, "main image decode failed: " + error);
+            return null;
+        }
+    }
+
+    /** The decode drawn into the template's config and color space (the pipeline's own shape). */
+    private static android.graphics.Bitmap intoTemplate(android.graphics.Bitmap decoded, android.graphics.Bitmap template) {
+        try {
+            android.graphics.Bitmap.Config config = template.getConfig();
+            if (config != android.graphics.Bitmap.Config.ARGB_8888
+                    && config != android.graphics.Bitmap.Config.RGBA_F16
+                    && config != android.graphics.Bitmap.Config.RGBA_1010102) {
+                return decoded;  // HARDWARE or exotic: a software bitmap is fine for the editor path
+            }
+            if (config == android.graphics.Bitmap.Config.ARGB_8888
+                    && decoded.getConfig() == android.graphics.Bitmap.Config.ARGB_8888
+                    && template.getColorSpace().equals(decoded.getColorSpace())) {
+                return decoded;
+            }
+            android.graphics.Bitmap out = android.graphics.Bitmap.createBitmap(
+                decoded.getWidth(), decoded.getHeight(), config, true, template.getColorSpace());
+            new android.graphics.Canvas(out).drawBitmap(decoded, 0f, 0f,
+                new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG));
+            return out;
+        } catch (Throwable error) {
+            Log.i(TAG, "main image re-shape failed: " + error);
+            return null;
+        }
+    }
 
     static void install(ClassLoader classLoader) {
         try {
@@ -137,31 +301,57 @@ final class GalleryPaletteScope {
 
     private static boolean paletteCapture(Activity activity, Uri uri, ClassLoader classLoader) {
         if (uri == null) return true;
+        editedUri = uri.toString();
         srcImagePresent = false;
         srcImageLength = 0;
         srcBytes = null;
         srcShapeW = 0;
         srcShapeH = 0;
         containerRotated = false;
+        srcExifDegrees = -1;
         mainPortrait = false;
+        paletteMode = false;
+        capturedFilter = null;
+        dropMainCache();
+        GalleryColorPalette.dropSessionTextures();
         Object container = null;
         try {
             container = XposedHelpers.newInstance(XposedHelpers.findClass(CONTAINER, classLoader));
             Object read = XposedHelpers.getStaticObjectField(XposedHelpers.findClass(OPEN_MODE, classLoader), "MODE_READ");
-            if (!(Boolean) XposedHelpers.callMethod(container, "setDataSource", activity, uri, read)) return true;
+            if (!(Boolean) XposedHelpers.callMethod(container, "setDataSource", activity, uri, read)) {
+                paletteMode = true;
+                return true;
+            }
             byte[] info = (byte[]) XposedHelpers.callMethod(container, "getExtensionData", FILTER_INFO);
             byte[] mode = (byte[]) XposedHelpers.callMethod(container, "getExtensionData", "capture.mode");
             readSrcBlock(container, uri);
             masterPhoto = masterCapture(mode);
             SoftLight.galleryPhoto(activity, uri, masterPhoto);
             boolean palette = info == null || paletteSemantics(info) || masterPhoto;
+            paletteMode = palette;
+            capturedFilter = capturedFilterId(info);
             readMainShape(uri);
             Log.i(TAG, "editing " + uri + ": " + (palette ? "palette" : "filter") + " mode"
-                + (srcImagePresent ? ", src " + srcShapeW + "x" + srcShapeH : ", no src.image")
+                + (srcImagePresent ? ", src " + srcShapeW + "x" + srcShapeH + " exif=" + srcExifDegrees : ", no src.image")
                 + " mainPortrait=" + mainPortrait);
+            try {
+                android.app.Application app = android.app.AndroidAppHelper.currentApplication();
+                if (app != null) {
+                    java.io.File file = new java.io.File(app.getFilesDir(), "jiege_palette_trace.log");
+                    java.io.Writer writer = new java.io.FileWriter(file, true);
+                    writer.write(android.text.format.DateFormat.format("HH:mm:ss.SSS", System.currentTimeMillis())
+                        + " editing " + uri + ": src=" + (srcImagePresent ? srcShapeW + "x" + srcShapeH : "none")
+                        + " exif=" + srcExifDegrees + " len=" + srcImageLength
+                        + " mainPortrait=" + mainPortrait + " master=" + masterPhoto + "\n");
+                    writer.close();
+                }
+            } catch (Throwable ignored) {
+                // tracing must never break the hook
+            }
             return palette;
         } catch (Throwable error) {
             Log.e(TAG, "filter.info read failed for " + uri, error);
+            paletteMode = true;
             return true;
         } finally {
             if (container != null) {
@@ -192,6 +382,18 @@ final class GalleryPaletteScope {
             android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, shape);
             srcShapeW = shape.outWidth;
             srcShapeH = shape.outHeight;
+            try {
+                android.media.ExifInterface exif = new android.media.ExifInterface(
+                    new java.io.ByteArrayInputStream(data));
+                switch (exif.getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1)) {
+                    case 6: srcExifDegrees = 90; break;
+                    case 8: srcExifDegrees = 270; break;
+                    case 3: srcExifDegrees = 180; break;
+                    default: srcExifDegrees = -1; break;
+                }
+            } catch (Throwable ignored) {
+                srcExifDegrees = -1;
+            }
         } catch (Throwable error) {
             Log.i(TAG, "src.image read failed: " + error);
         } finally {
@@ -234,6 +436,24 @@ final class GalleryPaletteScope {
     /** The photo being edited is a master capture: its src.image already carries the style's tone. */
     static boolean masterPhoto() {
         return masterPhoto;
+    }
+
+    /**
+     * The filter name recorded at filter.info +28 (NUL-terminated), mapped to the editor's master
+     * name for master photos — the editor re-selects the captured style under that name and the
+     * needsFilterStage guard matches the PALETTE_FILTER_ID request value against it.
+     */
+    private static String capturedFilterId(byte[] info) {
+        if (info == null || info.length < FILTER_NAME + 1 || info[FILTER_NAME] == 0) return null;
+        int end = FILTER_NAME;
+        while (end < FILTER_NAME + FILTER_NAME_LENGTH && info[end] != 0) end++;
+        String name = new String(info, FILTER_NAME, end - FILTER_NAME, StandardCharsets.UTF_8);
+        if (name.isEmpty()) return null;
+        if (masterPhoto) {
+            String mapped = masterType(name);
+            if (mapped != null) return mapped;
+        }
+        return name;
     }
 
     private static boolean masterCapture(byte[] mode) {
