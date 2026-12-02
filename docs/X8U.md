@@ -120,6 +120,21 @@ sh /data/adb/modules/ricoh_pop_x9u/apply-now.sh   # 停相机、重绑、校验�
 
 四条都成功落盘。所以**片门全开与 Log 是可以共存的**，直出开关在两条分辨率上都说了算。
 
+### 取景框亮度优化：链路通，但本机没有可见效果（2026-12-02）
+
+设置页「交互体验 → 取景框亮度优化」（`VIEWFINDER_HDR`，`ViewfinderHdr`）。这是 Opus 自己加的功能，Muse 没有。设计意图：相机把取景层标成 `HDR_EDR`（type 8），命中 `CameraPreviewEdrStrategy` 的 `cameraPreviewMaxNit` 上限；钩子把它改成 `HDR_IMAGE`（type 1），让取景走相册图片那套默认 EDR 策略，高光不受相机上限压着。
+
+实测（3.1.72，7.006.352）：
+
+- 链路全通：设置写入 `module_settings.xml` → 相机进程读到 `true` → 钩子安装 → `OplusEdrUtils.setEdrFlags` 被拦，日志 `setEdrFlags type=0x80000`（进来的就是 HDR_EDR，会被改成 HDR_IMAGE）。
+- **但效果为零**：开/关两种状态下 `SurfaceControl.setExtendedRangeBrightness` 的 `desiredRatio` 都是 5.0，`currentBufferRatio` 爬升曲线一致。`HdrTransformPreview.tolerance` 置 `-INF` 让变换逐帧跑确实改变了缓冲区内容（截图直方图整体下移，mean 91→55），但面板实际输出没变，肉眼看不出差别。
+- 结论：这个版本上 EDR 比例不取决于 `setEdrFlags` 的 type 位（或两条策略在同一条件下给出同一个 5.0），**开关在本机是空转的**，保留但默认关。
+
+**重要教训：模块偏好文件的真实位置与 root 编辑陷阱**
+
+- 模块设置不在 `/data/data/local.jiege.camera/shared_prefs/`，ColorOS/LSPosed 把它重定向到 `/data/misc/apexdata/5948a477-a1d3-4b8c-9e9e-1604a9e4e79a/prefs/local.jiege.camera/module_settings.xml`。
+- **用 root `sed -i` 改这个文件会把 SELinux 标签从 `lsposed_file:s0:c53,c256,c512,c768` 打回无类别的 `s0`，LSPosed 就读不到了，相机端全部回退默认值**（症状：文件明明写着 `true`，相机日志 `check viewfinder_hdr=false`）。要改开关，必须走设置 app 的 UI 让它自己写；如果非要在文件层面改，改完要用 app 再写一次恢复标签。
+
 ### 片门全开只覆盖 1×/3×，6 档和 60fps 都没有 Log 管线（2026-12-02）
 
 OG 走物理单摄会话，原厂只放超广、主摄、3× 三颗（`docs/MODULE.md` 的「专业视频 OpenGate」一节）。`OpenGateLenses` 在画幅为 `video_size_open_gate` 时关掉 `ZoomConfig.ultraTele`，于是变焦条上的 6 档**没有超长焦可切**，落到 3× 传感器上做 2 倍数码裁切——日志 `OCAM_ZoomSeekBar: initZoomPointMap, supportUltraTele: false ... clickPoints [1.0, 3.0, 6.0]`，之后所有 AF 统计都挂在 `[cam4/...]`，而物理相机 4 就是 3× 长焦。

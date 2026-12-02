@@ -21,11 +21,15 @@ public final class ViewfinderHdr {
     private static final int TYPE_MASK = 0xFFFF0000;
     private static final int TYPE_HDR_EDR = 8 << 16;
     private static final int TYPE_HDR_IMAGE = 1 << 16;
+    private static final java.util.concurrent.atomic.AtomicInteger seen =
+            new java.util.concurrent.atomic.AtomicInteger();
 
     private ViewfinderHdr() {}
 
     public static void installCamera() {
-        if (!Settings.get(ModuleSettings.VIEWFINDER_HDR)) return;
+        boolean on = Settings.get(ModuleSettings.VIEWFINDER_HDR);
+        Log.i("ViewfinderHdr", "check viewfinder_hdr=" + on + " prefs=" + Settings.path());
+        if (!on) return;
         Log.guard("ViewfinderHdr", "HDR preview", () -> {
             Class<?> preview = Symbols.get().cls("HdrTransformPreview");
             Field tolerance = Symbols.get().field("HdrTransformPreview.tolerance");
@@ -36,10 +40,16 @@ public final class ViewfinderHdr {
             });
             XposedBridge.hookAllMethods(Class.forName("com.oplus.view.OplusEdrUtils"), "setEdrFlags", new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args.length < 3 || !(param.args[2] instanceof Integer)) return;
                     int flags = (Integer) param.args[2];
+                    if (seen.getAndIncrement() < 4) {
+                        Log.i("ViewfinderHdr", "setEdrFlags type=0x" + Integer.toHexString(flags & TYPE_MASK)
+                                + " flags=0x" + Integer.toHexString(flags));
+                    }
                     if ((flags & TYPE_MASK) == TYPE_HDR_EDR) param.args[2] = (flags & ~TYPE_MASK) | TYPE_HDR_IMAGE;
                 }
             });
         });
+        Log.i("ViewfinderHdr", "HDR preview hook installed");
     }
 }

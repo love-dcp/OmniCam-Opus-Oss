@@ -22,6 +22,16 @@ public final class Settings {
         return preferences().getString(key, ModuleSettings.defaultString(key));
     }
 
+    /** Where the prefs are actually being read from, for diagnostics. */
+    public static synchronized String path() {
+        try {
+            Object file = XSharedPreferences.class.getMethod("getFile").invoke(preferences());
+            return String.valueOf(file);
+        } catch (Throwable error) {
+            return "unknown (" + error.getClass().getSimpleName() + ")";
+        }
+    }
+
     private static XSharedPreferences preferences() {
         if (preferences == null) {
             preferences = new XSharedPreferences(MODULE_PACKAGE, ModuleSettings.FILE);
