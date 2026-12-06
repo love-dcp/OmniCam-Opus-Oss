@@ -30,6 +30,15 @@ void onLibraryLoadedForSunsetOff(const char *name);
 // Natural photo mode, stage-2 AI super-resolution off (gan_off.cpp): the GAN / diffusion route of HybridRaw.
 void onLibraryLoadedForTeleSrOff(HookFunction hook, const char *name, void *handle);
 
+// Natural photo mode, LCE off (natural_lce.cpp): the strength arguments of the OpenCL kernels that
+// build and apply the local contrast layer. Installed on libOpenCL.so, so it is build independent.
+void onLibraryLoadedForNaturalLce(HookFunction hook, const char *name, void *handle);
+
+// Natural photo mode, high-zoom contrast off (natural_mode.cpp): the zoom bar's focal length feeds the
+// >= 10x gate of that switch, so the same 35 mm equivalent number soft_light.cpp already tracks is
+// forwarded here when it changes.
+void naturalSetFocalMm(float millimetres);
+
 // Normal-mode 25MP unlock (unlock25mp.cpp): serves the relaxed config copies while the switch is on.
 const char *unlock25mpRemapPath(const char *path, char *buf, size_t n);
 
@@ -47,12 +56,24 @@ void onLibraryLoadedForFillLight(HookFunction hook, const char *name, void *hand
 void onLibraryLoadedForGr(HookFunction hook, const char *name, void *handle);
 // True while BasicTone processes a master capture (set by the GR port's processCore hook).
 bool basicToneMasterFrame();
+// True while it processes a GR capture (same professional pipeline, GR LMT tree).
+bool basicToneGrFrame();
 
 // Master LUT slots (master_lut_slots.cpp): called for every library the camera process loads.
 void onLibraryLoadedForLutSlots(HookFunction hook, const char *name, void *handle);
-// True on the Find X8 Ultra (PKJ110). The X9 Ultra only hooks — the BasicTone LUT slots, whose field
-// offsets (+0xd48 / +0xd50 / +0xd58) belong to the X9 backend's class layout — are skipped there so
-// the stock backend cannot be written through a layout it does not have.
+// The BasicTone object layout of one backend library. Both backends keep the same members in the
+// same order; the X10 palette build (libBasicTonePhoto.so, the Find X8 Ultra) is 0x208 bytes wider
+// before them, so only the offsets differ. Shared with the GR port, which writes the loader's cache
+// key through the same object.
+struct BasicToneLayout {
+    size_t lmt;       // the LMT cube this frame grades from
+    size_t odt;       // the ODT cube
+    size_t sc;        // the SC cube: the merge's `lut` argument
+    size_t cacheKey;  // the int the loader invalidates to force a reload
+};
+// The layout for a library by soname, or null when it is not a BasicTone backend.
+const BasicToneLayout *basicToneLayout(const char *libraryName);
+// True on the Find X8 Ultra (PKJ110).
 bool deviceIsPkj110();
 // True while the selected master filter is MonoPan50, whose own vignette replaces the stock one.
 bool monoPanSelected();

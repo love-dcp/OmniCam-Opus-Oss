@@ -10,7 +10,9 @@ import java.util.HashMap;
 import java.util.Map;
 import local.jiege.hook.filters.X10Filters;
 import local.jiege.hook.common.ModeName;
+import local.jiege.hook.common.Settings;
 import local.jiege.hook.common.Symbols;
+import local.jiege.settings.ModuleSettings;
 
 /**
  * X10 port: the X10 filters 清透 (qing_tou.bin) and 琥珀 (hu_po.bin), and the X10 palette.
@@ -34,9 +36,16 @@ public final class X10FilterPort {
         ModeName.install(classLoader);
         hookFilterMap(classLoader);
         hookDrawing(classLoader);
-        hookPalette(classLoader);
-        hookPaletteColors(classLoader);
-        hookPaletteCapture(classLoader);
+        // The palette half of the port follows 调色盘 in the settings: the seek-bar colours, the
+        // per-filter recipes and the capture algorithm exist only to make the stock palette work
+        // on this platform, so they go away together with its entry.
+        if (Settings.get(ModuleSettings.PALETTE)) {
+            hookPalette(classLoader);
+            hookPaletteColors(classLoader);
+            hookPaletteCapture(classLoader);
+        } else {
+            XposedBridge.log(TAG + ": palette hooks skipped (" + ModuleSettings.PALETTE + "=false)");
+        }
         XposedBridge.log(TAG + ": loaded");
     }
 

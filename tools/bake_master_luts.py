@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from bake_rec709_to_serenity_mslut import bake, load_header, p3_lattice, parse_cube
+from bake_rec709_to_serenity_mslut import bake, load_header, parse_cube
 
 import numpy as np
 
@@ -41,11 +41,8 @@ ASSETS = [
 
 def main() -> None:
     header = load_header(HEADER)
-    # MonoPan50 and MonoPan50 Pro: identity tables; the look is the engine's (master_lut_slots.cpp), selected by the filter.
-    identity = np.rint(np.clip(p3_lattice(), 0.0, 1.0) * 255.0).astype(np.uint8)
-    for name in ("JG_MONOPAN50.cube.rgb.bin", "JG_MONOPAN50PRO.cube.rgb.bin"):
-        (OUTPUT / name).write_bytes(header + identity.tobytes())
-        print("wrote", name, "(identity)")
+    # MonoPan 50 / 迫冲 are not baked here: their tables carry the monochrome look itself and come from
+    # tools/bake_monopan_luts.py (docs/MODULE.md, MonoPan50 滤镜).
     for source_name, output_name in ASSETS:
         table, domain_min, domain_max = parse_cube(SOURCE / source_name)
         payload = bake(table, domain_min, domain_max, "srgb", "css4")

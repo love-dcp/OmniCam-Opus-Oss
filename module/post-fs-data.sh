@@ -566,6 +566,74 @@ if [ "$PROFILE" = PKJ110 ]; then
     else
         log "eis config fix skipped: no payload for this camera stack"
     fi
+
+    # 4. Master grain in "standard" captures. The X8U engine enables the Meishe grain fields of the
+    #    filter parameter struct only for a fixed list of stock filter cube names, and a capture with
+    #    no filter skips the filter node altogether -- so 颗粒 on 标准 never reached the JPEG (X8U.md).
+    #    payload/algo/libAlgoInterface_pkj110.so is the stock library with three jumpers
+    #    (tools/patch_algo_interface_pkj110.py, algo/grain_x8u.S): a negative filter_grain_amount -- what
+    #    the app sends for a capture without stock grain -- is turned positive and written into the
+    #    struct the way the stock name blocks do, the stock film names' recipe block is entered for that
+    #    capture too, and the empty node is processed instead of skipped.
+    #    Pinned to the engine it was built from: the jumpers are addresses, and a ColorOS point release
+    #    relinks this library. Anything else keeps the stock engine and the grain stays preview-only.
+    #    The second accepted md5 is the payload's own, so a rebuilt payload still binds when a soft
+    #    reboot leaves the older one mounted.
+    GRAIN_LIB=/odm/lib64/libAlgoInterface.so
+    GRAIN_SRC="$MODDIR/payload/algo/libAlgoInterface_pkj110.so"
+    GRAIN_STOCK=b8c8773381865ee75f1a1f8c9bafb1e6     # 17.0.1.201 /odm/lib64/libAlgoInterface.so
+    if [ ! -f "$GRAIN_SRC" ] || [ ! -f "$GRAIN_LIB" ]; then
+        log "grain engine skipped: no payload or no target"
+    elif [ -f "$MODDIR/disable_grain_engine" ]; then
+        while grep -q " $GRAIN_LIB " /proc/self/mounts 2>/dev/null; do umount "$GRAIN_LIB" 2>/dev/null || break; done
+        log "grain engine disabled, stock engine kept"
+    else
+        GRAIN_CUR=$(md5sum "$GRAIN_LIB" 2>/dev/null | cut -d' ' -f1)
+        GRAIN_SELF=$(md5sum "$GRAIN_SRC" 2>/dev/null | cut -d' ' -f1)
+        case "$GRAIN_CUR" in
+            "$GRAIN_STOCK"|"$GRAIN_SELF")
+                bind_native_file "$GRAIN_SRC" "$GRAIN_LIB" same_process_hal_file
+                log "grain engine bound (engine md5 was ${GRAIN_CUR})"
+                ;;
+            *)
+                # Unknown engine: the jumpers would land in unrelated code, so keep it stock. Drop a
+                # bind an older build left behind, otherwise the camera keeps the old inode.
+                while grep -q " $GRAIN_LIB " /proc/self/mounts 2>/dev/null; do umount "$GRAIN_LIB" 2>/dev/null || break; done
+                log "grain engine skipped: unexpected engine md5=${GRAIN_CUR:-none}"
+                ;;
+        esac
+    fi
+
+    # 5. Native tilt-shift bokeh (libCaptureBokeh.so). X8U's stock /odm/lib64 has no such file,
+    #    and the stock engine asks for exactly this name: libAlgoInterface's tiltSiftLoadLib()
+    #    does dlopen("libCaptureBokeh.so") and caches the handle at lib+0x3b6bdc8, while
+    #    tiltShiftProcess(AlgoProcessData*) checks that handle and returns early while it is still
+    #    null. The tilt_shift node is fully registered either way -- FuncContainer::sAlgoUnitMap
+    #    gets aps_subalgo_tilt_shift with tiltShiftRegister / tiltShiftUnregister / tiltShiftProcess
+    #    from the stock init path -- which is why 移轴 ran its node and produced no blur.
+    #    The X9U copy is ABI compatible with X8U's runtime (ELF64 aarch64, 25 sections, NEEDED is
+    #    only libc++_shared/liblog/libz/libc/libm/libdl, all present, and it exports
+    #    TiltShiftBokeh plus GetCaptureBokehVersion), so the stock path works once the file is
+    #    visible under /odm/lib64.
+    #    bind --bind cannot create the target and erofs cannot grow one, so the first install
+    #    copies the library into /odm/lib64 (its overlay upper layer is writable); later boots
+    #    find the file and bind over it as usual. Touch disable_native_bokeh to opt out.
+    BOKEH_SRC="$MODDIR/payload/lib64/libCaptureBokeh.so"
+    BOKEH_DST=/odm/lib64/libCaptureBokeh.so
+    if [ ! -f "$BOKEH_SRC" ]; then
+        log "capture bokeh skipped: no payload"
+    elif [ -f "$MODDIR/disable_native_bokeh" ]; then
+        log "capture bokeh disabled"
+    elif [ -f "$BOKEH_DST" ]; then
+        bind_native_file "$BOKEH_SRC" "$BOKEH_DST" vendor_file
+    elif cp -f "$BOKEH_SRC" "$BOKEH_DST" 2>>"$LOG"; then
+        chown root:root "$BOKEH_DST" 2>/dev/null || true
+        chmod 0644 "$BOKEH_DST" 2>/dev/null || true
+        chcon u:object_r:vendor_file:s0 "$BOKEH_DST" 2>/dev/null || true
+        log "capture bokeh installed $BOKEH_DST"
+    else
+        log "capture bokeh FAIL: /odm/lib64 not writable, needs a manual bind"
+    fi
 fi
 
 log "end profile=$PROFILE"

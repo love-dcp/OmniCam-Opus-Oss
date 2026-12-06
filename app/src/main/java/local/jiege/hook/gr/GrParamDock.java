@@ -241,6 +241,10 @@ final class GrParamDock {
         FrameLayout view = held;
         held = null;
         reattached = 0;
+        // Nothing of the dock is on screen any more, so the activity this class kept to rebuild it
+        // is no longer needed: leaving it here pinned the closed camera's window for the rest of
+        // the process's life (the dock is rebuilt from the live activity on the next sync).
+        heldActivity = null;
         if (view == null) return;
         ViewGroup parent = view.getParent() instanceof ViewGroup ? (ViewGroup) view.getParent() : null;
         if (parent != null) parent.removeView(view);

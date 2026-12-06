@@ -12,7 +12,9 @@
 #                            (fisheye, soft focus, light flow), the BasicTone router and its two
 #                            X9/X10 backends.
 #   PKJ110 (Find X8 Ultra) - keeps X8U's stock algorithm libraries, and swaps only the BasicTone
-#                            backend: X8U's libAlgoInterface.so / libmsnativefilter.so are different
+#                            backend plus the grain-patched libAlgoInterface.so built for this exact
+#                            engine (post-fs-data.sh binds it): X8U's libAlgoInterface.so /
+#                            libmsnativefilter.so are different
 #                            builds with different internal offsets, so the X9U patches cannot be
 #                            bound there. X8U's stock libBasicTonePhoto.so carries no palette code
 #                            at all -- the capture keeps iPaletteFlag = 0 and the 影调/饱和度 panel
@@ -118,13 +120,15 @@ if [ "$PROFILE" = PMA110 ]; then
     bind_library libBasicTonePhotoX10.so "$PAYLOAD_LIB/libBasicTonePhotoX10.so"
     bind_library libBasicTonePhoto.so "$MODDIR/payload/lib64/libBasicTonePhoto.so"
 else
-    log "PKJ110: X8U keeps its stock algo libraries and BasicTone backend"
+    log "PKJ110: X8U keeps its stock algo libraries (except the grain engine bound by post-fs-data.sh) and BasicTone backend"
     for L in libBasicTonePhoto.so libAlgoInterface.so libmsnativefilter.so; do
         log "  $L = $(stat -c %s "/odm/lib64/$L" 2>/dev/null) B (X8U stock 538400 / 60867488 / 7992584)"
     done
     # A soft reboot restarts userspace but not the kernel, so a bind made by an older build
     # survives and would keep feeding X9U libraries to the X8U camera even after the update.
-    detach_if_bound /odm/lib64/libAlgoInterface.so
+    # libAlgoInterface.so is not detached here: post-fs-data.sh owns its bind now (the master grain
+    # engine, see the [PKJ110] native block there) and it runs before this script, so detaching would
+    # throw that bind away. Its own bind_native_file unmounts whatever was there first.
     detach_if_bound /odm/lib64/libmsnativefilter.so
     # POP fish-eye opt-in (persist.omnicam.aura.fisheye=1): mount the patched renderer the X9U
     # build ships (Muse's x8u-fix payload, measured working on PKJ110 -- preview and still both

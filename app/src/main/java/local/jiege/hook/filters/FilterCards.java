@@ -86,20 +86,25 @@ public final class FilterCards {
             }
         }
         if (typeMethod == null) throw new IllegalStateException("Missing " + model.getClass().getName() + "." + typeName + "()");
-        final String cardClass = symbols.cls("Card").getName();
         final String filmCheck = symbols.name("Card.isFilmCard");
         final String layout = symbols.name("Card.layout");
+
+        // The mode's filterType() is asked on every card build and layout. Walking the stack on each
+        // of those calls allocates the whole stack (and this used to be the price of opening the
+        // filter strip), so mark the two card methods instead and read the flag: the answer only
+        // depends on whether the caller is one of them.
+        final ThreadLocal<Boolean> inCard = ThreadLocal.withInitial(() -> Boolean.FALSE);
+        XC_MethodHook cardEntry = new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam x) { inCard.set(Boolean.TRUE); }
+            @Override protected void afterHookedMethod(MethodHookParam x) { inCard.set(Boolean.FALSE); }
+        };
+        XposedBridge.hookAllMethods(symbols.cls("Card"), filmCheck, cardEntry);
+        XposedBridge.hookAllMethods(symbols.cls("Card"), layout, cardEntry);
 
         return XposedBridge.hookMethod(typeMethod, new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam x) {
                 if (!type.equals(x.getResult())) return;
-                for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
-                    if (cardClass.equals(frame.getClassName())
-                            && (filmCheck.equals(frame.getMethodName()) || layout.equals(frame.getMethodName()))) {
-                        x.setResult(nativeType);
-                        return;
-                    }
-                }
+                if (Boolean.TRUE.equals(inCard.get())) x.setResult(nativeType);
             }
         });
     }

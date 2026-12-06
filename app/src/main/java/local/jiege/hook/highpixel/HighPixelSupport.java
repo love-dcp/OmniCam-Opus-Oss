@@ -4,7 +4,9 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import local.jiege.hook.common.Log;
+import local.jiege.hook.common.Settings;
 import local.jiege.hook.x10.PaletteFeatureSwitch;
+import local.jiege.settings.ModuleSettings;
 
 /**
  * Brings the Hasselblad HI-RES entry ("哈苏超清", the {@code high_pixel_mode}) back on PKJ110.
@@ -67,8 +69,26 @@ public final class HighPixelSupport {
         "com.oplus.high_pixel.global.ev.support",
     };
 
+    /**
+     * The two entries above that exist only for the palette. They are answered true so the hi-res
+     * effect panel has a palette page, which means they answer for 照片 and 人像 too -- that is
+     * where the stock palette entry comes from on this platform. With 调色盘 switched off they keep
+     * their stock (false) answer, so the palette entry is gone from all three modes; the hi-res
+     * filter row is Opus's own and does not read them.
+     */
+    private static final String PALETTE_SUPPORT = "com.oplus.feature.color.palette.support";
+    private static final String PALETTE_TEXTURE = "com.oplus.ipu.color.palette.texture.support";
+
     private static final java.util.Set<String> answeredOnce =
         java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+
+    /**
+     * The 调色盘 switch, read once when the hooks go in. {@code CameraConfig} asks these keys on
+     * every mode rebuild, and {@link Settings#get} takes a lock and stats the prefs file each time;
+     * the switch itself only takes effect on the next camera launch, so one read is the same answer
+     * without the per-call cost.
+     */
+    private static volatile boolean paletteOn = true;
 
     private HighPixelSupport() {}
 
@@ -86,6 +106,7 @@ public final class HighPixelSupport {
             return;
         }
         Class<?> config = XposedHelpers.findClass(CAMERA_CONFIG, classLoader);
+        paletteOn = Settings.get(ModuleSettings.PALETTE);
         XC_MethodHook hook = new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
                 if (!isHiResKey(param)) return;
@@ -105,6 +126,11 @@ public final class HighPixelSupport {
         Object key = param.args[0];
         if (!(key instanceof String)) return false;
         if (!HASSELBLAD_HI_RES.equals(key) && java.util.Arrays.asList(X9U_ONLY).indexOf(key) < 0) return false;
+        if ((PALETTE_SUPPORT.equals(key) || PALETTE_TEXTURE.equals(key))
+                && !paletteOn) {
+            if (answeredOnce.add("off:" + key)) Log.i(TAG, "调色盘 off, " + key + " keeps its stock answer");
+            return false;
+        }
         if (answeredOnce.add(String.valueOf(key))) {
             Log.i(TAG, "answering " + key + " = true");
         }

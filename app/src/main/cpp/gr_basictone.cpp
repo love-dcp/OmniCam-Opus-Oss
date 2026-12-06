@@ -9,6 +9,7 @@
 // files/jiege/mastercolor/off exists.
 // Offsets are for the engine libraries of ROM 17.0.1.200 (libAlgoInterface.so).
 #include <android/log.h>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
@@ -138,6 +139,16 @@ void getLmtParams(void *parameters, void *frame, int stage) {
         }
     }
     std::lock_guard<std::mutex> lock(profileMutex);
+    // Bounded: processCore erases its own entry, so anything still here belongs to a frame whose
+    // processCore never ran. If the engine ever hands out a fresh ProcessParam per frame instead of
+    // reusing addresses, the map would otherwise grow without limit for the life of the process.
+    // A handful of frames are in flight at once, so dropping the backlog cannot lose a live one.
+    if (frameProfiles.size() >= 512) {
+        static std::atomic<bool> warned{false};
+        frameProfiles.clear();
+        if (!warned.exchange(true))
+            __android_log_print(ANDROID_LOG_INFO, kTag, "profile map trimmed at 512 entries");
+    }
     frameProfiles[parameters] = profile;
 }
 
@@ -243,6 +254,11 @@ void publishX10LmtNames(const std::string &dir) {
 // Points the object's LMT directory at the tree of the profile this frame belongs to. +0x008 is a
 // 256-byte path buffer and +0xeb0 a cache key the vendor never compares against the path, so the key
 // is invalidated to force a reload. Both offsets are the same on the X9 and X8 builds (same class).
+// The BasicTone object layout of the backend that was hooked. The path buffer (+0x008) is the same
+// on both builds; the cache key is not (X9 +0xeb0, X10 +0x10b8, which on the X10 build is next to
+// the SC node count at +0xeb0 -- writing -1 there would size an allocation of ~16 GB).
+const BasicToneLayout *backendLayout;
+
 void applyProfilePath(void *object) {
     if (activeProfile == kUnknown) return;
     // The X10 palette backend opens LMTPhotoLut0..3 in whatever tree the frame hands over --
@@ -262,7 +278,7 @@ void applyProfilePath(void *object) {
                         : activeProfile == kMaster ? activeMasterDir.c_str() : kHostLmtPath;
     if (std::strlen(desired) < 240 && std::strcmp(lmtPath, desired) != 0) {
         std::strcpy(lmtPath, desired);
-        *reinterpret_cast<int *>(static_cast<char *>(object) + 0xeb0) = -1;
+        if (backendLayout) *reinterpret_cast<int *>(static_cast<char *>(object) + backendLayout->cacheKey) = -1;
         __android_log_print(ANDROID_LOG_INFO, kTag, "BasicTone profile=%s path=%s",
                             activeProfile == kGr ? "GR" : activeProfile == kMaster ? "master-colour" : "host", desired);
     }
@@ -365,11 +381,18 @@ void hookAlgoInterface(HookFunction hook, void *handle) {
                reinterpret_cast<void **>(&originalGetVigParams), kTag);
 }
 
-void hookBasicTone(HookFunction hook, void *handle) {
+void hookBasicTone(HookFunction hook, const char *name, void *handle) {
     if (originalProcessCore && (originalLoadLut || originalLoadLut3)) return;
     // The X10 router exports getAlgoAPI only; its X9 backend keeps these BasicTone_OGL entries.
     const char *coreSymbol = "_ZN13BasicTone_OGL11processCoreEP5ImageS1_PvS2_";
     if (!dlsym(handle, coreSymbol)) return;
+    // Same class on both builds, 0x208 bytes wider on the X10 palette one; only the loader's cache
+    // key is read from it here.
+    backendLayout = basicToneLayout(name);
+    if (!backendLayout) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "unknown BasicTone backend %s, LMT tree swap disabled", name);
+        return;
+    }
     hookExport(hook, handle, coreSymbol, reinterpret_cast<void *>(processCore),
                reinterpret_cast<void **>(&originalProcessCore), kTag);
     // Two loaders exist across builds: loadLut(CamMode) on the 7.006.103 engine, loadLut(CamMode,
@@ -395,10 +418,16 @@ bool basicToneMasterFrame() {
     return activeMaster;
 }
 
+// True while BasicTone processes a GR capture: the same professional pipeline, GR LMT tree. The
+// module's LUT slots use it to tell a GR frame (their saturation stage only) from a master one.
+bool basicToneGrFrame() {
+    return activeProfile == kGr;
+}
+
 void onLibraryLoadedForGr(HookFunction hook, const char *name, void *handle) {
     if (std::strstr(name, "libAlgoInterface.so")) {
         hookAlgoInterface(hook, handle);
     } else if (std::strstr(name, "libBasicTonePhotoX9.so") || std::strstr(name, "libBasicTonePhoto.so")) {
-        hookBasicTone(hook, handle);
+        hookBasicTone(hook, name, handle);
     }
 }

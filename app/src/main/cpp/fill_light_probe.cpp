@@ -40,7 +40,10 @@ std::atomic<int> yuvCalls{0}, maskTexCalls{0}, liuseCalls{0}, maskBufferCalls{0}
 
 void report(const char *label, std::atomic<int> &counter) {
     int n = counter.fetch_add(1) + 1;
-    if (n <= kLogFirst || n % kLogEvery == 0) {
+    // A handful of lines at the start and then a few milestones, then silence: this sits on the
+    // bokeh pre-processor's per-frame path, and an INFO line every 200 frames is a logcat write the
+    // portrait preview does not need.
+    if (n <= kLogFirst || n == 1000 || n == 5000 || n == 20000) {
         __android_log_print(ANDROID_LOG_INFO, kTag, "%s #%d", label, n);
     }
 }

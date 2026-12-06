@@ -9,9 +9,11 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import local.jiege.hook.common.Log;
 
@@ -65,8 +67,12 @@ public final class GrEffectValues {
 
     /** parameter name (the row's label resource) -> the panel that carries it. */
     private static final Map<String, Panel> named = new ConcurrentHashMap<>();
-    private static final Map<Object, Panel> panels = new ConcurrentHashMap<>();
-    private static final Map<Object, Panel> listeners = new ConcurrentHashMap<>();
+    // Keyed by vendor objects (the panel and its listener). Those hold the row table, which holds
+    // views, which hold the activity: strong keys kept one whole GR page alive for every rebind.
+    // Weak keys let the panel go with its activity; the values only ever point back into the same
+    // graph, so nothing keeps a collected key's Panel reachable.
+    private static final Map<Object, Panel> panels = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<Object, Panel> listeners = Collections.synchronizedMap(new WeakHashMap<>());
     private static int drags;
 
     private GrEffectValues() {}

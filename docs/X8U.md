@@ -93,12 +93,14 @@ sh /data/adb/modules/ricoh_pop_x9u/apply-now.sh   # 停相机、重绑、校验�
 | POP 滑杆进成片 | 可用 | X8U 的 `/odm` 决策配置是加密容器，`pop_path_remap.cpp` 把 `files/pop_port/` 里的明文副本（X8U 自己的文本 + POP 分支）顶上去 |
 | X10 滤镜与调色盘 | 预览可用 | 成片调色依赖 BasicTone 后端，见上面的 `persist.omnicam.palettebt` |
 | 大师色彩 | 可用 | 走原厂 LMT 读取路径；风格插件是纯计算，与设备无关 |
-| 大师 LUT 槽 / 对比度 / 颗粒 | **不提供** | 槽挂在 X9 后端的类布局上（`+0xd48` / `+0xd50` / `+0xd58`），X8U 用原厂后端，写错布局会改坏表；Java 与 native 两侧都按设备跳过 |
+| 大师 LUT 槽 / 对比度 | **不提供** | 槽挂在 X9 后端的类布局上（`+0xd48` / `+0xd50` / `+0xd58`），X8U 用原厂后端，写错布局会改坏表；Java 与 native 两侧都按设备跳过 |
+| 大师颗粒（成片） | **可用**（引擎补丁） | 原厂 X8U 引擎只在几个写死的原厂滤镜名上开 Meishe 颗粒字段：`setMesheFilterParam` 读到 `filter_grain_amount` 后按名分发，命中 `p4_1.cube.rgb.bin` / `DL_C_R3_80.bin` 这类名字才写 `+0x40=enable` / `+0x44=amount`；「标准」（空名）永远不写，紧接着 `doFilterProcessV2` 又把这个空节点整段跳过，所以滑块只在预览里动。`tools/patch_algo_interface_pkj110.py` + `algo/grain_x8u.S` 把原厂库改成三个跳板：负值标记（app 对无原厂颗粒的拍摄发的）取反后按原厂分发的写法写进结构；空名拍摄再进一次原厂胶片名用的配方块（`0x18eb8f0`，读 `filter_grain_type` / colour ratio / highlight / midtones / shadows / roughness 并推给效果器），所以标准拿到的配方与黑白、Portra 一致；空节点改为进处理入口。产物 `payload/algo/libAlgoInterface_pkj110.so`，由 `post-fs-data.sh` 的 PKJ110 段按引擎 md5 钉住绑定（原厂或本包自身 md5 都认），`disable_grain_engine` 可关。实测标准 + 100/70：平坦区噪声 sd 0.75 → 2.04（只写 enable+amount 时），补齐配方后见同日记录 |
+| MONOPAN 50 / 迫冲 | **可用（黑白）** | 黑白原在 X9 后端的 Post 槽里（`master_lut_slots.cpp`），X8U 不装这套槽，所以这张表过去是恒等的，滤镜出来是彩色。现在 `tools/bake_monopan_luts.py`（沿用 Muse 的做法）把「亮度 + 轻主曲线」直接烘进 `JG_MONOPAN50*.cube.rgb.bin`，预览与成片走原厂 LMT 路径即得黑白；X9U 上 Post 槽对已灰的表只做中性往返，主曲线留下。**关键坑**：相机读的是相机数据目录 `files/pop_port/meishe_lut/` 里的副本（`pop_path_remap.cpp` 重映射），只改 `/odm/etc/camera/meishe_lut` 不会生效，必须让 `service.sh` 重拷（开机）或手动同步；2026-12-03 实机：取景器黑白，成片色度 1.31/0.84（彩色时 24/42） |
 | 物理柔光 | **待实机确认** | Muse 在 X8U 上走 `MsRenderHDRHostBuffer`（`SMsHostBufferInfo`）；`SMsEffectParam` 的 +0x48/+0x4c 两版一致 |
 | 哈苏超清模式 + 滤镜/调色盘 | **滤镜可用（照片模式式卡片），预览与成片都带色；调色盘暂无入口** | `HighPixelSupport` 答 `com.oplus.camera.hasselblad.super.definition.support=true` 把入口放出来（X8U 原厂是 false），`HighPixelEffects` / `PaletteFeatureSwitch` 补滤镜行与调色盘；实机模式栏出现「哈苏超清」并显示 5000 万像素。滤镜入口短按改为模块自绘行（卡片+五点，见文末第五轮），冷启首点即出、取景画面左右滑切换、点画面或再点入口收起；切模式再切回也能再打开。成片靠 `HighPixelCaptureFilter` 往请求 tag 写 `mbFilterOpen`/`mFilterType` 并补 `aps_algo_filter` 段（第七轮），实机确认黑白滤镜出的是真黑白、分辨率仍 8192×6144；调色盘（palette 管线）那条路径尚未验证 |
 | 放宽 25MP | 可用 | 只放决策树副本（两份 HybridRaw 计划去掉 ISO/温控/运动/连拍否决） |
 | 哈苏超清 200MP 门禁 | **不提供** | X8U 没有 200MP 读出；设置页已隐藏，`service.sh` 不投放 |
-| 移轴模式 | **不提供** | 需要 `camera_unit_config` / feature protobuf 的 `tilt_shift_mode` 行与决策节点，X8U 那套配置来自 Muse（不含移轴） |
+| 移轴模式 | **可用（入口 + 成片模糊）** | `payload_pkj110/camera_unit_config` 实际带 7 行 `tilt_shift_mode`（与 X9U 同款，池索引已重映射），feature protobuf 也有 `com.oplus.camera.feature.tilt.shift`，所以入口只需要把特性标志打开：2026-12-03 已从 PMA110 分支里挪出来，`mode_data.db` 重建后出现 `tiltShift`（id 24，rank 13），取景有移轴模糊带与调整手柄。**成片模糊另做**：反汇编确认 `libAlgoInterface.so` 的 `tiltSiftLoadLib` 要 `dlopen("libCaptureBokeh.so")`，而本机 ODM 没有这个库，`gTiltShiftLib` 永远是 NULL（原厂一拍移轴照就 SIGSEGV 在 `tiltShiftProcess+884`）。3.1.92 起改为**成片后处理**：`TiltShiftSave` 在保存队列等到文件完整后，用 `TiltShiftBlur` 在照片上画清晰带（四趟盒滤波 + 掩码混合），元数据与尾部帧经 `common/JpegFile` 原样搬回。详见 `docs/TILT-SHIFT.md` 第 7、8 节 |
 | 专业视频 OpenGate | 可用 | `OpenGateX8u`：`q9.g.p()` 恒答真让入口进配置，`getSupportedList` 在分辨率行末尾补 `video_size_open_gate`；实测 3072x4096，与 Log 可共存 |
 | 专业视频 Log LUT | 可用（含直出烧录） | `LogLut` / `LogLutDirect`（r580 版）：LUT 药丸、面板、自定义 cube 导入都在；直出开 → LUT 合进成片，直出关 → 平灰 Log，4K 与片门全开都一样。见下节 |
 | 相册编辑片门全开视频 | 可用 | `VideoEditorOver4k`：摘掉相册「长边 > 3840 不给编辑」那道门，导出再按片段原尺寸 3072×4096 出片。相册 17.24.84 实机通过，见 `docs/VIDEO_EDITOR_OVER4K.md` |
@@ -726,6 +728,13 @@ setprop persist.omnicam.aura.fisheye 1     # 打开鱼眼入口
 
 `persist.omnicam.aura.fisheye` 生效后，POP 页滑动模式栏就出现「无 / 鱼眼 / 柔光」，选鱼眼**预览立刻是完整的圆形鱼眼**（球面畸变 + 圆的边缘暗角 + 自动切 0.6x），实机截图确认。拍照也正常。
 
+**注意这个属性还会连带放出原厂的「更多 → 鱼眼」模式磁贴**（`mode_id 29`，`op.e` 在
+`com.oplus.feature.fish.eye.support` 为真时插入 `mode_info`）。X8U 没有 `fisheye_case`，
+`dm.p3` 建模式对象后会一直等一个不存在的 usecase，**点下去卡死约 28 秒**。2026-12-03 起
+`PopFisheyeSupport` 把这条配置键**恒定答 false**（opt-in 时也一样），并每次启动清掉
+`mode_info` 里的 `mode_id 29`；POP 自己的镜头开关走 `com.oplus.camera.retro.fisheye.enable`，
+不受影响。
+
 **成片仍然没有鱼眼**，与 Muse 时的现象一致。当前证据：
 
 - 拍照日志里 `PopFisheye: capture metadata carries KEY_RETRO_FILTER_FISH_EYE_ENALE = true`、`renderer fish-eye -> 1/1 contexts`、`capture tag carries mRetroFilterFishEyeEnable/mbFishEyeEnable` 都是成功的
@@ -922,6 +931,21 @@ DataManager.b(p9.e.v /* pre_key_portrait_zoom_value */,
 | 与滤镜联动 | hook `FilterMenu.show` / `hideAnimated`（`FilterPresenter.showMenu` 是唯一调用方），点滤镜 → 调色盘一起出来，点完成一起收 |
 | 收起 | 点取景画面即收（`layer` 里铺一张透明 scrim），scrim 下沿停在**快门上方** `dp(8)` 处——滤镜面板会把快门顶到 1554-1752，整块铺满的话快门就点不到了 |
 | 写值 | `Lut3dDataManager.t(影调, true)` + `A(饱和度, true)` 驱动预览，`DataManager.g/h` 普通 key 与 tagged key（tag=`professional`）管成片；拖动按 70ms 合并一次重建 |
+
+### 调色盘总开关
+
+设置页「交互」第一组「调色盘」新增开关（键 `ModuleSettings.PALETTE = "palette"`，默认开，**相机进程启动时读**，
+改完重开相机生效）。这一版调色盘只有三处：大师的自绘圆盘，以及照片、人像的原厂调色盘，所以关掉只掐两个安装点：
+
+| 关掉后 | 行为 |
+|---|---|
+| `PaletteFeatureSwitch` 不安装 | `com.oplus.feature.color.palette.support` 保持原厂 false → 照片 / 人像的原厂调色盘入口消失 |
+| `HighPixelSupport` 的两个 palette 键回 false | `...color.palette.support` / `...palette.texture.support` 是世界通用的查询，`CameraConfig` 会缓存且照片、人像同样读，只掐 X10 那边会出现"关了还看得见" |
+| `MasterPalette` 不安装 | 大师的圆钮、`FilterMenu` 联动、成片侧 `MasterStill` / `LutProbe` 一起不装 |
+| `X10FilterPort` 跳过三个 palette 钩子 | seekbar 配色、按滤镜配色、`aps_algo_color_palette` 提交都随入口一起去掉；X10 滤镜本身照常 |
+
+哈苏超清不受影响：它的滤镜行是 Opus 自己的 `HighPixelFilterRow`，只在 `HighPixelEffects` 的 palette 半个身位上跟随开关。
+原先的 `persist.omnicam.palette` / `persist.omnicam.masterpalette` 仍保留，作为排查时的单点逃生门。
 
 ### 成片不上色：真正的门在 `l0.h0`，不在写值（3.1.10/536 结论）
 

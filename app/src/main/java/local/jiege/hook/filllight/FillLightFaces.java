@@ -49,6 +49,8 @@ final class FillLightFaces {
      * happening: after the first draw the field is re-read on this interval instead.
      */
     private static final long POLL_MS = 500L;
+    /** How long the poll keeps waiting for a detached overlay before it lets its chain end. */
+    private static final long DETACH_GRACE_MS = 5000L;
 
     private static volatile boolean installed;
     private static volatile long lastFaceAt;
@@ -57,6 +59,7 @@ final class FillLightFaces {
     private static volatile boolean probeLogged;
     private static volatile boolean pillShown;
     private static volatile boolean polling;
+    private static volatile long detachedAt;
     private static volatile WeakReference<View> probe = new WeakReference<>(null);
     private static final Handler main = new Handler(Looper.getMainLooper());
 
@@ -90,15 +93,35 @@ final class FillLightFaces {
         }
     }
 
-    /** Reads the live face array on a fixed interval; the overlay itself may not be redrawing. */
+    /**
+     * Reads the live face array on a fixed interval; the overlay itself may not be redrawing.
+     *
+     * <p>The chain has to end when the overlay leaves the window (camera closing, the view tree a
+     * mode switch throws away). It used to keep re-posting forever: the pill this class keeps in a
+     * static field held the dead view tree, so the weak probe never cleared and the camera process
+     * spun a 500 ms timer for the rest of its life. A mode switch detaches for a moment and the
+     * same overlay re-attaches, so the stop is delayed by {@link #DETACH_GRACE_MS}; a real exit
+     * outlives it and the timer dies.
+     */
     private static final Runnable poll = new Runnable() {
         @Override public void run() {
             View view = probe.get();
             if (view == null) {
                 polling = false;
+                detachedAt = 0L;
                 return;
             }
-            if (view.isAttachedToWindow()) refresh(view);
+            if (view.isAttachedToWindow()) {
+                detachedAt = 0L;
+                refresh(view);
+            } else if (detachedAt == 0L) {
+                detachedAt = System.currentTimeMillis();
+            } else if (System.currentTimeMillis() - detachedAt > DETACH_GRACE_MS) {
+                polling = false;
+                detachedAt = 0L;
+                probe = new WeakReference<>(null);
+                return;
+            }
             main.postDelayed(this, POLL_MS);
         }
     };
@@ -130,8 +153,10 @@ final class FillLightFaces {
     private static void ensurePill(View faceView) {
         TextView existing = pill;
         if (existing != null) {
-            // The camera rebuilds its view tree on mode switches; re-home on the live root.
-            if (existing.getParent() != null) return;
+            // The camera rebuilds its view tree on mode switches; re-home on the live root. A pill
+            // whose parent chain is already gone still has a non-null getParent(), so attachment
+            // is what decides -- otherwise the entry never comes back after the first switch.
+            if (existing.isAttachedToWindow() && existing.getParent() != null) return;
             pill = null;
             pillShown = false;
         }
@@ -171,6 +196,20 @@ final class FillLightFaces {
                 label.setFocusableInTouchMode(false);
                 label.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
                 rootLayout.addView(label, lp);
+                // Drop the static reference the moment the camera takes its tree down. The pill is
+                // built with the activity's context and sits in its window, so keeping it here
+                // after the camera closes pins the whole activity -- preview surfaces included.
+                label.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                    @Override public void onViewAttachedToWindow(View view) {}
+
+                    @Override public void onViewDetachedFromWindow(View view) {
+                        view.removeOnAttachStateChangeListener(this);
+                        if (pill == view) {
+                            pill = null;
+                            pillShown = false;
+                        }
+                    }
+                });
                 pill = label;
                 if (!pillLogged) {
                     pillLogged = true;

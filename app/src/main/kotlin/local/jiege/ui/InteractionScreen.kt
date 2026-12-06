@@ -58,6 +58,16 @@ internal fun InteractionScreen(
         contentPadding = contentPadding,
         overscrollEffect = overscrollEffect,
     ) {
+        item(key = "palette") {
+            UiGroup(title = "调色盘") {
+                CouiSettingSwitch(
+                    store = store,
+                    key = ModuleSettings.PALETTE,
+                    title = "调色盘",
+                    summary = "大师的调色盘，以及照片、人像的原厂调色盘；关闭后都不出现（重开相机生效）",
+                )
+            }
+        }
         item(key = "viewfinder_controls") {
             var trigger by remember { mutableIntStateOf(store.getInt(ModuleSettings.FILTER_PANEL_TRIGGER)) }
             UiGroup(title = "取景与操控") {

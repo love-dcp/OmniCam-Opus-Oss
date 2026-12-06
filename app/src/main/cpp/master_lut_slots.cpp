@@ -33,9 +33,11 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <sys/system_properties.h>
 #include <vector>
 
 #include "master_fx_blue.h"
@@ -48,13 +50,25 @@ namespace {
 constexpr char kTag[] = "MasterLutSlots";
 constexpr char kRicohLmt[] = "/data/user/0/com.oplus.camera/files/ricoh_gr/lmt";
 
-// BasicTone (libBasicTonePhotoX9.so, X9U stock libBasicTonePhoto md5 827ff5d7…) table pointers.
-constexpr size_t kLmtTable = 0xd48;
-constexpr size_t kOdtTable = 0xd50;
-constexpr size_t kScCwcmTable = 0xd58;
+// BasicTone table pointers. Two backends ship the same class with the same member order, 0x208 bytes
+// apart: the X9 engine (libBasicTonePhotoX9.so) and the X10 palette build (libBasicTonePhoto.so,
+// the Find X8 Ultra's). The X10 offsets were read off that library's own Malloc/freeLutCPU pair
+// (LMTLutMalloc stores +0xf50, SCLutMalloc +0xf60, CWCMLutMalloc +0xf68, ODTLutMalloc +0xf58,
+// DitherMalloc +0xf48, freeLutCPU clears the same five) and confirmed at the merge call site in
+// BasicTone_OGL::loadContext, which loads src from +0xf50 and lut from +0xf60.
+constexpr BasicToneLayout kX9Layout = {0xd48, 0xd50, 0xd58, 0xeb0};
+constexpr BasicToneLayout kX10Layout = {0xf50, 0xf58, 0xf60, 0x10b8};
+
+// The layout of the backend that was hooked. Null until one installs, which keeps every field access
+// behind the same "is this the LMT table" test the X9 build always had.
+std::atomic<const BasicToneLayout *> activeLayout{nullptr};
 
 // Slot parameters, in MasterLutSlots.Param order.
-enum Param { kContrast, kFxBlue, kMonoPan, kParamCount };
+enum Param { kContrast, kFxBlue, kMonoPan, kGrSaturation, kParamCount };
+
+// The GR bar's saturation row, in its own units: Lut3dDataManager.A stores what BaseMode.x2 was
+// handed, and the bar steps -4..+4 at 10 per step, so -40..+40 is full travel.
+constexpr float kGrSatFull = 40.0f;
 
 /** A cube of n³ RGB entries, planar, channel 0 fastest, as the stock tables. */
 struct Cube {
@@ -89,8 +103,27 @@ struct Cube {
 
 using Stage = std::function<void(float rgb[3])>;
 
+// The same luma-preserving matrix the master slots' colour stages use, driven by the GR saturation
+// row: the GR tone tree's own Sat ladder selects among the SC tables, and the engine reads an SC
+// table as a luminance curve alone (the three channel planes are 1-D, and the three tables on the
+// Sat axis have to change the luminance to do anything at all -- docs/MODULE.md). So the row is made
+// real here, on the composed colours, after CWCM.
+bool grSaturationStage(int value, Stage &stage) {
+    if (value == 0) return false;
+    float amount = std::clamp(value / kGrSatFull, -1.0f, 1.0f);
+    float gain = 1.0f + 0.9f * amount;  // -1 -> 0.1 (nearly grey), +1 -> 1.9
+    stage = [gain](float rgb[3]) {
+        // Rec.2020 luma of the HLG-coded frame: any positive weights keep a neutral neutral.
+        float luma = 0.2627f * rgb[0] + 0.6780f * rgb[1] + 0.0593f * rgb[2];
+        for (int c = 0; c < 3; ++c)
+            rgb[c] = std::clamp(luma + (rgb[c] - luma) * gain, 0.0f, 1.0f);
+    };
+    return true;
+}
+
 struct Slots {
-    std::vector<Stage> pre, post;
+    std::vector<Stage> pre, post;  // master chain around the stock adjustments
+    std::vector<Stage> grPost;     // GR saturation, on the composed colours
 };
 
 std::mutex slotsMutex;
@@ -190,6 +223,8 @@ std::shared_ptr<const Slots> build(const int values[kParamCount]) {
     if (values[kMonoPan] > 0) built->post.push_back(monoPanStage);
     monoPanSelectedFlag = values[kMonoPan] > 0;
     monoPanVariantValue = values[kMonoPan];
+    if (values[kGrSaturation] != 0 && grSaturationStage(values[kGrSaturation], stage))
+        built->grPost.push_back(stage);
     return built;
 }
 
@@ -198,7 +233,8 @@ void run(const std::vector<Stage> &stages, float rgb[3]) {
 }
 
 // Applies the stages to entries [begin, end) of a planar cube of `count` entries, src to dst.
-void applyPlanar(const std::vector<const std::vector<Stage> *> &chain, const float *src, float *dst,
+// An initializer_list keeps this off the heap: the preview calls it four times per frame.
+void applyPlanar(std::initializer_list<const std::vector<Stage> *> chain, const float *src, float *dst,
                  int count, int begin, int end) {
     for (int i = begin; i < end; ++i) {
         float rgb[3] = {src[i], src[i + count], src[i + 2 * count]};
@@ -224,57 +260,123 @@ float *field(void *object, size_t offset) {
     return *reinterpret_cast<float **>(static_cast<char *>(object) + offset);
 }
 
+// Scratch for the pre/post stages. These run per frame -- resize2Rgb four times per preview frame, on
+// four threads -- so allocating a fresh 3*n^3 block each call churned ~1.7 MB per frame at 33^3 and
+// showed up as preview stutter. One buffer per thread, grown in place and reused. The stock merge
+// only reads the [begin, end) slice the stages wrote, so stale entries are never observed.
+float *scratchFor(std::vector<float> &buffer, size_t n) {
+    if (buffer.size() < n) buffer.resize(n);
+    return buffer.data();
+}
+thread_local std::vector<float> captureScratch;
+thread_local std::vector<float> previewScratch;
+
+// A GR frame takes the GR stage as Post, on the composed colours; a master frame takes the master
+// chain. Never both: the contrast stage is the GR tone curve's own, and would land twice.
+const std::vector<Stage> noStages;
+
+struct Chain {
+    const std::vector<Stage> &pre;
+    const std::vector<Stage> &post;
+};
+
+Chain chainFor(const Slots &slots, bool gr) {
+    return gr ? Chain{noStages, slots.grPost} : Chain{slots.pre, slots.post};
+}
+
+// One line per process: proof that the capture path reached the GR stage, and through which entry.
+// The two backends do not agree on it — the X9 engine merges in BasicTone::MergeLutTet_resize, the
+// X10 palette in BasicTone_OGL::load3DLut — so both report rather than leaving the log silent on
+// whichever one the running device happens to use.
+void announceGrMerge(const BasicToneLayout *layout, const Chain &chain, const char *entry) {
+    static std::atomic<bool> announced{false};
+    if (announced.exchange(true)) return;
+    __android_log_print(ANDROID_LOG_INFO, kTag, "GR capture merge via %s on %s: LMT +%#zx, %d stages",
+                        entry, layout == &kX10Layout ? "X10 palette" : "X9 engine", layout->lmt,
+                        static_cast<int>(chain.post.size()));
+}
+
 uintptr_t resize(void *object, float *src, float *lut, float *dst, int nSrc, int nLut) {
+    const BasicToneLayout *layout = activeLayout.load();
     auto active = slots();
-    if (!basicToneMasterFrame() || (active->pre.empty() && active->post.empty()) || src != field(object, kLmtTable)) {
+    const bool gr = basicToneGrFrame();
+    const Chain chain = chainFor(*active, gr);
+    if (!layout || (chain.pre.empty() && chain.post.empty()) || src != field(object, layout->lmt)) {
         return originalResize(object, src, lut, dst, nSrc, nLut);
     }
+    if (gr) announceGrMerge(layout, chain, "resize");
     int count = nSrc * nSrc * nSrc;
-    std::vector<float> input(3 * static_cast<size_t>(count));
-    if (lut == field(object, kScCwcmTable)) {
-        applyPlanar({&active->pre}, src, input.data(), count, 0, count);
-        uintptr_t result = originalResize(object, input.data(), lut, dst, nSrc, nLut);
-        applyPlanar({&active->post}, dst, dst, count, 0, count);
+    float *input = scratchFor(captureScratch, 3 * static_cast<size_t>(count));
+    if (lut == field(object, layout->sc)) {
+        applyPlanar({&chain.pre}, src, input, count, 0, count);
+        uintptr_t result = originalResize(object, input, lut, dst, nSrc, nLut);
+        applyPlanar({&chain.post}, dst, dst, count, 0, count);
         return result;
     }
-    if (lut == field(object, kOdtTable)) {
-        applyPlanar({&active->pre, &active->post}, src, input.data(), count, 0, count);
-        return originalResize(object, input.data(), lut, dst, nSrc, nLut);
+    if (lut == field(object, layout->odt)) {
+        applyPlanar({&chain.pre, &chain.post}, src, input, count, 0, count);
+        return originalResize(object, input, lut, dst, nSrc, nLut);
     }
     return originalResize(object, src, lut, dst, nSrc, nLut);
 }
 
 uintptr_t load3D(void *object, float *src, void *dst, int n) {
+    const BasicToneLayout *layout = activeLayout.load();
     auto active = slots();
-    if (!basicToneMasterFrame() || (active->pre.empty() && active->post.empty()) || src != field(object, kLmtTable)) {
+    const bool gr = basicToneGrFrame();
+    const Chain chain = chainFor(*active, gr);
+    if (!layout || (chain.pre.empty() && chain.post.empty()) || src != field(object, layout->lmt)) {
         return originalLoad3D(object, src, dst, n);
     }
     int count = n * n * n;
-    std::vector<float> input(3 * static_cast<size_t>(count));
-    applyPlanar({&active->pre, &active->post}, src, input.data(), count, 0, count);
-    return originalLoad3D(object, input.data(), dst, n);
+    if (gr) announceGrMerge(layout, chain, "load3D");
+    float *input = scratchFor(captureScratch, 3 * static_cast<size_t>(count));
+    applyPlanar({&chain.pre, &chain.post}, src, input, count, 0, count);
+    return originalLoad3D(object, input, dst, n);
+}
+
+// ---- path probe ----
+//
+// The GR preview composes its table through some other entry than the master one on some builds;
+// these wrappers only count calls (persist.omnicam.lutprobe=1) so a run says which. They never
+// change an argument.
+std::atomic<int> probeCounts[6];
+
+void probeLog(int which, const char *name) {
+    static char flag[PROP_VALUE_MAX] = {0};
+    if (flag[0] == 0 && __system_property_get("persist.omnicam.lutprobe", flag) <= 0) flag[0] = '0';
+    if (flag[0] != '1') return;
+    int n = ++probeCounts[which];
+    if (n <= 3 || n % 200 == 0)
+        __android_log_print(ANDROID_LOG_INFO, "LutProbe", "%s calls=%d", name, n);
 }
 
 // ---- preview ----
 
 using Resize2Rgb = uintptr_t (*)(float *, float *, float *, int, int, int, int);
 Resize2Rgb originalResize2Rgb;
-std::atomic<bool> previewMaster{false};
+// Which mode's table is being composed: 0 none, 1 master, 2 GR (MasterLutSlots.PreviewKind).
+std::atomic<int> previewKind{0};
 std::atomic<bool> previewApplied{false};
 
 uintptr_t resize2Rgb(float *src, float *lut, float *dst, int nSrc, int nLut, int begin, int end) {
+    probeLog(4, "MergeLutTet_resize2rgb");
+    int kind = previewKind.load();
     auto active = slots();
-    if (!previewMaster.load() || (active->pre.empty() && active->post.empty())) {
+    // GR's preview table is saturated in its Java producer (GrToneParams); a native stage here
+    // would run on the same table a second time.
+    const Chain chain = kind == 1 ? Chain{active->pre, active->post} : Chain{noStages, noStages};
+    if (kind == 0 || (chain.pre.empty() && chain.post.empty())) {
         return originalResize2Rgb(src, lut, dst, nSrc, nLut, begin, end);
     }
     previewApplied.store(true);
     previewStages = true;
     int count = nSrc * nSrc * nSrc;
-    // Each call reads only its own [begin, end) of the three planes.
-    std::unique_ptr<float[]> input(new float[3 * static_cast<size_t>(count)]);
-    applyPlanar({&active->pre}, src, input.get(), count, begin, end);
-    uintptr_t result = originalResize2Rgb(input.get(), lut, dst, nSrc, nLut, begin, end);
-    applyInterleaved(active->post, dst, begin, end);
+    // Each call reads only its own [begin, end) of the three planes, and the buffer is per thread.
+    float *input = scratchFor(previewScratch, 3 * static_cast<size_t>(count));
+    applyPlanar({&chain.pre}, src, input, count, begin, end);
+    uintptr_t result = originalResize2Rgb(input, lut, dst, nSrc, nLut, begin, end);
+    applyInterleaved(chain.post, dst, begin, end);
     previewStages = false;
     return result;
 }
@@ -285,15 +387,72 @@ bool monoPanSelected() { return monoPanSelectedFlag; }
 
 int monoPanVariant() { return monoPanVariantValue; }
 
+// ---- path probe wrappers ----
+namespace {
+uintptr_t (*originalResize4)(float *, float *, float *, int, int, int, int);
+uintptr_t (*originalMerge2rgb)(void *, float *, float *, float *, int, int);
+uintptr_t (*originalV2Merge2rgb)(void *, float *, float *, float *, int, int);
+uintptr_t (*originalV2MergePlanar)(void *, float *, float *, int, int);
+
+uintptr_t probeResize4(float *src, float *lut, float *dst, int a, int b, int c, int d) {
+    probeLog(0, "MergeLutTet_resize");
+    return originalResize4(src, lut, dst, a, b, c, d);
+}
+uintptr_t probeMerge2rgb(void *self, float *src, float *lut, float *dst, int a, int b) {
+    probeLog(1, "Param_BasicTone_CPU::MergeLutTet2rgb");
+    return originalMerge2rgb(self, src, lut, dst, a, b);
+}
+uintptr_t probeV2Merge2rgb(void *self, float *src, float *lut, float *dst, int a, int b) {
+    probeLog(2, "Param_BasicTone_CPU_V2::MergeLutTet2rgb");
+    return originalV2Merge2rgb(self, src, lut, dst, a, b);
+}
+uintptr_t probeV2MergePlanar(void *self, float *src, float *lut, int a, int b) {
+    probeLog(3, "Param_BasicTone_CPU_V2::MergeLutTet");
+    return originalV2MergePlanar(self, src, lut, a, b);
+}
+}  // namespace
+
+const BasicToneLayout *basicToneLayout(const char *libraryName) {
+    if (!libraryName) return nullptr;
+    // Exact sonames: "libBasicTonePhotoX9.so" and "libBasicTonePhoto.so" are different files with
+    // different layouts, so the longer name has to be tested first.
+    if (std::strstr(libraryName, "libBasicTonePhotoX9.so")) return &kX9Layout;
+    if (std::strstr(libraryName, "libBasicTonePhoto.so")) return &kX10Layout;
+    return nullptr;
+}
+
 void onLibraryLoadedForLutSlots(HookFunction hook, const char *name, void *handle) {
-    if (std::strstr(name, "libBasicTonePhotoX9.so") && !originalResize) {
+    // The capture half walks BasicTone's own fields, so it needs the layout of the backend that is
+    // actually loaded. Each build ships one: the X9 Ultra the X9 engine, the X8 Ultra the X10
+    // palette build (dlopened on the first capture). Whichever arrives first owns the hooks; the
+    // other is never used for capture on that device.
+    const BasicToneLayout *layout = basicToneLayout(name);
+    if (layout && !originalResize) {
+        activeLayout.store(layout);
         hookExport(hook, handle, "_ZN9BasicTone18MergeLutTet_resizeEPfS0_S0_ii",
                    reinterpret_cast<void *>(resize), reinterpret_cast<void **>(&originalResize), kTag);
         hookExport(hook, handle, "_ZN13BasicTone_OGL9load3DLutIDhEEiPfPT_i",
                    reinterpret_cast<void *>(load3D), reinterpret_cast<void **>(&originalLoad3D), kTag);
+        hookExport(hook, handle, "_Z18MergeLutTet_resizePfS_S_iiii",
+                   reinterpret_cast<void *>(probeResize4),
+                   reinterpret_cast<void **>(&originalResize4), "LutProbe");
+        hookExport(hook, handle, "_ZN19Param_BasicTone_CPU14MergeLutTet2rgbEPfS0_S0_ii",
+                   reinterpret_cast<void *>(probeMerge2rgb),
+                   reinterpret_cast<void **>(&originalMerge2rgb), "LutProbe");
+        hookExport(hook, handle, "_ZN22Param_BasicTone_CPU_V215MergeLutTet2rgbEPfS0_S0_ii",
+                   reinterpret_cast<void *>(probeV2Merge2rgb),
+                   reinterpret_cast<void **>(&originalV2Merge2rgb), "LutProbe");
+        hookExport(hook, handle, "_ZN22Param_BasicTone_CPU_V011MergeLutTetEPfS0_ii",
+                   reinterpret_cast<void *>(probeV2MergePlanar),
+                   reinterpret_cast<void **>(&originalV2MergePlanar), "LutProbe");
+        __android_log_print(ANDROID_LOG_INFO, kTag,
+                            "capture hooks on %s: LMT +%#zx SC +%#zx ODT +%#zx key +%#zx", name,
+                            layout->lmt, layout->sc, layout->odt, layout->cacheKey);
     } else if (std::strstr(name, "libCombineLut.so") && !originalResize2Rgb) {
         hookExport(hook, handle, "_Z22MergeLutTet_resize2rgbPfS_S_iiii",
                    reinterpret_cast<void *>(resize2Rgb), reinterpret_cast<void **>(&originalResize2Rgb), kTag);
+        __android_log_print(ANDROID_LOG_INFO, kTag, "libCombineLut dispatch: hook=%s",
+                            originalResize2Rgb ? "ok" : "MISSING");
     }
 }
 
@@ -308,25 +467,37 @@ Java_local_jiege_hook_masterlut_MasterLutSlots_nativeSetParams(JNIEnv *env, jcla
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_local_jiege_hook_masterlut_MasterLutSlots_nativePreviewBegin(JNIEnv *, jclass, jboolean master) {
+Java_local_jiege_hook_masterlut_MasterLutSlots_nativePreviewBegin(JNIEnv *, jclass, jint kind) {
     previewApplied.store(false);
-    previewMaster.store(master);
+    static int last = -1;
+    if (kind != last) {
+        last = kind;
+        __android_log_print(ANDROID_LOG_INFO, kTag, "preview composition kind=%d", kind);
+    }
+    previewKind.store(kind);
 }
 
 // The returned preview table (interleaved RGB, size³ entries). When the stock skipped the merge (every
 // stock adjustment at zero) it is the LMT itself, and the slots apply as Post(Pre()).
 extern "C" JNIEXPORT void JNICALL
 Java_local_jiege_hook_masterlut_MasterLutSlots_nativePreviewEnd(JNIEnv *env, jclass, jfloatArray table, jint size) {
-    bool master = previewMaster.exchange(false);
+    int kind = previewKind.exchange(0);
     auto active = slots();
-    if (!master || previewApplied.load() || !table || (active->pre.empty() && active->post.empty())) return;
+    const Chain chain = kind == 1 ? Chain{active->pre, active->post} : Chain{noStages, noStages};
+    if (kind == 0 || previewApplied.load() || !table || (chain.pre.empty() && chain.post.empty())) return;
     jsize count = size * size * size;
     if (env->GetArrayLength(table) < 3 * count) return;
-    jfloat *rgb = env->GetFloatArrayElements(table, nullptr);
+    // Pin instead of copy: the table is 3*n^3 floats (431 KB at 33^3) and this runs on every preview
+    // composition. The critical section holds no JNI call and no allocation -- two arithmetic passes
+    // over the pinned block -- so it is a few hundred microseconds at worst.
+    jfloat *rgb = static_cast<jfloat *>(env->GetPrimitiveArrayCritical(table, nullptr));
+    bool critical = rgb != nullptr;
+    if (!rgb) rgb = env->GetFloatArrayElements(table, nullptr);
     if (!rgb) return;
     previewStages = true;
-    applyInterleaved(active->pre, rgb, 0, count);
-    applyInterleaved(active->post, rgb, 0, count);
+    applyInterleaved(chain.pre, rgb, 0, count);
+    applyInterleaved(chain.post, rgb, 0, count);
     previewStages = false;
-    env->ReleaseFloatArrayElements(table, rgb, 0);
+    if (critical) env->ReleasePrimitiveArrayCritical(table, rgb, 0);
+    else env->ReleaseFloatArrayElements(table, rgb, 0);
 }

@@ -204,7 +204,7 @@ final class FillLightCloud {
                 if (stableSince == 0) stableSince = System.currentTimeMillis();
                 if (System.currentTimeMillis() - stableSince >= quiet && now != rejected) {
                     byte[] data = read(photo);
-                    if (data != null && data.length == now && FillLightBake.complete(data)) return data;
+                    if (data != null && data.length == now && local.jiege.hook.common.JpegFile.complete(data)) return data;
                     rejected = now;
                     if (waitingSince == 0) {
                         waitingSince = System.currentTimeMillis();

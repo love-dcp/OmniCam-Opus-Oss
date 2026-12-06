@@ -427,7 +427,7 @@ final class MasterGrain {
                             XposedHelpers.getStaticObjectField(keyClass, "KEY_FILTER_GRAIN_AMOUNT"), grainAmount);
                         XposedHelpers.callMethod(meta, "setParameter",
                             XposedHelpers.getStaticObjectField(keyClass, "KEY_FILTER_GRAIN_SIZE"), String.valueOf(size / 100.0f));
-                        Log.i(TAG, "standard capture grain " + amount + "/" + size + " " + updated);
+                        Log.i(TAG, "standard capture grain " + amount + "/" + size + " send " + grainAmount + " " + updated);
                     } catch (Throwable error) {
                         Log.e(TAG, "standard capture grain failed", error);
                     }

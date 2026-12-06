@@ -58,7 +58,7 @@
               "APS_CAPMODE_REAR_NORMAL"
             ],
             "not_eq":[
-              "paramsHolder->tiltshift_open",
+              "paramsHolder->tilt_shift_type",
               0
             ]
           }
@@ -302,7 +302,7 @@
               true
             ],
             "eq4":[
-              "paramsHolder->tiltshift_open",
+              "paramsHolder->tilt_shift_type",
               0
             ],
             "eq5":[

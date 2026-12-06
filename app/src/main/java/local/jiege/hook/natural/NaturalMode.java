@@ -22,10 +22,23 @@ import local.jiege.settings.ModuleSettings;
  *   soften                   guided-filter eps of the normal-photo tone transfer; absent = stock
  *   sunset_off               present = sunset tuning off (sunset_off.cpp)
  *   gan_off                  present = stage-2 AI super-resolution off (gan_off.cpp)
+ *   lce_off                  present = local contrast enhancement off (natural_lce.cpp)
+ *
+ * The LCE switch keeps its json edit for the devices whose tuning table does have lceStrength, and
+ * additionally raises lce_off: on the Find X8 Ultra the strength is never read from the json, it is
+ * a scalar argument of the OpenCL kernels, so the file is what actually switches it off there.
  */
 public final class NaturalMode {
     private static final String TAG = "NaturalMode";
-    private static final String STOCK_JSON = "/odm/etc/camera/conf_tuning_params.json";
+    /**
+     * The stock tuning json, spelled with a redundant "." so the native remap does not recognise it.
+     * pop_path_remap.cpp serves the edited copy in place of "/odm/etc/camera/conf_tuning_params.json"
+     * for every open in this process; reading through that copy would re-apply the edits already in
+     * it, so a switch turned off could never take its edit back out of the table. The kernel
+     * resolves the "." for us, and deleting the copy first is not an option: the algorithms open the
+     * table while this sync runs, and a copy-less window shows them the stock table.
+     */
+    private static final String STOCK_READ = "/odm/etc/camera/./conf_tuning_params.json";
     private static final File ROOT = new File("/data/user/0/com.oplus.camera/files/jiege/natural");
     private static final long CHECK_INTERVAL_MS = 500;
     /** eps range of the soften slider: 0 % is the stock value, 100 % the softest setting. */
@@ -33,10 +46,15 @@ public final class NaturalMode {
     private static final double EPS_SOFTEST = 1e-3;
 
     private static long checkedAt;
-    private static String appliedConfig = "";
+    // null, not "": with "" the first sync of a fresh process sees wanted == applied and returns
+    // before deleting a conf_tuning_params.json left behind by an earlier run, so switching the
+    // master off kept the edited tuning in force. The other three start as null for the same reason.
+    private static String appliedConfig;
     private static String appliedSoften = "";
     private static Boolean appliedSunset;
     private static Boolean appliedTeleSr;
+    private static Boolean appliedLce;
+    private static Boolean appliedTeleContrast;
     private static native void setSoftenMode(boolean enabled);
 
     private NaturalMode() {}
@@ -71,6 +89,40 @@ public final class NaturalMode {
         syncSoften(on ? Settings.getInt(ModuleSettings.NATURAL_SOFTEN) : 0);
         syncSunset(on && Settings.get(ModuleSettings.NATURAL_NO_SUNSET));
         syncTeleSr(on && Settings.get(ModuleSettings.NATURAL_NO_TELE_SR));
+        syncLce(on && Settings.get(ModuleSettings.NATURAL_NO_LCE));
+        syncTeleContrast(on && Settings.get(ModuleSettings.NATURAL_NO_TELE_CONTRAST));
+    }
+
+    private static void syncLce(boolean off) {
+        if (Boolean.valueOf(off).equals(appliedLce)) return;
+        File target = new File(ROOT, "lce_off");
+        try {
+            if (off) write(target, "1"); else target.delete();
+            appliedLce = off;
+            Log.i(TAG, "local contrast enhancement " + (off ? "off" : "stock"));
+        } catch (IOException error) {
+            Log.e(TAG, "local contrast enhancement", error);
+            target.delete();
+            appliedLce = null;
+        }
+    }
+
+    /**
+     * The high-zoom half of the same strength (native: natural_mode.cpp, applied from 10x up). The X8 Ultra
+     * tuning table has no highZoomLceContrastParam, so this file is what switches it off there.
+     */
+    private static void syncTeleContrast(boolean off) {
+        if (Boolean.valueOf(off).equals(appliedTeleContrast)) return;
+        File target = new File(ROOT, "tele_contrast_off");
+        try {
+            if (off) write(target, "1"); else target.delete();
+            appliedTeleContrast = off;
+            Log.i(TAG, "high-zoom contrast " + (off ? "off" : "stock"));
+        } catch (IOException error) {
+            Log.e(TAG, "high-zoom contrast", error);
+            target.delete();
+            appliedTeleContrast = null;
+        }
     }
 
     private static void syncTeleSr(boolean off) {
@@ -110,14 +162,14 @@ public final class NaturalMode {
             if (wanted.isEmpty()) {
                 target.delete();
             } else {
-                write(target, NaturalConfig.apply(read(new File(STOCK_JSON)), noAiDetail, noLce, noTeleContrast));
+                write(target, NaturalConfig.apply(read(new File(STOCK_READ)), noAiDetail, noLce, noTeleContrast));
             }
             appliedConfig = wanted;
             Log.i(TAG, "tuning json: " + (wanted.isEmpty() ? "stock" : wanted));
         } catch (Exception error) {
             Log.e(TAG, "tuning json", error);
             target.delete();
-            appliedConfig = "";
+            appliedConfig = null;
         }
     }
 

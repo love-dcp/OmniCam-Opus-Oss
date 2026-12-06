@@ -6,6 +6,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 import local.jiege.hook.common.CameraLogMirror;
 import local.jiege.hook.common.DeviceProfile;
 import local.jiege.hook.common.Log;
+import local.jiege.hook.common.Settings;
 import local.jiege.hook.common.Symbols;
 import local.jiege.hook.aicomposition.AiComposition;
 import local.jiege.hook.aicomposition.CompositionEntryColumn;
@@ -28,6 +29,7 @@ import local.jiege.hook.gallery.VideoOliveDuration;
 import local.jiege.hook.gallery.WatermarkSeriesUnlock;
 import local.jiege.hook.preview.ProFocusPeaking;
 import local.jiege.hook.preview.ViewfinderHdr;
+import local.jiege.settings.ModuleSettings;
 import local.jiege.hook.guard.UnmountedGuard;
 import local.jiege.hook.highpixel.HighPixel200mFace;
 import local.jiege.hook.highpixel.HighPixelEffects;
@@ -51,6 +53,7 @@ import local.jiege.hook.shutter.ShutterSound;
 import local.jiege.hook.shutter.ShutterSoundChoice;
 import local.jiege.hook.softlight.SoftLight;
 import local.jiege.hook.tilt.TiltShiftCapture;
+import local.jiege.hook.tilt.TiltShiftSave;
 import local.jiege.hook.unlock25mp.Unlock25mp;
 import local.jiege.hook.watermark.ModelSpoof;
 import local.jiege.hook.watermark.VideoWatermarkGuard;
@@ -164,13 +167,33 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
             // X8U: three feature keys the platform answers false, which is what keeps 哈苏超清 out
             // of the mode grid and the palette panel out of every mode. Both answers are made at
             // CameraConfig, the only place this build reads them (docs/X8U.md).
+            // 调色盘: one switch for the three modes that have one here -- the module's dial in 大师
+            // and the stock palette in 照片 / 人像. Off drops both install points, so the palette
+            // keys keep their stock (false) answer and the dial is never built. HighPixelSupport
+            // stays: 哈苏超清's filter row is ours and only its palette half follows the switch.
+            final boolean palette = Settings.get(ModuleSettings.PALETTE);
+            if (!palette) Log.i("ModuleEntry", "调色盘 off (" + ModuleSettings.PALETTE + "=false)");
             if (!x9u) {
-                Log.guard("PaletteFeatureSwitch", "palette feature switch", () -> PaletteFeatureSwitch.installCamera(classLoader));
+                if (palette) {
+                    Log.guard("PaletteFeatureSwitch", "palette feature switch", () -> PaletteFeatureSwitch.installCamera(classLoader));
+                }
                 Log.guard("HighPixelSupport", "high pixel support", () -> HighPixelSupport.installCamera(classLoader));
-                Log.guard("MasterPalette", "master palette", () -> local.jiege.hook.master.MasterPalette.installCamera(classLoader, Symbols.get()));
+                if (palette) {
+                    Log.guard("MasterPalette", "master palette", () -> local.jiege.hook.master.MasterPalette.installCamera(classLoader, Symbols.get()));
+                }
             }
             Log.guard("HighPixelEffects", "high pixel filters", () -> HighPixelEffects.installCamera(classLoader));
-            if (x9u) TiltShiftCapture.installCamera(classLoader);
+            // Both models: payload_pkj110 carries the tilt_shift_mode rows and tools/patch_tilt_mfnr.py
+            // writes the MFNR node into its decision tree, so the capture hooks apply on the X8 Ultra
+            // as well. Each of the two hooks guards itself, so a missing class only costs that half.
+            Log.guard("TiltShiftCapture", "tilt-shift capture", () -> TiltShiftCapture.installCamera(classLoader));
+            // The capture engine on this build has no tilt-shift implementation at all (it reaches
+            // for libCaptureBokeh.so, which the ODM does not ship), so the band used to be drawn on the
+            // saved still instead. As of 3.2.02 that is off by default: the camera's own tilt capture
+            // comes out in false colour, and a band on a broken frame is not worth shipping. The hook
+            // stays installed so the route can be turned back on for another firmware
+            // (persist.omnicam.tiltshift.blur=1).
+            Log.guard("TiltShiftSave", "tilt-shift band", () -> TiltShiftSave.install(classLoader));
             Log.guard("SeamlessBlurGuard", "seamless blur guard", () -> SeamlessBlurGuard.installCamera(classLoader));
             // The shutter's own 648 MB free-RAM floor, which this build sits under most of the
             // time (the swap file alone holds 8 GB of the 12 GB). Ported from Muse r580.
@@ -201,6 +224,16 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
                 Log.guard("LogLut", "log lut", () -> LogLut.installCamera(classLoader));
             }
             Log.guard("NaturalMode", "natural mode", () -> NaturalMode.installCamera(classLoader));
+            // "关闭超长焦 AI 超分": on the X8 Ultra the stage-2 route hook has no symbol, but the
+            // APS capture list still carries the upscale node from 20x on, and that list is editable
+            // here. Guarded like the rest, so a build without ApsProcessor only costs this row.
+            Log.guard("NaturalCapture", "natural capture",
+                () -> local.jiege.hook.natural.NaturalCapture.installCamera(classLoader));
+            // The native half of the softening only works where the HDRTransform library has the
+            // TmcDownTransModule symbol and a 1e-7 immediate. X8U has neither, so the slider is
+            // honoured on the saved still instead (plain photo mode only). Guarded, so a build
+            // where the class is missing only costs that half.
+            Log.guard("NaturalSoften", "natural soften", () -> local.jiege.hook.natural.NaturalSoftenSave.install(classLoader));
             Log.guard("Unlock25mp", "unlock 25mp", () -> Unlock25mp.installCamera(classLoader));
             // Photo in-sensor zoom: the session parameter the app never sets (ported from Muse r580).
             Log.guard("PhotoIzoom", "photo in-sensor zoom", () -> PhotoIzoom.installCamera(classLoader));
@@ -210,12 +243,16 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
             Log.guard("XpanViewfinderClean", "xpan viewfinder clean", () -> XpanViewfinderClean.installCamera(classLoader));
             Log.guard("VideoWatermarkGuard", "video watermark guard", () -> VideoWatermarkGuard.installCamera(classLoader));
             Log.guard("SoftLight", "physical soft light", () -> SoftLight.installCamera(classLoader));
+            // The module's own effect values (grain amount / size, contrast) are plain preferences
+            // kept per preset, and the preset lifecycle they sit in is stock Java: neither depends on
+            // the backend, so this installs on X8U as well. It supplies the ClassLoader the store
+            // needs — without it the grain panel throws ClassNotFoundException on DataManager.
+            Log.guard("ModuleEffects", "module effect values", () -> ModuleEffects.installCamera(classLoader));
             // The LUT slots live on the X9 BasicTone backend's class layout (+0xd48 / +0xd50 /
             // +0xd58) and are composed into the stock merge; X8U keeps its own backend, so nothing
             // is installed there — not even the native hooks (native_entry.cpp checks too).
             if (x9u) {
                 Log.guard("MasterLutSlots", "master LUT slots", () -> MasterLutSlots.installCamera(classLoader));
-                Log.guard("ModuleEffects", "module effect values", () -> ModuleEffects.installCamera(classLoader));
                 Log.guard("MasterContrast", "master contrast", () -> MasterContrast.installCamera(classLoader));
             }
             Log.guard("AiComposition", "ai composition", () -> AiComposition.installCamera(classLoader));

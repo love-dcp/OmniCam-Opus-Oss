@@ -53,6 +53,10 @@ internal fun OtherModesScreen(
             // camera build the session parameters take the whole app down on every shutter. The
             // row stays visible so the reason is on screen, but it cannot be switched on.
             val izoomAvailable = remember { !DeviceProfile.isPkj110() }
+            // X8U's HybridRaw tuning json and libraries differ from the X9 Ultra's: four of the
+            // natural switches have no counterpart there (see docs/NATURAL.md). Say so on the row
+            // instead of letting the switch look like it does something.
+            val naturalSupported = izoomAvailable
             if (!izoomAvailable) {
                 LaunchedEffect(Unit) {
                     if (store.get(ModuleSettings.PHOTO_IZOOM)) {
@@ -100,6 +104,12 @@ internal fun OtherModesScreen(
                             store = store,
                             key = ModuleSettings.NATURAL_NO_LCE,
                             title = "关闭局部对比度增强（LCE）",
+                            // X8U's HybridRaw tuning json has no lceStrength key and nothing else in it is
+                            // a plain LCE switch, so the strength is zeroed where it enters the algorithm:
+                            // the first float argument of TmcLdrEnhance::enhance (natural_mode.cpp).
+                            // Measured on PKJ110: centre-region local contrast drops ~33 %, global tone,
+                            // brightness percentiles and saturation stay within ~1.5 %.
+                            summary = "局部反差降约三成，全局亮度色调不动",
                         )
                         UiDivider()
                         CouiSettingSwitch(
@@ -113,24 +123,49 @@ internal fun OtherModesScreen(
                             store = store,
                             key = ModuleSettings.NATURAL_NO_TELE_CONTRAST,
                             title = "关闭长焦反差增强",
-                            summary = "10× 以上关闭局部提反差，消除亮边光晕与过锐感",
+                            // Same strength as the LCE switch (the first float of TmcLdrEnhance::enhance),
+                            // but gated on the zoom bar's 35 mm equivalent focal length: it is zeroed only
+                            // from 10x (230 mm) up, which is what the X9 Ultra table's
+                            // highZoomLceContrastParam buckets do. Below 10x the instruction is restored.
+                            // Measured on PKJ110 at 30x: centre local contrast -25 %, mid-tone +15 %.
+                            summary = "10× 以上关掉局部提反差，广角端不受影响",
                         )
                         UiDivider()
                         CouiSettingSwitch(
                             store = store,
                             key = ModuleSettings.NATURAL_NO_TELE_SR,
                             title = "关闭超长焦 AI 超分",
-                            summary = "20× 以上禁用生成式补细节，仅做常规放大",
+                            summary = if (naturalSupported) {
+                                "20× 以上禁用生成式补细节，仅做常规放大"
+                            } else {
+                                "本机 HybridRaw 未接入超分路线，无对象可关"
+                            },
                         )
                         UiDivider()
                         CouiSettingPercent(
                             store = store,
                             key = ModuleSettings.NATURAL_SOFTEN,
                             title = "进一步柔化",
-                            summary = "仅作用于普通拍照模式",
+                            // X8U has no eps site in its HDRTransform library, so the slider is
+                            // applied to the saved still instead (hook/natural/NaturalSoftenSave).
+                            summary = if (naturalSupported) {
+                                "仅作用于普通拍照模式"
+                            } else {
+                                "本机改为在成片上柔化（仅普通拍照模式）"
+                            },
                         )
                     }
                 }
+            }
+        }
+        item(key = "tilt") {
+            UiGroup(title = "移轴") {
+                UiInfoRow(
+                    title = "取景有移轴，成片不支持",
+                    summary = "本机固件在移轴模式下出不了可用的成片：切到该模式拍出的照片要么缺蓝偏色、" +
+                        "要么整张橙色（相机自己的草稿就坏了），而取景框是相机自带的 GL 实现、一直是正常的。" +
+                        "模块不再改写移轴成片，也不再试图补库。",
+                )
             }
         }
         item(key = "high_pixel") {
@@ -138,8 +173,8 @@ internal fun OtherModesScreen(
                 CouiSettingSwitch(
                     store = store,
                     key = ModuleSettings.HIGH_PIXEL_EFFECTS,
-                    title = "哈苏超清滤镜与调色盘",
-                    summary = "在取景框角落启用滤镜、调色盘与柔光",
+                    title = "哈苏超清滤镜",
+                    summary = "在取景框角落启用滤镜与柔光",
                 )
                 if (ModuleSettings.available(ModuleSettings.HIGH_PIXEL_200M_NO_FACE)) {
                     UiDivider()

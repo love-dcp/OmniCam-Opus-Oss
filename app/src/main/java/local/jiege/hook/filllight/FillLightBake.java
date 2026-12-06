@@ -8,6 +8,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
+import local.jiege.hook.common.JpegFile;
 import local.jiege.hook.common.Log;
 
 /**
@@ -104,13 +105,13 @@ final class FillLightBake {
     /** Reads the photo, multiplies the gain in and writes it back; returns the size written. */
     private static long apply(Context context, File photo, byte[] sent, Gain gain)
         throws java.io.IOException {
-        byte[] original = readAll(photo);
+        byte[] original = JpegFile.readAll(photo);
         if (original == null) {
             Log.i(TAG, "cannot read " + photo.getName());
             return -1;
         }
         if (!aligns(original, sent, gain)) return -1;
-        if (!complete(original)) {
+        if (!JpegFile.complete(original)) {
             // Half a picture: the frames the block points at are not in the file. Waiting a moment
             // and reading again is the watch's job, so nothing is written now.
             Log.i(TAG, photo.getName() + " is " + original.length + " B and not whole, not baking yet");
@@ -122,7 +123,7 @@ final class FillLightBake {
             Log.i(TAG, "render failed for " + photo.getName());
             return -1;
         }
-        if (!framesSane(baked)) {
+        if (!JpegFile.framesSane(baked)) {
             Log.i(TAG, "multi-picture offsets do not line up after the rewrite, not writing");
             return -1;
         }
@@ -250,252 +251,6 @@ final class FillLightBake {
             Thread.sleep(millis);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-        }
-    }
-
-    /**
-     * Whether the file is finished, as opposed to merely no longer growing.
-     *
-     * <p>Those are different questions, and the camera makes the difference matter: it posts a small
-     * draft under the final name and writes the full picture over it seconds later, so a size that
-     * has stopped moving proves nothing. What does prove something is the file's own account of
-     * itself. The multi-picture block and the XMP item directory both come with the headers, before
-     * the data they describe, and both say how much sits behind the still; a draft announces those
-     * bytes and does not carry them. So the check is simply whether the promise is kept.
-     *
-     * <p>A file that declares nothing behind the still passes: there is nothing to wait for. That
-     * keeps modes and firmware that write a plain single picture working unchanged.
-     */
-    static boolean complete(byte[] jpeg) {
-        if (jpeg == null || jpeg.length < 4096) return false;
-        if ((jpeg[0] & 0xFF) != 0xFF || (jpeg[1] & 0xFF) != 0xD8) return false;
-        int end = mainEnd(jpeg);
-        if (end <= 0) {
-            Log.i(TAG, "no end of image in " + jpeg.length + " B, the file is still being written");
-            return false;
-        }
-        if (!framesSane(jpeg)) {
-            Log.i(TAG, "a picture the block points at is not in the file yet");
-            return false;
-        }
-        return containerInside(jpeg, end);
-    }
-
-    /**
-     * Whether the items the XMP item directory lists behind the still are all there. Their lengths
-     * are summed rather than matched one by one: the directory leaves the still itself without a
-     * length and measures it from the end of the file, so only the total is well defined.
-     */
-    private static boolean containerInside(byte[] jpeg, int end) {
-        String xmp = xmp(jpeg);
-        if (xmp == null) return true;
-        long promised = 0;
-        for (int at = xmp.indexOf("Semantic=\""); at >= 0; at = xmp.indexOf("Semantic=\"", at + 1)) {
-            int close = xmp.indexOf('"', at + 10);
-            if (close < 0) break;
-            if ("Primary".equals(xmp.substring(at + 10, close))) continue;
-            // the item's length follows its semantic, unless the next item starts first
-            int length = xmp.indexOf("Length=\"", close);
-            int next = xmp.indexOf("Semantic=\"", close);
-            if (length < 0 || (next >= 0 && next < length)) continue;
-            int digits = length + 8;
-            int stop = digits;
-            while (stop < xmp.length() && xmp.charAt(stop) >= '0' && xmp.charAt(stop) <= '9') stop++;
-            try {
-                promised += Long.parseLong(xmp.substring(digits, stop));
-            } catch (NumberFormatException noLength) {
-                // an item without a usable length says nothing about where the file ends
-            }
-        }
-        long carried = jpeg.length - end;
-        if (promised > carried) {
-            Log.i(TAG, "the file announces " + promised + " B behind the still but carries "
-                + carried + " B");
-            return false;
-        }
-        return true;
-    }
-
-    /** The XMP packet as text, or null when the file carries none that describes a container. */
-    private static String xmp(byte[] jpeg) {
-        int at = 2;
-        int limit = Math.min(jpeg.length, 512 * 1024);
-        while (at + 4 <= limit && (jpeg[at] & 0xFF) == 0xFF) {
-            int marker = jpeg[at + 1] & 0xFF;
-            if (marker == 0xDA) break;
-            int length = ((jpeg[at + 2] & 0xFF) << 8) | (jpeg[at + 3] & 0xFF);
-            if (length < 2) break;
-            if (marker == 0xE1 && at + 2 + length <= jpeg.length) {
-                String packet = new String(jpeg, at + 4, length - 2,
-                    java.nio.charset.StandardCharsets.ISO_8859_1);
-                if (packet.contains("<x:xmpmeta") && packet.contains("Container:Directory")) {
-                    return packet;
-                }
-            }
-            at += 2 + length;
-        }
-        return null;
-    }
-
-    /**
-     * Re-attaches whatever the camera stored behind the main image, and shifts the offsets that point
-     * at it.
-     *
-     * <p>The still is not the whole file. Behind it the camera keeps a second picture - the HDR gain
-     * map, at half size - and, when the live photo is on, the video the gallery plays. Their lengths
-     * and positions are written down twice: as offsets in the multi-picture block (APP2, "MPF"),
-     * relative to that block's own byte order mark, and as an item directory in the XMP, where the
-     * still itself carries no length and is implied by the size of the file. Re-encoding the still
-     * changes its length, so everything behind it moves; the MPF offsets have to move with it, and
-     * the XMP directory stays correct on its own because it measures the still from the end of the
-     * file rather than from the front.
-     */
-    private static byte[] withTrailing(byte[] file, byte[] main) {
-        int end = mainEnd(file);
-        if (end <= 0 || end >= file.length) return main;
-        int delta = main.length - end;
-        int entries = shiftMpf(main, main.length, delta);
-        Log.i(TAG, "main image " + end + " -> " + main.length + " B, keeping "
-            + (file.length - end) + " B of extra frames, mpf entries " + entries);
-        byte[] out = new byte[main.length + file.length - end];
-        System.arraycopy(main, 0, out, 0, main.length);
-        System.arraycopy(file, end, out, main.length, file.length - end);
-        return out;
-    }
-    /**
-     * Every picture listed in a multi-picture block must really start where the block says. A block
-     * that survived the rewrite with stale offsets - or a second copy of it - would leave the gallery
-     * reading a frame out of the middle of the still, so this is checked before anything is written.
-     */
-    private static boolean framesSane(byte[] jpeg) {
-        for (int at = 0; at + 4 < Math.min(jpeg.length, 128 * 1024); at++) {
-            if (jpeg[at] != 'M' || jpeg[at + 1] != 'P' || jpeg[at + 2] != 'F' || jpeg[at + 3] != 0) {
-                continue;
-            }
-            int tiff = at + 4;
-            if (tiff + 8 > jpeg.length) return false;
-            boolean big = jpeg[tiff] == 'M';
-            int ifd = tiff + number(jpeg, tiff + 4, big, 4);
-            if (ifd + 2 > jpeg.length) return false;
-            int tags = number(jpeg, ifd, big, 2);
-            for (int i = 0; i < tags; i++) {
-                int entry = ifd + 2 + i * 12;
-                if (entry + 12 > jpeg.length) return false;
-                if (number(jpeg, entry, big, 2) != 0xB002) continue;
-                int base = tiff + number(jpeg, entry + 8, big, 4);
-                int images = number(jpeg, entry + 4, big, 4) / 16;
-                for (int k = 1; k < images; k++) {
-                    int slot = base + k * 16;
-                    if (slot + 12 > jpeg.length) return false;
-                    int size = number(jpeg, slot + 4, big, 4);
-                    int start = tiff + number(jpeg, slot + 8, big, 4);
-                    if (start + 2 > jpeg.length) return false;
-                    if ((jpeg[start] & 0xFF) != 0xFF || (jpeg[start + 1] & 0xFF) != 0xD8) return false;
-                    if (size <= 0 || start + size > jpeg.length) return false;
-                }
-            }
-        }
-        return true;
-    }
-
-    /** Offset just past the main image's end-of-image marker, or -1 when it cannot be found. */
-    private static int mainEnd(byte[] file) {
-        int at = 2;
-        while (at + 4 <= file.length && (file[at] & 0xFF) == 0xFF) {
-            int marker = file[at + 1] & 0xFF;
-            if (marker == 0xDA) break;
-            if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
-                at += 2;
-                continue;
-            }
-            int length = ((file[at + 2] & 0xFF) << 8) | (file[at + 3] & 0xFF);
-            if (length < 2) return -1;
-            at += 2 + length;
-        }
-        // in the scan itself FF is either stuffed (00) or a restart mark, so FFD9 only marks the end
-        for (int i = at; i + 1 < file.length; i++) {
-            if ((file[i] & 0xFF) == 0xFF && (file[i + 1] & 0xFF) == 0xD9) return i + 2;
-        }
-        return -1;
-    }
-
-    /**
-     * Rewrites the multi-picture block for a main image of {@code mainLength} bytes: the first entry
-     * carries the main image's size, every other entry its position. Returns the number of entries
-     * touched, 0 when the picture carries no such block.
-     */
-    private static int shiftMpf(byte[] jpeg, int mainLength, int delta) {
-        int at = 2;
-        while (at + 8 <= jpeg.length && (jpeg[at] & 0xFF) == 0xFF) {
-            int marker = jpeg[at + 1] & 0xFF;
-            if (marker == 0xDA) break;
-            int length = ((jpeg[at + 2] & 0xFF) << 8) | (jpeg[at + 3] & 0xFF);
-            if (length < 2) break;
-            if (marker == 0xE2 && jpeg[at + 4] == 'M' && jpeg[at + 5] == 'P'
-                && jpeg[at + 6] == 'F' && jpeg[at + 7] == 0) {
-                return shiftEntries(jpeg, at + 8, mainLength, delta);
-            }
-            at += 2 + length;
-        }
-        return 0;
-    }
-
-    private static int shiftEntries(byte[] jpeg, int tiff, int mainLength, int delta) {
-        boolean big = jpeg[tiff] == 'M';
-        int ifd = tiff + number(jpeg, tiff + 4, big, 4);
-        int tags = number(jpeg, ifd, big, 2);
-        for (int i = 0; i < tags; i++) {
-            int entry = ifd + 2 + i * 12;
-            if (entry + 12 > jpeg.length) return 0;
-            if (number(jpeg, entry, big, 2) != 0xB002) continue;
-            int bytes = number(jpeg, entry + 4, big, 4);
-            int base = tiff + number(jpeg, entry + 8, big, 4);
-            int images = bytes / 16;
-            for (int k = 0; k < images; k++) {
-                int slot = base + k * 16;
-                if (slot + 12 > jpeg.length) return k;
-                if (k == 0) {
-                    write(jpeg, slot + 4, mainLength, big, 4);
-                } else {
-                    write(jpeg, slot + 8, number(jpeg, slot + 8, big, 4) + delta, big, 4);
-                }
-            }
-            return images;
-        }
-        return 0;
-    }
-
-    private static int number(byte[] data, int at, boolean big, int size) {
-        int value = 0;
-        for (int i = 0; i < size; i++) {
-            int octet = data[at + i] & 0xFF;
-            value = big ? (value << 8) | octet : value | (octet << (8 * i));
-        }
-        return value;
-    }
-
-    private static void write(byte[] data, int at, int value, boolean big, int size) {
-        for (int i = 0; i < size; i++) {
-            int octet = big ? (value >>> (8 * (size - 1 - i))) & 0xFF : (value >>> (8 * i)) & 0xFF;
-            data[at + i] = (byte) octet;
-        }
-    }
-
-    private static byte[] readAll(File photo) {
-        try {
-            byte[] data = new byte[(int) photo.length()];
-            try (java.io.FileInputStream in = new java.io.FileInputStream(photo)) {
-                int read = 0;
-                while (read < data.length) {
-                    int got = in.read(data, read, data.length - read);
-                    if (got <= 0) break;
-                    read += got;
-                }
-                return read == data.length ? data : null;
-            }
-        } catch (Throwable error) {
-            Log.e(TAG, "read failed for " + photo.getName(), error);
-            return null;
         }
     }
 
@@ -656,13 +411,10 @@ final class FillLightBake {
             ByteArrayOutputStream out = new ByteArrayOutputStream(16 * 1024 * 1024);
             if (!full.compress(Bitmap.CompressFormat.JPEG, QUALITY, out)) return null;
             byte[] encoded = out.toByteArray();
-            Meta meta = metadata(original);
-            if (meta == null) return encoded;
-            Log.i(TAG, "keeping " + meta.count + " metadata segments, " + meta.bytes.length + " B");
-            byte[] result = splice(meta.bytes, encoded);
             // this byte array is about to replace a photo, so it gets checked before it is written
-            if (!verify(result, full.getWidth(), full.getHeight())) return null;
-            return withTrailing(original, result);
+            byte[] result = JpegFile.keepEverything(original, encoded);
+            if (!JpegFile.verify(result, full.getWidth(), full.getHeight())) return null;
+            return result;
         } catch (Throwable error) {
             Log.e(TAG, "render failed", error);
             return null;
@@ -705,146 +457,6 @@ final class FillLightBake {
             }
             if (touched) bitmap.setPixels(row, 0, w, 0, y, w, 1);
         }
-    }
-
-    /**
-     * Every marker segment the camera put in front of the image data - Exif, XMP, the ICC profile,
-     * and the vendor blocks (OPPO writes two APP4 "QTI Debug Metadata" segments, and a live photo
-     * hangs its multi-picture MPF block on APP2). Null if the file carries none.
-     */
-    private static Meta metadata(byte[] original) {
-        try {
-            // headers live at the front: 4 MB is far more than the ~90 KB this camera writes
-            int read = Math.min(original.length, 4 * 1024 * 1024);
-            if (read < 8) return null;
-            ByteArrayOutputStream out = new ByteArrayOutputStream(128 * 1024);
-            int count = 0;
-            int at = 2;
-            while (at + 4 <= read && (original[at] & 0xFF) == 0xFF) {
-                int marker = original[at + 1] & 0xFF;
-                if (marker == 0xDA) break;
-                if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
-                    at += 2;
-                    continue;
-                }
-                int length = ((original[at + 2] & 0xFF) << 8) | (original[at + 3] & 0xFF);
-                if (length < 2) break;
-                int end = Math.min(read, at + 2 + length);
-                if ((marker >= 0xE0 && marker <= 0xEF) || marker == 0xFE) {
-                    out.write(original, at, end - at);
-                    count++;
-                }
-                at += 2 + length;
-            }
-            if (count == 0) return null;
-            return new Meta(count, out.toByteArray());
-        } catch (Throwable error) {
-            Log.e(TAG, "metadata read failed", error);
-            return null;
-        }
-    }
-
-    /**
-     * Ours, with the camera's metadata segments re-emitted right behind SOI.
-     *
-     * <p>Only the main scan of the re-encoded picture is taken: the encoder in this process emits a
-     * multi-picture file of its own (a second frame behind the still), and copying it wholesale
-     * would leave the photo with two pictures where the camera put one. Any multi-picture block the
-     * encoder wrote is dropped too - the one carried over from the original file is the one that
-     * describes this photo.
-     */
-    private static byte[] splice(byte[] meta, byte[] encoded) {
-        try {
-            int at = imageData(encoded);
-            int end = firstEoi(encoded);
-            if (end <= 0 || end < at) end = encoded.length;
-            ByteArrayOutputStream out = new ByteArrayOutputStream(encoded.length + meta.length);
-            out.write(encoded, 0, 2);
-            out.write(meta, 0, meta.length);
-            int cursor = at;
-            while (cursor + 4 <= end && (encoded[cursor] & 0xFF) == 0xFF) {
-                int marker = encoded[cursor + 1] & 0xFF;
-                if (marker == 0xDA) break;
-                int length = ((encoded[cursor + 2] & 0xFF) << 8) | (encoded[cursor + 3] & 0xFF);
-                if (length < 2) break;
-                boolean mpf = marker == 0xE2 && length > 6
-                    && encoded[cursor + 4] == 'M' && encoded[cursor + 5] == 'P'
-                    && encoded[cursor + 6] == 'F' && encoded[cursor + 7] == 0;
-                if (!mpf) out.write(encoded, cursor, 2 + length);
-                cursor += 2 + length;
-            }
-            out.write(encoded, cursor, end - cursor);
-            return out.toByteArray();
-        } catch (Throwable error) {
-            Log.e(TAG, "splice failed", error);
-            return encoded;
-        }
-    }
-
-    /** Offset just past the first end-of-image mark, or -1 when the buffer carries none. */
-    private static int firstEoi(byte[] jpeg) {
-        for (int i = Math.max(0, imageData(jpeg)); i + 1 < jpeg.length; i++) {
-            if ((jpeg[i] & 0xFF) == 0xFF && (jpeg[i + 1] & 0xFF) == 0xD9) return i + 2;
-        }
-        return -1;
-    }
-
-    /**
-     * Offset of the first marker that is not a header segment - the encoder's own JFIF/ICC blocks are
-     * dropped by starting here, so the photo does not end up with two Exif blocks and two profiles.
-     * Everything from that point on (quantisation tables, frame header, Huffman tables, scan) is the
-     * picture itself and must be kept, or the file will not even decode.
-     */
-    private static int imageData(byte[] jpeg) {
-        int at = 2;
-        while (at + 4 <= jpeg.length && (jpeg[at] & 0xFF) == 0xFF) {
-            int marker = jpeg[at + 1] & 0xFF;
-            boolean header = (marker >= 0xE0 && marker <= 0xEF) || marker == 0xFE
-                || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) || marker == 0xD8;
-            if (!header) break;
-            int length = ((jpeg[at + 2] & 0xFF) << 8) | (jpeg[at + 3] & 0xFF);
-            if (length < 2) break;
-            at += 2 + length;
-        }
-        return Math.min(at, jpeg.length);
-    }
-
-    /**
-     * A last look at the bytes before they replace a photo. The frame header and the quantisation
-     * tables have to still be in front of the scan and the file has to end in an end-of-image mark;
-     * a splice that cut one of them would leave a file no decoder can open.
-     */
-    private static boolean verify(byte[] jpeg, int width, int height) {
-        BitmapFactory.Options probe = new BitmapFactory.Options();
-        probe.inJustDecodeBounds = true;
-        BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, probe);
-        if (probe.outWidth != width || probe.outHeight != height) {
-            Log.i(TAG, "verify: bounds " + probe.outWidth + "x" + probe.outHeight
-                + ", wanted " + width + "x" + height);
-            return false;
-        }
-        boolean tables = false;
-        boolean frame = false;
-        int at = 2;
-        while (at + 4 <= jpeg.length && (jpeg[at] & 0xFF) == 0xFF) {
-            int marker = jpeg[at + 1] & 0xFF;
-            if (marker == 0xDA) break;
-            if (marker == 0xDB) tables = true;
-            // SOF0..SOF15, but not DHT (C4), JPG (C8) or DAC (CC)
-            if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC) {
-                frame = true;
-            }
-            int length = ((jpeg[at + 2] & 0xFF) << 8) | (jpeg[at + 3] & 0xFF);
-            if (length < 2) break;
-            at += 2 + length;
-        }
-        boolean eoi = jpeg.length > 4 && (jpeg[jpeg.length - 2] & 0xFF) == 0xFF
-            && (jpeg[jpeg.length - 1] & 0xFF) == 0xD9;
-        if (!tables || !frame || !eoi) {
-            Log.i(TAG, "verify: tables=" + tables + " frame=" + frame + " eoi=" + eoi);
-            return false;
-        }
-        return true;
     }
 
     /** Only with persist.omnicam.filldebug=1: keeps the untouched file next to it. */
@@ -890,17 +502,6 @@ final class FillLightBake {
             return !"0".equals(String.valueOf(value).trim());
         } catch (Throwable error) {
             return false;
-        }
-    }
-
-    /** The marker segments of the original file, ready to be written back verbatim. */
-    private static final class Meta {
-        final int count;
-        final byte[] bytes;
-
-        Meta(int count, byte[] bytes) {
-            this.count = count;
-            this.bytes = bytes;
         }
     }
 

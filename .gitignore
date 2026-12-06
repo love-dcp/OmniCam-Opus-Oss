@@ -17,6 +17,15 @@ __pycache__/
 # disassembly scratch (re-extractable from the APK / device)
 /work/
 
+# local analysis scratch: pulled dumps, screenshots, before/after snapshots
+/tmp/
+/snapshot/
+/.tmp_shots/
+/.acl-diagnostics/
+/cam*.png
+/shot*.jpg
+/m6.png
+
 # built straight into the module payload by CMake
 /module/payload/monopan/monopan_helper
 /module/payload/master_color/film_cache/

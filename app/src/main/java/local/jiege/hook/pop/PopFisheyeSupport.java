@@ -17,14 +17,15 @@ import local.jiege.hook.common.Log;
  * whatever mode it had been sitting in, which reads as "the fish-eye button switches to Hasselblad
  * high resolution".
  *
- * <p>So the default is now to answer those keys <em>false</em> rather than true: with the key false
- * {@code op.e} never appends the tile, and {@code dm.p3} never builds the mode object. Nothing to tap,
- * nothing to hang. This is the opposite of what the class used to do, which is why the history below
- * is kept - if a device with a real fish-eye pipeline ever shows up, {@code
- * setprop persist.omnicam.aura.fisheye 1} restores the old behaviour.
+ * <p>So the mode-panel key ({@code com.oplus.feature.fish.eye.support}) is answered <em>false</em>
+ * on every path - including while the POP lens is opted in - because the panel tile and the POP
+ * lens are two different features that happen to share one config gate. With the key false
+ * {@code op.e} never appends the tile and {@code dm.p3} never builds the mode object; the POP lens
+ * keeps working because its own switch ({@code com.oplus.camera.retro.fisheye.enable}) is answered
+ * separately.
  *
  * <p>Opt in with {@code setprop persist.omnicam.aura.fisheye 1} (then force-stop the camera): the
- * class then answers the support keys true and carries the lens into the still. That path also needs
+ * class then answers the POP lens keys true and carries the lens into the still. That path also needs
  * the full Meishe renderer (the one with {@code CNvFishEyeEdgeBlur}) bound over
  * {@code /odm/lib64/libmsnativefilter.so}; the stock X8U build has no fish-eye code at all, so on this
  * device the enabled path only ever produced a preview that never started.
@@ -66,16 +67,32 @@ public final class PopFisheyeSupport {
     private static final String DB_PATH = "/data/user/0/com.oplus.camera/databases/mode_data.db";
 
     /**
-     * Keys the retro page asks before it lays the lens button out. The first two are the platform
-     * capabilities (missing on X8U, hence false); the last two are the camera's own switches and are
-     * answered as well so the request is never gated on a value this port cannot fill in.
+     * The stock mode-panel gate. {@code op.e} appends the {@code fishEye} tile (mode_id 29) to the
+     * "more" panel whenever this answers true, and X8U has nothing behind the tile: no
+     * {@code fisheye_case}, no fish-eye code in the stock renderer. So it is answered false on both
+     * paths, opt-in or not - the POP page's lens has its own switch below.
      */
-    private static final String[] KEYS = {
-        "com.oplus.feature.fish.eye.support",
+    private static final String PANEL_KEY = "com.oplus.feature.fish.eye.support";
+
+    /**
+     * Keys the retro page asks before it lays its lens button out. The first one is a new-style UI
+     * capability, the other three are the camera's own switches; all are answered true while the
+     * lens is opted in so the request is never gated on a value this port cannot fill in.
+     */
+    private static final String[] LENS_KEYS = {
         "com.oplus.fisheye.new.style.support",
         "com.oplus.camera.retro.fisheye.enable",
         "com.oplus.camera.retro.filter.fisheye.enable",
         "com.oplus.support.fish.eye.process.after.filter",
+    };
+
+    /** Everything this class answers, for the one-line install log. */
+    private static final String[] KEYS = {
+        PANEL_KEY,
+        LENS_KEYS[0],
+        LENS_KEYS[1],
+        LENS_KEYS[2],
+        LENS_KEYS[3],
     };
 
     private static final java.util.Set<String> answeredOnce =
@@ -109,23 +126,38 @@ public final class PopFisheyeSupport {
 
     private static void installHooks(ClassLoader classLoader) throws Throwable {
         Class<?> config = XposedHelpers.findClass(CAMERA_CONFIG, classLoader);
-        if (!optIn()) {
-            installHide(config);
-            return;
-        }
+        // The panel reads a persisted row before it ever asks the config, so the row goes first.
+        dropStalePanelEntry();
+        final boolean lens = optIn();
         XC_MethodHook hook = new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
                 traceKey(param);
-                if (!isFishKey(param)) return;
-                if (answeredOnce.add(String.valueOf(param.args[0]))) {
-                    Log.i(TAG, "answering " + param.args[0] + " = true");
+                // Only boolean-returning methods are touched: `d` is an obfuscated overload name
+                // and other shapes of it exist on the same class.
+                if (!(param.method instanceof java.lang.reflect.Method)) return;
+                if (((java.lang.reflect.Method) param.method).getReturnType() != boolean.class) return;
+                if (isPanelKey(param)) {
+                    // The stock mode tile, never wanted: X8U has no fisheye_case and no renderer
+                    // for it, so tapping it blocks the session for ~28 s.
+                    if (answeredOnce.add("panel:" + param.args[0])) {
+                        Log.i(TAG, "answering " + param.args[0] + " = false (stock fish-eye mode tile stays out)");
+                    }
+                    param.setResult(Boolean.FALSE);
+                    return;
                 }
-                param.setResult(Boolean.TRUE);
+                if (!isFishKey(param)) return;
+                if (answeredOnce.add((lens ? "on:" : "off:") + param.args[0])) {
+                    Log.i(TAG, "answering " + param.args[0] + " = " + lens);
+                }
+                param.setResult(lens ? Boolean.TRUE : Boolean.FALSE);
             }
         };
         XposedBridge.hookAllMethods(config, "getConfigBooleanValue", hook);
         XposedBridge.hookAllMethods(config, "d", hook);
-        on = true;
+        on = lens;
+        Log.i(TAG, "fish-eye mode tile hidden; POP lens " + (lens ? "on" : "off")
+            + ": answering " + String.join(", ", LENS_KEYS) + " = " + lens);
+        if (!lens) return;
         if (probeOnly()) {
             // The 104 build for this device shipped nothing but the renderer library, so the
             // camera's own still path is assumed to carry the lens on its own. This mode leaves it
@@ -142,38 +174,8 @@ public final class PopFisheyeSupport {
         installStillLens(classLoader);
         installMetaProbe(classLoader);
         installApsParameter(classLoader);
-        Log.i(TAG, "fish-eye lens: answering " + String.join(", ", KEYS) + " = true");
     }
 
-    /**
-     * The default: answer the fish-eye keys false so the mode panel never lays the tile out.
-     *
-     * <p>Answering them is not the same as leaving them alone. X8U's config files were searched end
-     * to end (2026-11-01) and contain none of these keys, yet the tile showed up after the module
-     * stopped answering true - so {@code CameraConfig} resolves at least one of them from somewhere
-     * other than the plain-text config (vendor tags, cached table). Saying false explicitly is the
-     * only answer that does not depend on where the true came from.
-     *
-     * <p>Only boolean-returning methods are touched: {@code d} is an obfuscated overload name and
-     * other shapes of it exist on the same class.
-     */
-    private static void installHide(Class<?> config) {
-        XC_MethodHook hide = new XC_MethodHook() {
-            @Override protected void beforeHookedMethod(MethodHookParam param) {
-                if (!(param.method instanceof java.lang.reflect.Method)) return;
-                if (((java.lang.reflect.Method) param.method).getReturnType() != boolean.class) return;
-                if (!isFishKey(param)) return;
-                if (answeredOnce.add("hide:" + param.args[0])) {
-                    Log.i(TAG, "answering " + param.args[0] + " = false (entry stays out of the panel)");
-                }
-                param.setResult(Boolean.FALSE);
-            }
-        };
-        XposedBridge.hookAllMethods(config, "getConfigBooleanValue", hide);
-        XposedBridge.hookAllMethods(config, "d", hide);
-        dropStalePanelEntry();
-        Log.i(TAG, "fish-eye entry hidden: answering " + String.join(", ", KEYS) + " = false");
-    }
 
     /**
      * The mode panel is not built from the config key alone: once a tile has been persisted, {@code
@@ -727,11 +729,21 @@ public final class PopFisheyeSupport {
         if (traced.add(text)) Log.i(TAG, "asked " + text + " = " + param.getResult());
     }
 
+    /** The stock mode-panel gate: the tile it turns on is never shown. */
+    private static boolean isPanelKey(XC_MethodHook.MethodHookParam param) {
+        return PANEL_KEY.equals(keyOf(param));
+    }
+
+    /** The POP page's lens switches: answered true only while the lens is opted in. */
     private static boolean isFishKey(XC_MethodHook.MethodHookParam param) {
-        if (param.args == null || param.args.length == 0) return false;
+        String key = keyOf(param);
+        return key != null && java.util.Arrays.asList(LENS_KEYS).indexOf(key) >= 0;
+    }
+
+    private static String keyOf(XC_MethodHook.MethodHookParam param) {
+        if (param.args == null || param.args.length == 0) return null;
         Object key = param.args[0];
-        if (!(key instanceof String)) return false;
-        return java.util.Arrays.asList(KEYS).indexOf(key) >= 0;
+        return key instanceof String ? (String) key : null;
     }
 
     /**

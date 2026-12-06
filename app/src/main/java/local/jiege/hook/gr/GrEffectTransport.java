@@ -6,6 +6,7 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import local.jiege.hook.common.Log;
 import local.jiege.hook.common.Lut3dInvalidate;
 import local.jiege.hook.common.Reflection;
@@ -88,6 +89,7 @@ final class GrEffectTransport {
         XposedBridge.hookAllMethods(grCapMode, "updateCaptureRequestTag", new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
                 if (param.args.length != 3 || !GrState.isGrMode()) return;
+                if (++requestTags % 100 == 1) Log.i(TAG, "request tag calls=" + requestTags);
                 try {
                     Object builder = param.args[0];
                     Object key = XposedHelpers.getStaticObjectField(
@@ -143,6 +145,27 @@ final class GrEffectTransport {
         buffer.clear();
         byte[] bytes = new byte[buffer.remaining()];
         buffer.get(bytes);
+        trace(bytes);
         return bytes;
     }
+
+    /**
+     * The 63-byte struct is the only thing the engine grades GR from, so a parameter that moves on
+     * screen but not in the picture is normally visible here: the field never changed. Logged when it
+     * changes rather than per call, since preview requests ask for it often.
+     */
+    private static void trace(byte[] bytes) {
+        StringBuilder line = new StringBuilder("effect struct");
+        for (int i = 0; i < bytes.length; i += 4) {
+            float value = ByteBuffer.wrap(bytes, i, 4).order(ByteOrder.LITTLE_ENDIAN).getFloat();
+            line.append(' ').append(i).append('=').append(value);
+        }
+        String text = line.toString();
+        if (text.equals(lastStruct)) return;
+        lastStruct = text;
+        Log.i(TAG, text);
+    }
+
+    private static String lastStruct;
+    private static int requestTags;
 }

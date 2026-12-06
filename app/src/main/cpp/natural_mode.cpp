@@ -69,6 +69,41 @@ std::mutex epsMutex;
 char appliedEps[24] = "stock";  // for the status file
 bool lastServed;                // whether the last tuning json read got the edited copy
 
+// Local contrast enhancement, X8U path. The strength is not a tuning json key there: it arrives as
+// the first float argument of TmcLdrEnhance::enhance, which the prologue immediately copies into a
+// callee-saved register ("fmov s15, s0") and later feeds to the LCE stage. Rewriting that one
+// "fmov sD, s0" into "fmov sD, wzr" zeroes the strength without touching the ABI.
+constexpr char kHybridName[] = "libOPAlgoCamHybridRaw.so";
+constexpr char kEnhancePrefix[] = "_ZN13TmcLdrEnhance7enhance";
+constexpr uint32_t kFmovBase = 0x1e204000;  // fmov sD, sN
+constexpr uint32_t kFmovFromZero = 0x1e2043e0;  // fmov sD, wzr (N = 31)
+constexpr size_t kPrologueWindow = 48;      // instructions searched for the copy
+
+struct LceSite {
+    uint32_t *copy = nullptr;
+    uint32_t original = 0;
+};
+
+Library hybridRaw;
+LceSite lce;
+bool lceSearched;
+std::mutex lceMutex;
+char appliedLce[24] = "stock";
+
+struct LibraryQuery {
+    Library *library;
+    const char *needle;
+};
+
+int findLibraryNamed(dl_phdr_info *info, size_t, void *result) {
+    auto *query = static_cast<LibraryQuery *>(result);
+    if (info->dlpi_name && std::strstr(info->dlpi_name, query->needle)) {
+        query->library->base = info->dlpi_addr;
+        query->library->path = info->dlpi_name;
+    }
+    return 0;
+}
+
 int findLibrary(dl_phdr_info *info, size_t, void *result) {
     if (info->dlpi_name && std::strstr(info->dlpi_name, kLibraryName)) {
         auto *library = static_cast<Library *>(result);
@@ -171,8 +206,100 @@ bool locateSite() {
     return true;
 }
 
-void applyEps() {
-    std::lock_guard<std::mutex> lock(epsMutex);
+/* LCE strength patch (see kEnhancePrefix above). Only the copy into the callee-saved slot is
+ * rewritten, so every other use of the same argument (the comparisons the function does on the raw
+ * s0 before forwarding it) keeps the value the caller passed.
+ *
+ * Two switches share it, because on this platform both mean "no local contrast at this focal
+ * length": the LCE switch zeroes it at every focal length, the high-zoom contrast switch only from
+ * 10x (230 mm equivalent) up, the way the X9 Ultra table splits lceStrength from the >= 10x
+ * highZoomLceContrastParam buckets. */
+bool lceRequested() {
+    char path[128];
+    std::snprintf(path, sizeof(path), "%s/lce_off", kRoot);
+    return access(path, F_OK) == 0;
+}
+
+bool teleContrastRequested() {
+    char path[128];
+    std::snprintf(path, sizeof(path), "%s/tele_contrast_off", kRoot);
+    return access(path, F_OK) == 0;
+}
+
+std::atomic<float> teleFocalMm{0.0f};
+
+bool locateLceSite() {
+    if (lce.copy) return true;
+    if (lceSearched) return false;
+    if (!hybridRaw.base) {
+        LibraryQuery query{&hybridRaw, kHybridName};
+        dl_iterate_phdr(findLibraryNamed, &query);
+    }
+    if (!hybridRaw.base) return false;  // not loaded yet: try again on the next open
+    lceSearched = true;
+    uint64_t start = 0, size = 0;
+    if (!findFunction(hybridRaw.path, kEnhancePrefix, start, size)) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "lce: %s missing, strength left as is", kEnhancePrefix);
+        return false;
+    }
+    auto *code = reinterpret_cast<uint32_t *>(hybridRaw.base + start);
+    const size_t count = std::min<size_t>(size / sizeof(uint32_t), kPrologueWindow);
+    for (size_t i = 0; i < count; i++) {
+        const uint32_t word = code[i];
+        if ((word & 0xfffffc00u) != kFmovBase) continue;  // fmov sD, sN
+        if (((word >> 5) & 0x1f) != 0) continue;          // N = s0, the first float argument
+        const uint32_t destination = word & 0x1f;
+        if (destination < 8 || destination > 15) continue;  // the callee-saved slot it is parked in
+        lce = {&code[i], word};
+        __android_log_print(ANDROID_LOG_INFO, kTag, "lce strength copy at +0x%lx (s%u)",
+                            static_cast<unsigned long>(reinterpret_cast<uintptr_t>(lce.copy) - hybridRaw.base),
+                            destination);
+        return true;
+    }
+    __android_log_print(ANDROID_LOG_ERROR, kTag, "lce: strength copy not found, left as is");
+    return false;
+}
+
+void writeThrough(uint32_t *slot, uint32_t word) {
+    const uintptr_t page = reinterpret_cast<uintptr_t>(slot) & ~uintptr_t{4095};
+    if (mprotect(reinterpret_cast<void *>(page), 4096, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "lce: mprotect failed");
+        return;
+    }
+    *slot = word;
+    __builtin___clear_cache(reinterpret_cast<char *>(slot), reinterpret_cast<char *>(slot) + 4);
+    mprotect(reinterpret_cast<void *>(page), 4096, PROT_READ | PROT_EXEC);
+}
+
+void applyLce() {
+    std::lock_guard<std::mutex> lock(lceMutex);
+    // 10x on the 23 mm main lens is 230 mm equivalent; below that the high-zoom switch stays out.
+    constexpr float kTeleFromMm = 230.0f;
+    const bool teleOff = teleContrastRequested() && teleFocalMm.load() >= kTeleFromMm;
+    const bool wantOff = lceRequested() || teleOff;
+    if (!wantOff && !lce.copy) {
+        std::snprintf(appliedLce, sizeof(appliedLce), "stock");
+        return;
+    }
+    if (!locateLceSite()) {
+        std::snprintf(appliedLce, sizeof(appliedLce), "site missing");
+        writeStatus();
+        return;
+    }
+    const uint32_t zeroed = kFmovFromZero | (lce.original & 0x1f);
+    const uint32_t wanted = wantOff ? zeroed : lce.original;
+    if (*lce.copy == wanted) {
+        std::snprintf(appliedLce, sizeof(appliedLce), "%s", wantOff ? (teleOff ? "zeroed (tele)" : "zeroed") : "stock");
+        writeStatus();
+        return;
+    }
+    writeThrough(lce.copy, wanted);
+    std::snprintf(appliedLce, sizeof(appliedLce), "%s", wantOff ? (teleOff ? "zeroed (tele)" : "zeroed") : "stock");
+    __android_log_print(ANDROID_LOG_INFO, kTag, "lce strength %s (focal %.0f mm)", appliedLce, double(teleFocalMm.load()));
+    writeStatus();
+}
+
+void applyEps() {    std::lock_guard<std::mutex> lock(epsMutex);
     if (!locateSite()) return;
     uint32_t wantLow = kStockLow, wantHigh = kStockHigh;
     if (float eps = wantedEps(); eps > 0) {
@@ -210,40 +337,64 @@ void writeStatus() {
     std::snprintf(path, sizeof(path), "%s/status", kRoot);
     FILE *file = std::fopen(path, "we");
     if (!file) return;
-    std::fprintf(file, "tuning json: %s\neps: %s%s\n", lastServed ? "edited copy" : "stock", appliedEps,
-                 site.mov ? "" : " (eps site not located)");
+    std::fprintf(file, "tuning json: %s\neps: %s%s\nlce: %s\n",
+                 lastServed ? "edited copy" : "stock", appliedEps,
+                 site.mov ? "" : " (eps site not located)", appliedLce);
     std::fclose(file);
 }
 
 }  // namespace
 
-extern "C" JNIEXPORT void JNICALL
-Java_local_jiege_hook_natural_NaturalMode_setSoftenMode(JNIEnv *, jclass, jboolean enabled) {
-    softenMode.store(enabled == JNI_TRUE);
-    applyEps();
-}
+// Neither patch runs on the caller's thread: the zoom bar reports from the UI thread, the mode switch
+// hook runs on it too, and both patches do dl_iterate_phdr + mprotect + an instruction-cache flush on
+// their first run. One worker at a time; a burst of zoom reports collapses into one patch.
+static std::atomic<bool> patchPending{false};
 
-// LSPosed calls this while dlopen still holds the linker lock. Run the patch after returning to
-// the loader, so locateSite's dl_iterate_phdr cannot wait for that lock while another capture
-// thread holds epsMutex.
-void *applyEpsAfterLoad(void *) {
+static void *applyPatchesWorker(void *) {
     applyEps();
+    applyLce();
+    patchPending.store(false);
     return nullptr;
 }
 
-void onLibraryLoadedForNatural(const char *name) {
-    if (!name || !std::strstr(name, kLibraryName)) return;
+void schedulePatches() {
+    if (patchPending.exchange(true)) return;
     pthread_t worker;
-    if (pthread_create(&worker, nullptr, applyEpsAfterLoad, nullptr) == 0) {
+    if (pthread_create(&worker, nullptr, applyPatchesWorker, nullptr) == 0) {
         pthread_detach(worker);
     } else {
-        __android_log_print(ANDROID_LOG_ERROR, kTag, "eps patch worker could not start");
+        patchPending.store(false);
     }
+}
+
+// Called from soft_light.cpp when the zoom bar reports a new 35 mm equivalent focal length. Only the
+// >= 10x boundary matters here, so the instruction is rewritten once per crossing, not per report.
+void naturalSetFocalMm(float millimetres) {
+    constexpr float kTeleFromMm = 230.0f;
+    const float previous = teleFocalMm.exchange(millimetres);
+    if ((previous >= kTeleFromMm) != (millimetres >= kTeleFromMm)) schedulePatches();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_local_jiege_hook_natural_NaturalMode_setSoftenMode(JNIEnv *, jclass, jboolean enabled) {
+    softenMode.store(enabled == JNI_TRUE);
+    schedulePatches();
+}
+
+// LSPosed calls this while dlopen still holds the linker lock. Run the patches after returning to
+// the loader: both of them walk the loaded objects (dl_iterate_phdr), which needs the same lock.
+void onLibraryLoadedForNatural(const char *name) {
+    if (!name) return;
+    if (!std::strstr(name, kLibraryName) && !std::strstr(name, kHybridName)) return;
+    schedulePatches();
 }
 
 const char *naturalRemapPath(const char *path, char *buf, size_t n) {
     if (std::strcmp(path, kStockJson) != 0) return nullptr;
-    applyEps();
+    // Only the path is decided here. This runs inside open(), which can be reached while the dynamic
+    // linker holds its lock (the tuning json is read during library load), so nothing that calls
+    // dl_iterate_phdr -- applyEps() and applyLce() both do on their first run -- may run on this
+    // thread: waiting for that lock there deadlocked the camera into an ANR on the first capture.
     std::snprintf(buf, n, "%s/conf_tuning_params.json", kRoot);
     lastServed = access(buf, R_OK) == 0;
     writeStatus();

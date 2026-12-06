@@ -28,6 +28,8 @@ public final class GrPort {
             Log.e(TAG, "GR mode unavailable, GR port disabled", error);
             return;
         }
+        install("parameter probe", () -> GrParamProbe.install(classLoader));
+        install("tone transport", () -> GrToneParams.install(classLoader));
         install("effect transport", () -> GrEffectTransport.install(classLoader));
         // Off by default: this is Muse's dial, and Muse does not use it either.
         if ("1".equals(Props.get(PALETTE_PROP, "0"))) {

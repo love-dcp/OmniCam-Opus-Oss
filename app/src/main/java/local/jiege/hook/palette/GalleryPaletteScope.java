@@ -336,6 +336,15 @@ final class GalleryPaletteScope {
                 // stock uses, proven stable by the module-off control test.
                 palette = false;
             }
+            if (info == null && srcImagePresent) {
+                // A capture that carries src.image but no filter.info: the editor knows nothing
+                // about the filter the shot was taken with, and the palette stage has no tone
+                // record to start from — its BasicTone is handed version -1.0 and skips the tone
+                // work, so the session renders black (人像/GR/POP leave the record out whenever no
+                // filter is picked, because aps_algo_filter only runs then). The same texture-pool
+                // death the no-src case hits, so give these to the editor's own engine too.
+                palette = false;
+            }
             paletteMode = palette;
             capturedFilter = palette ? capturedFilterId(info) : null;
             readMainShape(uri);

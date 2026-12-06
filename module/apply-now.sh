@@ -118,6 +118,10 @@ pairs() {
         if [ -n "$PKJ" ] && [ -f "$PKJ/etc/oplus_eis_camera.vcfg" ]; then
             printf '%s\t%s\n' /odm/etc/camera/oplus_eis_camera.vcfg "$PKJ/etc/oplus_eis_camera.vcfg"
         fi
+        if [ -f "$MODDIR/payload/algo/libAlgoInterface_pkj110.so" ]; then
+            printf '%s\t%s\n' /odm/lib64/libAlgoInterface.so \
+                "$MODDIR/payload/algo/libAlgoInterface_pkj110.so"
+        fi
         if [ -f "$MODDIR/enable_native_isz" ] && [ -n "$PKJ" ] \
             && [ -f "$PKJ/lib64/libextensionlayer.so" ]; then
             printf '%s\t%s\n' /odm/lib64/libextensionlayer.so "$PKJ/lib64/libextensionlayer.so"

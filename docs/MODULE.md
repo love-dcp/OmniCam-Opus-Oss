@@ -77,7 +77,7 @@ POP 的流光胶片（美摄 LightFlow）在成片着色器里按横向画布摆
 
 ## 移轴模式
 
-相机里完整的移轴模式出厂关闭，引擎算法 `aps_algo_tilt_shift`、GL 预览库和 `libCaptureBokeh.so` 的 `TiltShiftBokeh` 都在，缺的是配置，四层各需一处：
+相机里完整的移轴模式出厂关闭，缺的是配置，四层各需一处。**注意 `libCaptureBokeh.so` 只有部分机型带**：X8U（PKJ110）的 `/odm/lib64` 里没有它，`libAlgoInterface.so` 的 `tiltSiftLoadLib` dlopen 失败后 `gTiltShiftLib` 恒为 NULL，原厂一拍移轴照就崩在 `tiltShiftProcess+884`；成片模糊改由 Java 后处理补上（见本节末），拿来举例的机型（带该库）不需要那一步：
 
 1. 特性标志 `com.oplus.feature.tilt.shift.photo.support`：HAL 侧写在 `payload/oplus_camera_config`（任何进程启动即可见），应用侧由 `service.sh` 写进相机 `override_config_data.xml`。
 2. 模式列表数据库 `mode_data.db`：按特性标志建库，`service.sh` 开机检查库里有没有 `tiltShift` 行，没有就删库一次（`$MODDIR/tilt_db_reset` 标记保证一次）。不能靠抬高 `com.oplus.camera.mode.data.db.version`：HAL 里它是 Byte（最大 127），且重启后系统会在覆盖配置加载前先起相机进程，对 203 的库做“降级”重建。所以版本保持 102。
@@ -89,6 +89,7 @@ POP 的流光胶片（美摄 LightFlow）在成片着色器里按横向画布摆
 移轴成片是 SDR，走普通 MFNR（自带移轴的机型也是这样：移轴被排出 TurboHDR 与 HybridRaw，落到 ISP 渲染的 NV12 单帧链）。`tiltShiftProcess` 只接受 `NV21` 和 `YUV_420_888`，所以 `tiltShift` 不在 `capture.hdr.cap.mode.value` 名单里。HybridRaw 在 SDR 下交出的是面向 HDR 的 10-bit P010，而 SDR 路径没有 `hdr_transform` 把它转回 SDR，成片会偏亮；MFNR 没有这个中间量。
 
 - 决策：入口 `PREREQUISITES_TILT_SHIFT_MFNR` 紧跟 `PREREQUISITES_PRIVACY_NOLINT`，条件为 `REAR_NORMAL` 且 `paramsHolder->tiltshift_open` 非 0，子链 `ALGO_MFNR`（NV12，算法清单空）。`SINGLE_ALGO_BASIC_TONE` 的移轴分支已去掉，移轴成片不过 BasicTone。四份决策配置（`payload`、`unlock25mp`、`face200m`、`face200m/unlock25mp`）都有，由 `tools/patch_tilt_mfnr.py` 写入。
+- **成片模糊（X8U）**：`hook/tilt/TiltShiftSave` 监听保存队列（`in.k.a`）里 `o == "tiltShift"` 的成片，等文件按 `JpegFile.complete()` 自证完整后，用 `hook/tilt/TiltShiftBlur` 在照片上画清晰带（半分辨率四趟盒滤波 + 全分辨率双线性混合，元数据与尾部帧由 `hook/common/JpegFile` 搬回），写回后再看住 2 分钟，防止相机随后覆盖成全尺寸原图。取景参数（中心/半径）由 `hook/tilt/TiltShiftGeometry` 从 `TexturePreviewRequest` 读；`setprop persist.omnicam.tiltshift.blur 0` 可关，`persist.omnicam.tiltshift.geo "cx,cy,half,feather,angle,strength"` 可临时覆盖几何。原厂那一半（`libAlgoInterface` 的 `tiltShiftProcess` → `libCaptureBokeh.so`）仍然保留：`tools/algo/tilt_x8u.S` 的跳板先调 `tiltShiftRegister`，库缺失时返回 -1，正是它把崩溃变成了"节点执行、没有模糊"。
 - 用例：这台机器的相机配置对 8 位拍照选 `sat_photo_none_yuv_case`（`PhotoMode.getSurfaceUseCase`：设备配置 `KEY_QCOM_NONE_YUV_CASE_SUPPORT` 开且未开 10 位拍照时），它没有 `capture_yuv` 流，MFNR 的 NV12 请求在 HAL 里没有链接，`OemLayer::NodeBase::ForwardDeterminConfigInfo` 中止，`vendor.qti.camera.provider-service` 崩溃。`hook/tilt/TiltShiftCapture` 钩 `PhotoMode.getSurfaceUseCase`，只对 `TiltShiftPhotoMode` 把 `sat_photo_none_yuv_case` 与 `sat_photo_none_yuv_full_size_case` 换成 `sat_photo_case` 与 `sat_photo_full_size_case`（带 `capture_yuv`，与自带移轴的机型一致）。方法由 `PhotoMode` 声明，所以钩 `PhotoMode` 并按实例类型过滤。
 - 决策文件的读取：开着「放宽 25MP」或「哈苏超清 200MP 解除人脸门禁」时，相机读的是 `files/jiege` 下的副本（`face200m.cpp` 重定向），不是 `/odm` 那份。
 
@@ -180,6 +181,125 @@ otes.md`。
 - 模块效果值：`masterlut/ModuleEffects` 把对比度与颗粒的强度、大小放进原厂的预设数据模型。值属于所选预设或滤镜（`key_master_mode_current_preset_key`，键名后缀为该作用域），自定义预设 `custom_N` 另有基准 `custom_base_N`，值与基准不同即为已修改；原厂的“已修改”判断与预设记录相等判断（另存为新预设、保存修改据此判定）只看自己的一组固定值，这里把模块的值并进去；另存为新预设时值移到新预设及其基准、源预设回到基准，保存修改时基准取当前值，条目重置回基准。
 - 彩色 Fx 蓝：`app/src/main/cpp/master_fx_blue.h`，Post 槽，参数 `MasterLutSlots.Param.FX_BLUE` 0..100（富士弱／强约 50／100）。在 Oklab 里给饱和的蓝加密度：L × (1 − 0.15w)、C × (1 + 0.40w)，色相不变；权重 w = 色相（228°–270° 满，青侧到 190°、紫侧到 295° 余弦归零）× 饱和度 C/L（0.02→0.10，再陡会把色度噪声放大成明暗斑驳）× 明度（L 0.05→0.30）；C/L 0.15→0.35 时彩度增益退掉，已很鲜艳的蓝只加密度；出 P3 色域时在新明度上二分收彩度。离线测试 `tools/offline_tests/run_native.ps1`（主机 MSVC）。
 
+## 理光 GR 的调节阶梯（SC / CWCM）
+
+原厂每帧把 LMT、SC、CWCM 三张表合成一张（`CWCM(SC(LMT(x)))`）再渲染，四项调节就是在这三张表的九张备选里按数值挑表插值：SC 管影调与饱和度，CWCM 管冷暖与青品。九张表的排布是逐通道曲线，不是真正的三维色彩变换：输出 R 只随输入 R 走、G 随 G、B 随 B。
+
+### 白雾（3.1.94 的回归，3.1.95 修掉）
+
+3.1.94 把 GR 树的 SC 直接换成原厂那九张。原厂的 SC 是为**原厂自己的影调树**配的，它到达这张表时暗部已经被打开过一次；而理光的 LMT 本身也是提亮的，两张叠起来等于把黑位开了两次。同一场景实测：
+
+| 配置 | 黑位 p1 | 暗部（<0.20）占比 | 平均亮度 | 局部对比度 |
+|---|---|---|---|---|
+| 原厂 SC 直拷（3.1.94） | 0.076 | 5.0% | 0.512 | 0.0212 |
+| 模块原始表 | 0.035 | 26.2% | 0.428 | 0.0232 |
+| 3.1.95 合成 | 0.045 | 25.1% | 0.408 | 0.0230 |
+
+黑位抬高一倍、暗部几乎被清空前，画面就是那层白雾，颜色也跟着发灰。这就是「预览和成片都不清晰、像有一层薄雾」的来源，属于模块回归，不是原厂 bug。
+
+修法：**只借原厂表的通道分离，亮度曲线还用模块自己的**。
+
+    new_c(x) = payload_c(x) + ( stock_c(x) - mean_c stock_c(x) )
+
+每通道减去本表三通道均值，等于把原厂的曝光响应扣掉，只留下 R/G/B 的差异。黑位、平均亮度、对比度都回到模块原来的数值（换了表就查 `python work/grladder.py --check`，黑位应等于 payload 那一行）。反过来把原厂表整条叠上去（`原厂(模块(x))`）就会复现白雾——3.1.94 就是这么写的。
+
+### 饱和度那一行（3.1.96 起真正生效）
+
+先前的结论仍然成立：SAT 轴只换 SC 表，而 **GR 的渲染只取 SC 的亮度，三通道差异被丢弃**（把九张 SC 全改成「R 通道减半」，R 97.7→92.1 的同时 B 117.8→98.6 一起掉）。所以从 SC 上找饱和度这条路是死的，3.1.94 那次「修好了」只是原厂表整体压暗带来的对比度变化。
+
+3.1.96 改为在**预览合成表**上做真正的颜色运算。链路是：`BaseMode.x2` → `Lut3dDataManager.A(value, true)` → `p()` 用 `CombineLutHelper.process` 把 LMT/SC/CWCM 合成一张 64³ 表写进字段 `c`（本机实测 786432 个 float），GL 侧随后上传它。`GrToneParams` 挂在 `p()` 的 after 上，把 `c` 就地按亮度无关的方式重写：
+
+    luma = 0.2627 R + 0.6780 G + 0.0593 B
+    out_c = luma + (c - luma) * gain,   gain = 1 + 0.8 * value/40
+
+`value` 是 `x2` 收到的原值（条上是 −4..+4，每档 10，所以满量程 ±40）。本机实测同一画面：−40 → 色度 0.043（近乎灰）、0 → 0.202、+40 → 0.358，而平均亮度 0.405/0.405/0.407 几乎不动——是色度变化，不是又一次对比度把戏。
+
+两个必须记住的细节：
+
+- `p()` 在「值没变」时也会被调用（提前 return），此时 `c` 里还是上一次的结果。所以 after 钩子用采样指纹判断是否真的重建过，否则会把已改写的表当成干净表存下来并再叠一次。
+- **离开 GR 时相机不会重算这张表**，改写过的那张会被下一个模式（照片 / 人像）继续用，画面就会一直发艳。因此每次重建都留一份干净的副本（`pristine`），`Lut3d.load` 看到模式不再是 `gr` 时把它写回 `c` 并置脏标志 `i`/`j`。
+
+色相走 CWCM（`iCyMa` 驱动），实测 215.4°→236.0° 正常，与本轮无关。
+
+**成片已生效**（X8U）：静物走 APS + `BasicTone_OGL`，成片侧的注入点是 `master_lut_slots.cpp` 里按帧判定的 `grPost`（`basicToneGrFrame()`）。此前这条链在本机装不上，原因是两个后端（`libBasicTonePhotoX9.so` 与 X8U 的 `libBasicTonePhoto.so`，即 X10 palette）虽是同一个类、成员顺序也一样，但整体相差 `0x208` 字节，而代码里写死的是 X9 的偏移。
+
+X10 后端的偏移是从它自己的 `LMTLutMalloc` / `SCLutMalloc` / `CWCMLutMalloc` / `ODTLutMalloc` / `DitherMalloc` 与 `freeLutCPU` 成对读出来的（写入与清零互相印证），再在 `BasicTone_OGL::loadContext` 的合并调用点上验过：
+
+```
+0x058fa0  ldr x1, [x19, #0xf50]   ; src = LMT
+0x058fa4  ldr x2, [x19, #0xf60]   ; lut = SC
+0x058fa8  ldr x3, [x19, #0x10e8]  ; dst = SC∘CWCM
+0x058fb8  bl  BasicTone::MergeLutTet_resize
+```
+
+| 成员 | X9 | X10 |
+|---|---|---|
+| path | 0x008 | 0x008 |
+| Dither | 0xd40 | 0xf48 |
+| **LMT** | 0xd48 | **0xf50** |
+| ODT | 0xd50 | 0xf58 |
+| SC | 0xd58 | 0xf60 |
+| CWCM | 0xd60 | 0xf68 |
+| frame LMT | 0xd70 | 0xf78 |
+| loader cache key | 0xeb0 | 0x10b8 |
+
+布局由 `native_hooks.h` 的 `BasicToneLayout` 描述，`basicToneLayout(soname)` 按库名选；`onLibraryLoadedForLutSlots` 不再按机型一刀切，而是「谁先加载谁拥有钩子」。同一张表也供 `gr_basictone.cpp` 的 `applyProfilePath` 用——那里原来把 `-1` 写进 `object+0xeb0`，在 X10 上那是 **SC 节点数**（`SCLutMalloc` 用 `ldrsw` 读它算 `count*12` 字节），写 -1 会算出一个天文数字的分配量；现在按布局写 `0x10b8`。
+
+实测（同一会话、只改饱和度这一项）：
+
+| | mean(max-min) | mean(HSV S) |
+|---|---|---|
+| 旧构建 sat 0 | 0.2002 | 0.5556 |
+| 新构建 sat 0 | 0.2095 | 0.5654 |
+| 新构建 sat +40 | 0.3143 | 0.7103 |
+| 3.1.97 sat 0 | 0.2010 | 0.5386 |
+| 3.1.97 sat +40 | 0.3301 | 0.6898 |
+
+换构建本身只动 +4.6 %，饱和度带来 +50 %（`max-min`）/ +26 %（HSV S）；3.1.97 这一轮是 +64 % / +28 %，说明「每帧堆分配改线程内复用缓冲」那次重构没有改变数值。日志同时给出 `MasterLutSlots: capture hooks on libBasicTonePhoto.so: LMT +0xf50 SC +0xf60 ODT +0xf58 key +0x10b8` 与 `GR capture merge via resize on X10 palette: LMT +0xf50, 1 stages`。
+
+**那条 merge 日志为什么要打印入口名**：成片合并有两个入口（`BasicTone::MergeLutTet_resize` 与 `BasicTone_OGL::load3DLut`），X9 与 X10 不一定走同一个。原来只在 `resize` 里打印，一旦后端走 `load3D`，日志就完全沉默，看起来像「成片链路没接通」，而实际上颜色是对的——本轮就被这个假象误导过一次。现在两个入口共用 `announceGrMerge()`，每进程一条，带 `via resize` / `via load3D`。实测 X8U 的 X10 后端走的是 `resize`。
+
+其它模式不受影响：`Slots.pre/post` 只在 master 参数非零时才有内容，X8U 上 master 参数恒为 0，因此非 GR 帧的 `chainFor` 两条链都是空，`resize` 直接透传。预览侧更彻底：`resize2Rgb` 只在 `previewKind == 1`（master）时才加 stage，理光模式的表是在 Java 的 `GrToneParams` 里饱和的（`previewKind == 2` → 两条链都空），所以 GR 预览走的是纯透传，不增加任何每帧成本。
+
+### 打包前的内存与卡顿检查
+
+出包前必跑，规则写在 `.workbuddy-ai/memory/MEMORY.md`。3.1.97 的实测：
+
+**内存**（理光 GR 模式连拍 40 张，`dumpsys meminfo com.oplus.camera`）：
+
+| 采样点 | Native Heap Alloc | Dalvik Alloc | Total PSS |
+|---|---|---|---|
+| 起始 | 228 835 | 23 899 | 622 997 |
+| 10 张 | 258 829 | 24 752 | 614 042 |
+| 20 张 | 313 756 | 24 532 | 673 323 |
+| 40 张 | **249 457** | 24 089 | 602 620 |
+
+判据不是「涨没涨」，而是「回不回头」：第 40 张比第 20 张低了 64 MB，Dalvik 全程 24 MB 平，说明前 20 张的上涨是成片缓冲池在预热，不是泄漏。只看前 20 张会误判——这轮差点就这么判了。
+
+**卡顿**（`dumpsys SurfaceFlinger --timestats`，30 s 窗口）：
+
+| 模式 | 预览层帧数 | fps | droppedFrames | jankyFrames |
+|---|---|---|---|---|
+| 理光 GR | 724 / 30 s | 24.1（取景偏暗）→ 30.4 | 0 | 0 |
+| POP（对照） | 913 / 15 s | 60.9 | 0 | 0 |
+
+GR 预览封顶 30 fps，POP 60 fps，是模式本身的取景管线差异，不是掉帧：`droppedFrames=0` 表示每个入队缓冲都被合成器按时呈现了。`dumpsys gfxinfo` 在相机上不可靠——静态取景时 HWUI 一帧都不重绘，会显示 `Total frames rendered: 0`，别拿它当结论。
+
+**这次检查修掉的三处**：
+
+1. `resize2Rgb` 原来每次调用 `new float[3·n³]`，33³ 时 431 KB，预览 4 线程 × 30 fps ≈ 50 MB/s 的分配抖动 → 改为 `thread_local std::vector` 复用（`scratchFor`）。
+2. `resize()` / `load3D()` 原来每帧构造 `std::vector<float> input(...)` → 同上。
+3. `applyPlanar` 参数从 `const std::vector<Stage>&` 改成 `std::initializer_list`，省掉每帧的临时 vector 构造；`gr_basictone.cpp` 的 `frameProfiles` 加 512 条上限兜底，超限清空并打一条 `profile map trimmed at 512 entries`。
+
+### 其它
+
+- `payload/gr_adjustment_lmt` 的 36 张表（SC + CWCM × 16/32）全部由 `work/grladder.py` 生成，基线是 `work/orig_payload`（从 git 恢复的模块原表）。换 payload 前先跑 `--check`，再 `--write`。
+- `hook/gr/GrToneParams`：`BaseMode.x2`（饱和度）与 `e6`（色相）把「写 `Lut3dDataManager` 重建表」和「发布 `KEY_MASTER_MODE_SATURATION` / `KEY_MASTER_MODE_CYAN_MAGENTA`」两步藏在 `"vibe".equals(k())` 后面，理光走 else 只写 Camera2 的 control key，而理光不吃那条 key。这个钩子在理光模式下于原方法前置补上那两步，原厂分支原样保留（APS 侧参数会跟随，日志 `iSaturation,iContrast` 从恒 `-25_75` 变成跟随）；饱和度另外由 `p()` 上的表改写实现，见上。日志会打印 `rebuilt=i/j, table=786432, ready=O/X`，用来判断这次到底重算没有。
+- `master_lut_slots.cpp` 的机型关卡已经取消，改成按后端布局分派：**预览侧**（`libCombineLut` 的 `MergeLutTet_resize2rgb`，纯参数函数、不碰对象字段）在所有机型装载；**成片侧**（`MergeLutTet_resize` / `load3DLut`，按对象字段取 LMT/SC/ODT）在两个后端上都装，偏移由 `basicToneLayout(soname)` 给出（X9 `0xd48/0xd58/0xd50`，X10 `0xf50/0xf60/0xf58`）。`native_entry.cpp` 的 `sweepLoaded` 只对本模块需要、又在本模块注册前就已经 dlopen 的库（`libCombineLut.so` / `libBasicTonePhotoX9.so`）补一次分派——**不要**对所有已映射库分派，那样会在 libc 钩子还没就绪时装 hook，启动即 SIGSEGV（pc=0）。X8U 的 `libBasicTonePhoto.so` 是首次拍照时才 dlopen 的，走正常的加载回调即可（日志 `capture hooks on libBasicTonePhoto.so` 为证），不需要进 sweep。
+- `persist.omnicam.lutprobe=1` 打开 `LutProbe` 的调用计数（哪个 TH 合并入口在跑）。测完记得清掉。
+- `persist.omnicam.grsat` / `persist.omnicam.grhue` 可以绕过参数条直接把数值喂给 `x2` / `e6`，量测时用；参数条的图标与行位置随状态漂移，纯点按容易点到模式条上，本轮被假阴性坑过多次。
+- 想确认当前在不在理光模式，别信眼睛：`work/grbar.py` 读模式条像素，打印每个标签的 x 范围与是否选中（文字带固定在本机 y=2150..2210）。
+
 ## 快速切换滤镜面板
 
 大师模式的右下入口（单击打开预设卡片）和带调色盘的模式的右下入口（单击打开调色盘），按设置“拉起快速切换滤镜面板”（`filter_panel_trigger`：无 / 上滑（默认）/ 长按）弹出原厂旧滤镜条，即移轴模式单击打开的 `effects_menu_panel`；单击不变。`hook/filterpanel/LegacyFilterPanel` 在 `MenuRightButton`（`camera_menu_right_enter_button`）上挂长按与触摸监听。上滑沿手机长边朝顶端（按屏幕旋转换算，横屏也一样），超过 24 dp 打开，并给按钮补发取消，单击与长按都不再触发。
@@ -235,11 +355,15 @@ OG 是全幅读出的专业视频（X10 布局）。App 在 OG 下不走多摄�
 
 两项都在“拍照模式自然化”下，由 `hook/natural/NaturalMode` 在 `files/jiege/natural` 里保持文件与设置一致。
 
+> **下面三条是 X9 Ultra（PMA110）的路径。** X8U（PKJ110）的 `conf_tuning_params.json` 与原生库是另一套：`TMCParamsSet` 没有 `lceStrength` / `highZoomLceContrastParam` / `hightZoom200MLceParm`，`libOPAlgoCamHybridRaw.so` 没有 `enhanceDecision` 符号，`libOPAlgoCamHDRTransformCamera.so` 只有 `DownTransform` 而没有 `TmcDownTransModule`。因此 X8U 上「关闭长焦反差增强」「关闭超长焦 AI 超分」「进一步柔化」不走这条路，界面上已逐行标注原因；实测与修复记录见 `docs/NATURAL.md`。「关闭 AI 细节增强」在 X8U 上靠 `EnhanceNetParamsSet.configEnhanceNetParamsEnable = 0` 关闭（库读到 0 会整段跳过，比只归零权重彻底），「关闭落日特调」两机通用。
+>
+> **X8U 的「关闭局部对比度增强（LCE）」已改在算法入口做**（`natural_mode.cpp` 的 `applyLce`）：LCE 强度是 `TmcLdrEnhance::enhance` 的第一个 float 参数，函数序言 `fmov s15, s0`（`0x1e20400f`）把它存进 callee-saved 寄存器；标志文件 `lce_off` 存在时把这一条改写成 `fmov s15, wzr`（`0x1e2043ef`），撤销时写回原指令。实测中心区局部反差 −33 %，全局亮度分位与饱和度在 ±1.7 % 内；`status` 多一行 `lce: zeroed|stock`。
+
 - 关闭落日特调（`sunset_off.cpp`，标志文件 `sunset_off`）：
   - `libOPAlgoCamHybridRaw.so` 的 `TmcSunsetDetection::CheckSunset` 以 `isSunset = 网络分数 > 0.6` 结束。在导出函数里找唯一一处 0.6 比较后的 `cset wN, gt`，改为 `mov wN, wzr`，分类器恒判“不是落日”：不选落日 AITM，CvTmc 不进落日模式（≥ 10 倍的预截断、上采样边缘回注、特征统计里的落日开关）。
   - `persist.camera.hybridraw.SunsetEnhance` 读到 `1`（钩 `__system_property_get`），跳过橙黄提饱和。
   - 上层场景识别传入的落日状态（10 倍以上多帧 `teleSunSet`、25 倍以上跳过 LDR 增强）不归分类器管，不受影响。
-- 关闭长焦反差增强（tuning json）：`TMCParamsSet.highZoomLceContrastParam`（10–20 / 20–30 / 30–60 / ≥ 60 倍，原厂 1.2 / 1.3 / 1.4 / 1.6）与 `hightZoom200MLceParm` 全部改为 1。
+- 关闭长焦反差增强（tuning json，X9U）：`TMCParamsSet.highZoomLceContrastParam`（10–20 / 20–30 / 30–60 / ≥ 60 倍，原厂 1.2 / 1.3 / 1.4 / 1.6）与 `hightZoom200MLceParm` 全部改为 1。X8U 没有这张表，同一个开关改走原生补丁：与 LCE 共用 `TmcLdrEnhance::enhance` 的第一个 float 参数，标志文件 `tele_contrast_off` + 35 mm 等效焦距 ≥ 230 mm（10×）才清零，广角端写回原值（`natural_mode.cpp` 的 `applyLce` / `naturalSetFocalMm`）。
 - 关闭超长焦 AI 超分（`gan_off.cpp`，标志文件 `gan_off`）：`HybridRawImplStage2::processCore` 向虚函数 `enhanceDecision` 要第二段路线：1 `jddEnhancerProcess`、2 pro 双线性缩放、3 `ganSDProcess`（GAN 超分，60 倍以上为扩散模型）、4 Stage2 PostSR，其余为 `YUVBicubicResize`。导出函数 `enhanceDecision` 加内联钩子，标志文件存在时把返回的 3 改成 0，整张走双三次缩放（原厂调试属性 `persist.camera.hybridraw.stage2` 落在同一路线）。GAN 与扩散共用路线 3，无法只关其一。
 
 ## AI 灵感构图（`hook/aicomposition`）

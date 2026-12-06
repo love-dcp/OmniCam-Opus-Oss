@@ -227,6 +227,16 @@ void installBigAllocTrace(HookFunction hook) {
     if (outFd < 0) return;
     void *libc = dlopen("libc.so", RTLD_NOW);
     if (!libc) return;
+    // Resolve everything before installing anything. Each hook falls back to a 256 KB static arena
+    // while its original is null, which is a sensible fallback for memalign and a fatal one for
+    // malloc: every allocation in the process would come out of that arena and start returning null
+    // past 256 KB. With the whole set present, no fallback can ever be taken.
+    for (const char *symbol : {"free", "malloc", "calloc", "realloc", "memalign", "aligned_alloc", "posix_memalign"}) {
+        if (!dlsym(libc, symbol)) {
+            note("trace off: %s missing", symbol);
+            return;
+        }
+    }
     // free first: a block allocated through the hooks is never freed past an unhooked free.
     if (!hookSymbol(hook, libc, "free", reinterpret_cast<void *>(hookedFree), reinterpret_cast<void **>(&originalFree))) return;
     hookSymbol(hook, libc, "malloc", reinterpret_cast<void *>(hookedMalloc), reinterpret_cast<void **>(&originalMalloc));

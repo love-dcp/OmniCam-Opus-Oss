@@ -135,6 +135,17 @@ public final class ModuleSettings {
     /** Normal-mode 25MP: relaxed lux / ISO / thermal gates and decision tree (applies after the camera restarts). */
     public static final String UNLOCK_25MP = "unlock_25mp";
 
+    /**
+     * 调色盘 as a whole, on the three modes this build has one: the module's own dial in 大师 and
+     * the stock palette in 照片 / 人像 (unlocked through the palette feature key).
+     *
+     * <p>On by default, because the dial only ever adds a button of its own; off means every gate
+     * that was answered for it keeps its stock answer, so neither the stock entry nor ours shows
+     * up anywhere. 哈苏超清 is untouched: its filter row is Opus's own and does not need the
+     * palette. Read when the camera process starts, so a change applies to the next launch.
+     */
+    public static final String PALETTE = "palette";
+
     /** 哈苏超清: filters and palette (menu entries and the palette capture / preview path). */
     public static final String HIGH_PIXEL_EFFECTS = "high_pixel_effects";
 
@@ -288,6 +299,7 @@ public final class ModuleSettings {
             case POP_HIGH_PIXEL:
             case UNLOCK_25MP:
             case HIGH_PIXEL_EFFECTS:
+            case PALETTE:
             case SHUTTER_IN_SILENT:
             case SHUTTER_IN_VIBRATE:
             case SHUTTER_KEEP_MEDIA:

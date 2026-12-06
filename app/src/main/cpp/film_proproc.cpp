@@ -17,9 +17,11 @@
 #include <dlfcn.h>
 #include <link.h>
 #include <sys/stat.h>
+#include <sys/system_properties.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
@@ -1166,6 +1168,20 @@ bool makeReturnedLight(const clapi::Api &api, void *queue, Program &program, con
 
 }  // namespace
 
+// The trace file is for chasing a look that renders wrong; it must not cost four syscalls per frame
+// in normal use. `persist.omnicam.filmtrace=1` turns the file back on (the logcat line always goes
+// out, it is one write and it is what the issue reports quote).
+static bool filmTraceToFile() {
+    static std::atomic<int> cached{-1};
+    int value = cached.load(std::memory_order_relaxed);
+    if (value < 0) {
+        char text[8] = {};
+        value = __system_property_get("persist.omnicam.filmtrace", text) > 0 && text[0] == '1' ? 1 : 0;
+        cached.store(value, std::memory_order_relaxed);
+    }
+    return value == 1;
+}
+
 void filmTrace(const char *format, ...) {
     char text[300];
     va_list args;
@@ -1173,6 +1189,7 @@ void filmTrace(const char *format, ...) {
     std::vsnprintf(text, sizeof(text), format, args);
     va_end(args);
     __android_log_print(ANDROID_LOG_INFO, TAG, "%s", text);
+    if (!filmTraceToFile()) return;
     const char *path = "/data/user/0/com.oplus.camera/files/jiege/film_proproc.log";
     struct stat info;
     if (stat(path, &info) == 0 && info.st_size > 65536) std::remove(path);

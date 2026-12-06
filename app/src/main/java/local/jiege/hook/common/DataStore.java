@@ -7,10 +7,25 @@ import de.robv.android.xposed.XposedHelpers;
  * (DataManager.get / getOr / put / putSync); keys are found by the preference name they carry.
  */
 public final class DataStore {
+    /**
+     * The store is a process-wide singleton, and the accessors that read it (focus peaking, the filter
+     * strip, the GR rows) run per preview frame. Resolving the class and calling getInstance on every
+     * read was the most expensive part of those hooks.
+     */
+    private static volatile Object manager;
+
     private DataStore() {}
 
     public static Object manager(ClassLoader loader) {
-        return XposedHelpers.callStaticMethod(XposedHelpers.findClass("com.oplus.camera.data.DataManager", loader), "getInstance");
+        Object cached = manager;
+        if (cached != null) return cached;
+        synchronized (DataStore.class) {
+            if (manager == null) {
+                manager = XposedHelpers.callStaticMethod(
+                    XposedHelpers.findClass("com.oplus.camera.data.DataManager", loader), "getInstance");
+            }
+            return manager;
+        }
     }
 
     /** DataManager.getOr(key, fallback); the store dereferences the fallback, so it must not be null. */

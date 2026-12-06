@@ -11,6 +11,11 @@ if out.exists():
 # Ship exactly the APK named by module.prop and nothing else. module.prop says "Opus 3.1.55";
 # the file spells it "omnicam-muse-Opus-3.1.55.apk" -- normalise spaces to dashes.
 version = re.search(r"^version=(.+)$", (src / "module.prop").read_text(), re.M).group(1).strip()
+# A stray CR from a Windows editor turns version=3.1.86 into "3.1.86\r": customize.sh compares the
+# versionCode it reads the same way, and the manager shows the value with a lost last character.
+prop_text = (src / "module.prop").read_text()
+if "\r" in prop_text:
+    sys.exit("module.prop has CRLF line endings; it must stay LF-only")
 version = re.sub(r"\s+", "-", version)
 apks = sorted(src.glob(f"omnicam-muse-{version}.apk"))
 if not apks:

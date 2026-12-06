@@ -21,8 +21,12 @@ public final class MasterLutSlots {
     private static final String TAG = "MasterLutSlots";
     private static final String COMBINER = "com.oplus.ocs.camera.CombineLutHelper";
 
-    /** Slot parameters; the order is the native Param enum. Each is -100..100, 0 = identity; FX_BLUE uses 0..100, MONOPAN is 0 / 1 / 2 (none / MonoPan50 / MonoPan50 Pro is selected). */
-    public enum Param { CONTRAST, FX_BLUE, MONOPAN }
+    /** Slot parameters; the order is the native Param enum. Each is -100..100, 0 = identity; FX_BLUE uses 0..100, MONOPAN is 0 / 1 / 2 (none / MonoPan50 / MonoPan50 Pro is selected), GR_SATURATION is the GR row's own -40..40. */
+    public enum Param { CONTRAST, FX_BLUE, MONOPAN, GR_SATURATION }
+
+    /** Mode name of the GR mode, as {@code Lut3d.load} is told it, and PreviewKind 2 in native. */
+    private static final String GR_MODE = "gr";
+    private static final int KIND_NONE = 0, KIND_MASTER = 1, KIND_GR = 2;
 
     private static final int[] values = new int[Param.values().length];
     private static volatile String previewMode;
@@ -31,7 +35,7 @@ public final class MasterLutSlots {
     private MasterLutSlots() {}
 
     private static native void nativeSetParams(int[] values);
-    private static native void nativePreviewBegin(boolean master);
+    private static native void nativePreviewBegin(int kind);
     private static native void nativePreviewEnd(float[] table, int size);
 
     public static void installCamera(ClassLoader classLoader) {
@@ -46,7 +50,7 @@ public final class MasterLutSlots {
         Log.guard(TAG, "preview table", () -> XposedBridge.hookAllMethods(XposedHelpers.findClass(COMBINER, classLoader), "process",
             new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
-                    nativePreviewBegin(FilterScope.MASTER_MODE.equals(previewMode));
+                    nativePreviewBegin(kindOf(previewMode));
                 }
 
                 @Override protected void afterHookedMethod(MethodHookParam param) {
@@ -81,6 +85,52 @@ public final class MasterLutSlots {
         synchronized (values) {
             return values[param.ordinal()];
         }
+    }
+
+    /**
+     * The GR saturation row, in the row's own units (-40..40, step 10). The GR tone tree's Sat axis
+     * only moves the SC table, which the engine reads as a luminance curve; the stage this sets is a
+     * real colour matrix on the composed table, so it changes saturation in preview and capture alike.
+     * The caller recombines (the row's own {@code Lut3dDataManager.A(value, true)} does), so this only
+     * stores the parameter.
+     */
+    public static void setGrSaturation(int value) {
+        int clamped = Math.max(-40, Math.min(40, value));
+        synchronized (values) {
+            if (values[Param.GR_SATURATION.ordinal()] == clamped) return;
+            values[Param.GR_SATURATION.ordinal()] = clamped;
+        }
+        nativeSetParams(snapshot());
+        Log.i(TAG, "GR saturation " + clamped);
+    }
+
+    /**
+     * The GR saturation stage applied to a combined preview table in place: the table is the camera's
+     * own {@code CWCM(SC(LMT(x)))} result, interleaved RGB, so this is exactly the point where a real
+     * colour change can be made without touching the tone. {@code amount} is -1..1.
+     */
+    public static void saturate(float[] table, float amount) {
+        if (table == null || table.length < 3) return;
+        float a = Math.max(-1f, Math.min(1f, amount));
+        if (a == 0f) return;
+        float gain = 1f + 0.8f * a;
+        for (int i = 0; i + 2 < table.length; i += 3) {
+            float r = table[i], g = table[i + 1], b = table[i + 2];
+            float luma = 0.2627f * r + 0.6780f * g + 0.0593f * b;
+            table[i] = clamp(luma + (r - luma) * gain);
+            table[i + 1] = clamp(luma + (g - luma) * gain);
+            table[i + 2] = clamp(luma + (b - luma) * gain);
+        }
+    }
+
+    private static float clamp(float v) {
+        return v < 0f ? 0f : (v > 1f ? 1f : v);
+    }
+
+    private static int kindOf(String mode) {
+        if (FilterScope.MASTER_MODE.equals(mode)) return KIND_MASTER;
+        if (GR_MODE.equals(mode)) return KIND_GR;
+        return KIND_NONE;
     }
 
     private static int[] snapshot() {

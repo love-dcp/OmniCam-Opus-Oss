@@ -902,6 +902,7 @@ struct GlPipeline {
     Target l0;
     std::vector<Target> levels, ups;  // levels[i] = L_i+1, ups[i] = U_i+1
 
+    bool failed = false;  // a shader failed to link: do not try again every frame
     bool ready() const { return linearize && down && up && composite; }
     bool yuvReady() const { return ready() && linearizeYuv && outLuma && outChroma; }
 };
@@ -943,6 +944,32 @@ void sizeTargets(GlPipeline &p, int w, int h) {
 }
 
 std::map<EGLContext, GlPipeline> gPipelines;
+
+// RGBA8 scratch frame for the scattered input, one per GL context, resized on demand.
+struct Scratch {
+    GLuint tex = 0;
+    int w = 0, h = 0;
+};
+std::map<EGLContext, Scratch> gScratch;
+
+// GL names belong to the context that made them. When the preview context is replaced the old entry
+// would pin a whole pyramid (RGBA16F l0 + 3 levels + ups) for a context the driver has already
+// destroyed, and the map would grow for the life of the process; worse, a reused handle would hand
+// back names that no longer exist. Nothing is deleted here on purpose: the GL objects die with their
+// context, and deleting them from a different current context would be an error. Only the live
+// context is kept.
+EGLContext liveContext = EGL_NO_CONTEXT;
+
+void pruneStaleContexts(EGLContext ctx) {
+    if (ctx == liveContext) return;
+    liveContext = ctx;
+    for (auto it = gPipelines.begin(); it != gPipelines.end();) {
+        it = (it->first == ctx) ? std::next(it) : gPipelines.erase(it);
+    }
+    for (auto it = gScratch.begin(); it != gScratch.end();) {
+        it = (it->first == ctx) ? std::next(it) : gScratch.erase(it);
+    }
+}
 
 // GL state Meishe may rely on after the call.
 struct SavedGl {
@@ -1013,6 +1040,7 @@ void bindTex(int unit, GLuint tex) {
 
 // Programs, curve table and vertex state of the current GL context; false when a shader failed.
 bool initPipeline(GlPipeline &p) {
+    if (p.failed) return false;
     if (!p.vao) {
         p.linearize = program(kLinearize);
         p.down = program(kDown);
@@ -1033,6 +1061,7 @@ bool initPipeline(GlPipeline &p) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     }
+    if (!p.ready()) p.failed = true;
     return p.ready();
 }
 
@@ -1046,20 +1075,40 @@ void resetState(const GlPipeline &p) {
     glBindVertexArray(p.vao);
 }
 
+// Uniform locations resolved once per (program, name). The names are string literals, so their
+// addresses are stable keys, and a hit is a linear scan over a handful of entries. glGetUniformLocation
+// is a driver-side string hash that also takes the GL lock; this path used to run ~40 of them per
+// preview frame.
+GLint loc(GLuint program, const char *name) {
+    struct Entry {
+        GLuint program;
+        const char *name;
+        GLint location;
+    };
+    static thread_local Entry cache[192];
+    static thread_local int count = 0;
+    for (int i = 0; i < count; ++i) {
+        if (cache[i].program == program && cache[i].name == name) return cache[i].location;
+    }
+    const GLint location = glGetUniformLocation(program, name);
+    if (count < 192) cache[count++] = {program, name, location};
+    return location;
+}
+
 void setCurveUniforms(GLuint prog, Transfer tr) {
-    glUniform1i(glGetUniformLocation(prog, "uHlg"), tr == kHlg ? 1 : 0);
-    glUniform1i(glGetUniformLocation(prog, "uCurve"), 2);
-    glUniform3f(glGetUniformLocation(prog, "uCurveLimits"), kSoftLog2SceneMin, kSoftLog2SceneMax, kSoftSceneToHlg[0]);
+    glUniform1i(loc(prog, "uHlg"), tr == kHlg ? 1 : 0);
+    glUniform1i(loc(prog, "uCurve"), 2);
+    glUniform3f(loc(prog, "uCurveLimits"), kSoftLog2SceneMin, kSoftLog2SceneMax, kSoftSceneToHlg[0]);
 }
 
 // Level 0 (scene light) is in p.l0: builds the blur pyramid and the up chain.
 void buildPyramid(GlPipeline &p, int w, int h, const SoftFilter &filter, Transfer tr) {
     glUseProgram(p.down);
-    glUniform1i(glGetUniformLocation(p.down, "uSrc"), 0);
+    glUniform1i(loc(p.down, "uSrc"), 0);
     const Target *src = &p.l0;
     for (auto &level : p.levels) {
-        glUniform3f(glGetUniformLocation(p.down, "uBoost"), std::log2(topOf(tr)), boostStops(tr), src == &p.l0 ? sourceGain(filter) : 1.0f);
-        glUniform2f(glGetUniformLocation(p.down, "uSrcTexel"), 1.0f / src->w, 1.0f / src->h);
+        glUniform3f(loc(p.down, "uBoost"), std::log2(topOf(tr)), boostStops(tr), src == &p.l0 ? sourceGain(filter) : 1.0f);
+        glUniform2f(loc(p.down, "uSrcTexel"), 1.0f / src->w, 1.0f / src->h);
         bindTex(0, src->tex);
         drawInto(p, level.tex, level.w, level.h);
         src = &level;
@@ -1068,15 +1117,15 @@ void buildPyramid(GlPipeline &p, int w, int h, const SoftFilter &filter, Transfe
     int built = int(p.levels.size());
     LevelWeights lw = levelWeights(filter, std::hypot(float(w), float(h)), built);
     glUseProgram(p.up);
-    glUniform1i(glGetUniformLocation(p.up, "uLevel"), 0);
-    glUniform1i(glGetUniformLocation(p.up, "uCoarser"), 1);
+    glUniform1i(loc(p.up, "uLevel"), 0);
+    glUniform1i(loc(p.up, "uCoarser"), 1);
     for (int i = built; i >= 1; i--) {
-        glUniform3f(glGetUniformLocation(p.up, "uWeight"), lw.w[0][i], lw.w[1][i], lw.w[2][i]);
-        glUniform1i(glGetUniformLocation(p.up, "uHasCoarser"), i < built ? 1 : 0);
+        glUniform3f(loc(p.up, "uWeight"), lw.w[0][i], lw.w[1][i], lw.w[2][i]);
+        glUniform1i(loc(p.up, "uHasCoarser"), i < built ? 1 : 0);
         bindTex(0, p.levels[i - 1].tex);
         if (i < built) {
             const Target &coarser = p.ups[i];
-            glUniform2f(glGetUniformLocation(p.up, "uCoarserTexel"), 1.0f / coarser.w, 1.0f / coarser.h);
+            glUniform2f(loc(p.up, "uCoarserTexel"), 1.0f / coarser.w, 1.0f / coarser.h);
             bindTex(1, coarser.tex);
         }
         drawInto(p, p.ups[i - 1].tex, p.ups[i - 1].w, p.ups[i - 1].h);
@@ -1090,16 +1139,16 @@ void bindScatter(GlPipeline &p, GLuint prog, int w, int h, const SoftFilter &fil
     LevelWeights lw = levelWeights(filter, std::hypot(float(w), float(h)), built);
     int gateLevel = sourceLevel(filter, std::hypot(float(w), float(h)), built);
     setCurveUniforms(prog, tr);
-    glUniform1i(glGetUniformLocation(prog, "uLinear"), 0);
-    glUniform1i(glGetUniformLocation(prog, "uUp1"), 1);
-    glUniform2f(glGetUniformLocation(prog, "uUp1Texel"), 1.0f / p.ups[0].w, 1.0f / p.ups[0].h);
-    glUniform3f(glGetUniformLocation(prog, "uCore"), lw.core[0] + lw.w[0][0], lw.core[1] + lw.w[1][0], lw.core[2] + lw.w[2][0]);
-    glUniform3f(glGetUniformLocation(prog, "uTransmission"), lw.transmission[0], lw.transmission[1], lw.transmission[2]);
-    glUniform1f(glGetUniformLocation(prog, "uShoulder"), kShoulder * topOf(tr));
-    glUniform1f(glGetUniformLocation(prog, "uTop"), topOf(tr));
-    glUniform1i(glGetUniformLocation(prog, "uGate"), 3);
-    glUniform2f(glGetUniformLocation(prog, "uFullTexel"), 1.0f / w, 1.0f / h);
-    glUniform3f(glGetUniformLocation(prog, "uSource"), std::log2(topOf(tr)), kSourceStops, sourceGain(filter));
+    glUniform1i(loc(prog, "uLinear"), 0);
+    glUniform1i(loc(prog, "uUp1"), 1);
+    glUniform2f(loc(prog, "uUp1Texel"), 1.0f / p.ups[0].w, 1.0f / p.ups[0].h);
+    glUniform3f(loc(prog, "uCore"), lw.core[0] + lw.w[0][0], lw.core[1] + lw.w[1][0], lw.core[2] + lw.w[2][0]);
+    glUniform3f(loc(prog, "uTransmission"), lw.transmission[0], lw.transmission[1], lw.transmission[2]);
+    glUniform1f(loc(prog, "uShoulder"), kShoulder * topOf(tr));
+    glUniform1f(loc(prog, "uTop"), topOf(tr));
+    glUniform1i(loc(prog, "uGate"), 3);
+    glUniform2f(loc(prog, "uFullTexel"), 1.0f / w, 1.0f / h);
+    glUniform3f(loc(prog, "uSource"), std::log2(topOf(tr)), kSourceStops, sourceGain(filter));
     bindTex(3, p.levels[gateLevel - 1].tex);
     bindTex(0, p.l0.tex);
     bindTex(1, p.ups[0].tex);
@@ -1113,6 +1162,7 @@ void scatterTexture(GLuint srcTex, GLuint dstTex, int w, int h, const SoftFilter
     if (ctx == EGL_NO_CONTEXT) return;
     SavedGl saved;
     saved.save();
+    pruneStaleContexts(ctx);
     GlPipeline &p = gPipelines[ctx];
     if (!initPipeline(p)) {
         saved.restore();
@@ -1122,7 +1172,7 @@ void scatterTexture(GLuint srcTex, GLuint dstTex, int w, int h, const SoftFilter
     resetState(p);
 
     glUseProgram(p.linearize);
-    glUniform1i(glGetUniformLocation(p.linearize, "uSrc"), 0);
+    glUniform1i(loc(p.linearize, "uSrc"), 0);
     setCurveUniforms(p.linearize, tr);
     bindTex(2, p.curve);
     bindTex(0, srcTex);
@@ -1138,13 +1188,11 @@ void scatterTexture(GLuint srcTex, GLuint dstTex, int w, int h, const SoftFilter
     saved.restore();
 }
 
-// RGBA8 scratch frame for the scattered input, one per GL context, resized on demand.
 GLuint scatterScratch(int w, int h) {
-    struct Scratch { GLuint tex = 0; int w = 0, h = 0; };
-    static std::map<EGLContext, Scratch> scratch;
     EGLContext ctx = eglGetCurrentContext();
     if (ctx == EGL_NO_CONTEXT) return 0;
-    Scratch &s = scratch[ctx];
+    pruneStaleContexts(ctx);
+    Scratch &s = gScratch[ctx];
     if (s.tex && s.w == w && s.h == h) return s.tex;
     GLint bound;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
@@ -1229,17 +1277,20 @@ GLuint planeTexture(GLenum internal, int w, int h, GLenum format, GLenum type, G
 }
 
 void setYuvUniforms(GLuint prog, const YuvPlanes &f, float scale) {
-    glUniform1i(glGetUniformLocation(prog, "uY"), 4);
-    glUniform1i(glGetUniformLocation(prog, "uUV"), 5);
-    glUniform1i(glGetUniformLocation(prog, "uP010"), f.p010 ? 1 : 0);
-    glUniform1i(glGetUniformLocation(prog, "uMsb"), f.coding.msb ? 1 : 0);
-    glUniform1i(glGetUniformLocation(prog, "uUvSwap"), f.p010 ? 0 : 1);
-    glUniform1f(glGetUniformLocation(prog, "uScale"), scale);
-    glUniform3f(glGetUniformLocation(prog, "uCoding"), f.coding.kr, f.coding.kb, f.coding.full ? 1.0f : 0.0f);
+    glUniform1i(loc(prog, "uY"), 4);
+    glUniform1i(loc(prog, "uUV"), 5);
+    glUniform1i(loc(prog, "uP010"), f.p010 ? 1 : 0);
+    glUniform1i(loc(prog, "uMsb"), f.coding.msb ? 1 : 0);
+    glUniform1i(loc(prog, "uUvSwap"), f.p010 ? 0 : 1);
+    glUniform1f(loc(prog, "uScale"), scale);
+    glUniform3f(loc(prog, "uCoding"), f.coding.kr, f.coding.kb, f.coding.full ? 1.0f : 0.0f);
 }
 
 bool runYuv(const YuvPlanes &f, const SoftFilter &filter, Transfer tr) {
-    GlPipeline &p = gPipelines[eglGetCurrentContext()];
+    const EGLContext ctx = eglGetCurrentContext();
+    if (ctx == EGL_NO_CONTEXT) return false;
+    pruneStaleContexts(ctx);
+    GlPipeline &p = gPipelines[ctx];
     if (!initPipeline(p) || !p.yuvReady()) return false;
     GLint maxSize = 0;
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxSize);
@@ -1425,7 +1476,9 @@ int hookHdrTexture(void *core, void *effect, const GpuTextureInfo *in, unsigned 
     GLuint scattered = scatterScratch(int(in[0].width), int(in[0].height));
     if (!scattered) return origHdrTexture(core, effect, in, n, out, param, metadata, flags);
     scatterTexture(in[0].texture, scattered, int(in[0].width), int(in[0].height), *filter, tr);
-    std::vector<GpuTextureInfo> inputs(in, in + n);
+    static thread_local std::vector<GpuTextureInfo> inputsBuffer;
+    inputsBuffer.assign(in, in + n);
+    std::vector<GpuTextureInfo> &inputs = inputsBuffer;
     inputs[0].texture = scattered;
     StockSoftOff off(param);
     return origHdrTexture(core, effect, inputs.data(), n, out, param, metadata, flags);
@@ -1810,6 +1863,8 @@ void onLibraryLoadedForSoftLight(HookFunction hook, const char *name, void *hand
 extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_softlight_SoftLight_nativeSetFocal(JNIEnv *, jclass, jfloat millimetres) {
     if (std::fabs(gFocalMm.exchange(millimetres) - millimetres) > 0.5f) {
         __android_log_print(ANDROID_LOG_INFO, TAG, "focal %.1f mm", double(millimetres));
+        // The natural mode's high-zoom switch follows the same number (natural_mode.cpp).
+        naturalSetFocalMm(millimetres);
     }
 }
 

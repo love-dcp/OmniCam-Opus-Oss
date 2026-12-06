@@ -16,6 +16,7 @@ add_library(jiege_native SHARED
     gr_basictone.cpp
     pop_path_remap.cpp
     natural_mode.cpp
+    natural_lce.cpp
     sunset_off.cpp
     gan_off.cpp
     unlock25mp.cpp

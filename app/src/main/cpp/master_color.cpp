@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -526,6 +527,19 @@ std::string masterColorCaptureDir(const MasterColorCapture &capture, int width, 
 }
 
 // Path hook helper: bakes a preview directory on first use (its key.bin comes from Java).
+//
+// A bake that fails used to be retried on every open of that directory, i.e. every frame the preview
+// asked for a table: each retry runs the engine and multi-threaded table generation, so a single bad
+// key turned the preview into a slide show. A failure is remembered against the key file's mtime, so
+// it is retried only when the key actually changes.
+std::mutex bakeFailMutex;
+std::map<std::string, long long> bakeFailures;
+
+long long keyStamp(const std::string &dir) {
+    struct stat info;
+    return ::stat((dir + "/key.bin").c_str(), &info) == 0 ? static_cast<long long>(info.st_mtime) : -1;
+}
+
 void masterColorPreparePath(const char *path) {
     if (inMaster || !path || std::strncmp(path, kLive, sizeof(kLive) - 1) != 0) return;
     const char *rest = path + sizeof(kLive) - 1;
@@ -536,8 +550,22 @@ void masterColorPreparePath(const char *path) {
     markUsed(dir);
     bool baked = exists(dir + "/LMTLut0");
     if (!baked) {
-        mastercolor::Key key;
-        if (mastercolor::readKeyFile(dir + "/key.bin", key)) ensure(dir, key);
+        const long long stamp = keyStamp(dir);
+        bool skip;
+        {
+            std::lock_guard<std::mutex> lock(bakeFailMutex);
+            auto it = bakeFailures.find(dir);
+            skip = it != bakeFailures.end() && it->second == stamp;
+        }
+        if (!skip) {
+            mastercolor::Key key;
+            if (mastercolor::readKeyFile(dir + "/key.bin", key)) {
+                if (!ensure(dir, key)) {
+                    std::lock_guard<std::mutex> lock(bakeFailMutex);
+                    bakeFailures[dir] = stamp;
+                }
+            }
+        }
     }
     inMaster = false;
 }
