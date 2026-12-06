@@ -24,8 +24,7 @@
       "long_exposure_mode",
       "under_water_mode",
       "gr_mode",
-      "retro_camera_mode",
-      "tilt_shift_mode"
+      "retro_camera_mode"
     ],
     "rear_main": [
       "video_mode",
@@ -43,8 +42,7 @@
       "high_pixel_mode",
       "under_water_mode",
       "gr_mode",
-      "retro_camera_mode",
-      "tilt_shift_mode"
+      "retro_camera_mode"
     ],
     "rear_tele": [
       "video_mode",
@@ -54,8 +52,7 @@
       "slowvideo_mode",
       "photo_mode",
       "gr_mode",
-      "retro_camera_mode",
-      "tilt_shift_mode"
+      "retro_camera_mode"
     ],
     "rear_ultra_tele": [
       "video_mode",
@@ -68,8 +65,7 @@
       "slowvideo_mode",
       "long_exposure_mode",
       "gr_mode",
-      "retro_camera_mode",
-      "tilt_shift_mode"
+      "retro_camera_mode"
     ],
     "front_main": [
       "video_mode",
@@ -92,8 +88,7 @@
       "fastvideo_mode",
       "professional_mode",
       "gr_mode",
-      "retro_camera_mode",
-      "tilt_shift_mode"
+      "retro_camera_mode"
     ],
     "rear_main_front_main": [
       "multi_camera_mode"

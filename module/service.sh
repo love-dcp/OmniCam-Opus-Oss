@@ -92,6 +92,20 @@ for ORIGINAL in /odm/etc/camera/basictone/lmt/*; do
             continue
             ;;
         SC16*|SC32*|CWCM*)
+            # Both ladders are rebuilt, by work/grladder.py in the source tree, and both must come
+            # from the payload rather than from the vendor tree.
+            #
+            # The port's original tables repeated one curve across R, G and B (channel spread 0.000
+            # on all nine of both families), so colour could not move at all. The vendor tables have
+            # the real per-channel curves, but they are graded for the vendor's own tone tree, which
+            # arrives with the shadows already open. Dropping them on top of the port's GR grade
+            # opened the blacks twice: on a still scene the vendor SC tables gave a black point of
+            # 0.076 and left 5% of the frame under 0.20, against 0.035 and 26% with the port's own
+            # tables. That is the veil people see -- a washed-out, pale picture.
+            #
+            # So the rebuild keeps the port's exposure curve and takes only the difference between
+            # the three channels from the vendor ladder. Both the slider travel and the blacks come
+            # out right. Copying the vendor tables straight through here is what caused the veil.
             cp "$MODDIR/payload/gr_adjustment_lmt/$NAME" "$OUT/$NAME"
             ;;
         *)
@@ -173,20 +187,38 @@ PLD_APP="$APP/files/odm/etc/camera/pld_watermark"
 set_config com.oplus.feature.retro.camera.support 1
 # Flash brightness slider (柔和/反差); the camera drives it through com.oplus.flash.IntensityControl.
 set_config com.oplus.flashlevel.configurable.support 1
-# Tilt-shift: mode_data.db is built once from the feature flags. If it has no tiltShift row yet, drop it once
-# (the marker keeps this to a single time) so the camera recreates it with the tilt-shift flag on.
-# [PMA110] only: the mode needs the tilt_shift_mode rows in camera_unit_config / the feature
-# protobuf and the MFNR decision node, none of which the X8U config set carries.
-TILT_MARK="$MODDIR/tilt_db_reset"
+# Tilt-shift (移轴): HIDDEN since 3.2.02. Its capture cannot produce a usable still on this firmware:
+# with the capture list as the app builds it the frame comes back in false colour, and with hybridraw
+# dropped (the 8-bit route the tilt node needs, docs/TILT-SHIFT.md 9.3) the colour is right but
+# APSCaptureModeManager::endCapture aborts on "pipeline_cfg_invalid" and takes the camera process with
+# it. The remaining lever is the capture trigger table inside libAlgoProcess.so, not a JSON file.
+# So the flag goes back to the platform default and the mode table is rebuilt once without the row;
+# users then never see a shutter that writes false colour. To bring the mode back on a future firmware:
+# set both flags to 1, delete this marker and the mode table, and reboot.
+set_config com.oplus.feature.tilt.shift.photo.support 0
+set_config com.oplus.feature.tilt.shift.fastvideo.support 0
+TILT_HIDE_MARK="$MODDIR/tilt_hidden_3_2_02"
 TILT_DB="$APP/databases/mode_data.db"
-if [ "$PROFILE" = PMA110 ]; then
-    set_config com.oplus.feature.tilt.shift.photo.support 1
-    if [ ! -f "$TILT_MARK" ] && [ -f "$TILT_DB" ] && ! grep -aq tiltShift "$TILT_DB"; then
-        am force-stop com.oplus.camera
-        rm -f "$TILT_DB" "$TILT_DB-journal" "$TILT_DB-wal" "$TILT_DB-shm"
-    fi
+if [ ! -f "$TILT_HIDE_MARK" ] && [ -f "$TILT_DB" ] && grep -aq tiltShift "$TILT_DB"; then
+    am force-stop com.oplus.camera
+    rm -f "$TILT_DB" "$TILT_DB-journal" "$TILT_DB-wal" "$TILT_DB-shm"
 fi
-touch "$TILT_MARK"
+touch "$TILT_HIDE_MARK"
+# [PKJ110] 3.2.02: the tilt node is no longer requested. TiltShiftCapture clears the request's tilt
+# fields before APS sees them and keeps aps_algo_tilt_shift out of the capture list; the band is drawn
+# on the saved still instead (TiltShiftSave). Both halves of the old arrangement were broken on this
+# build: with the node in the list and hybridraw present the frame came back in false colour, and with
+# hybridraw dropped the capture pipeline is empty -- APSCaptureModeManager::endCapture then aborts and
+# takes the camera process down, which is what "拍移轴就闪退" was.
+# So the old default must be migrated: hybridraw has to stay in the list. Done once (marker), and only
+# for the value this module used to write; anything else is a deliberate choice and is left alone.
+TILT_FIX_MARK="$MODDIR/tilt_fix_migrated"
+if [ "$PROFILE" = PKJ110 ] && [ ! -f "$TILT_FIX_MARK" ]; then
+    if [ "$(getprop persist.omnicam.tiltfix 2>/dev/null)" = "mfnr" ]; then
+        setprop persist.omnicam.tiltfix "off"
+    fi
+    : > "$TILT_FIX_MARK"
+fi
 # [PKJ110] POP and 理光 GR are answered on by the config above, but the mode table is only built
 # once. An install that predates those answers keeps a headline strip without 复古 / GR, and the
 # rows never come back on their own: measured here, mode_info held 19 rows with no retroCamera and

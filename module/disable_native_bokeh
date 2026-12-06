@@ -1,0 +1,10 @@
+# Native tilt-shift capture library: deliberately NOT installed.
+#
+# payload/lib64/libCaptureBokeh.so is the X9 Ultra's implementation of the tilt-shift node. The
+# module used to copy it into /odm/lib64 at boot. Since 3.2.02 the tilt-shift mode itself is hidden
+# (docs/TILT-SHIFT.md 18: its capture writes false colour on this firmware, and the 8-bit route that
+# fixes the colour trips "pipeline_cfg_invalid" in libAlgoProcess.so), so writing an X9U vendor
+# library into /odm buys nothing.
+#
+# The library stays in the payload so the mode can be restored; delete this file to have
+# post-fs-data.sh install it again (needs /odm/lib64 writable or a manual bind, see work/tilt_ovl.sh).

@@ -28,8 +28,26 @@
           }
         },
         "prerequisiteResult": null,
-        "nextMode": "PREREQUISITES_QUADCFA",
+        "nextMode": "PREREQUISITES_TILT_SHIFT_MFNR",
         "childMode": "ALGO_RECORDINGCAPTURE_2DOL_NOLINT"
+      },
+      {
+        "mode": "PREREQUISITES_TILT_SHIFT_MFNR",
+        "condition": {
+          "and": {
+            "eq": [
+              "captureMode",
+              "APS_CAPMODE_REAR_NORMAL"
+            ],
+            "not_eq": [
+              "paramsHolder->tilt_shift_type",
+              0
+            ]
+          }
+        },
+        "prerequisiteResult": null,
+        "nextMode": "PREREQUISITES_QUADCFA",
+        "childMode": "ALGO_MFNR"
       },
       {
         "mode": "PREREQUISITES_TURBO_HDR_NOLINT",
