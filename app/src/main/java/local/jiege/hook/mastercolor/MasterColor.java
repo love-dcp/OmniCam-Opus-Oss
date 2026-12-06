@@ -7,6 +7,7 @@ import android.content.Context;
 import android.app.AndroidAppHelper;
 import java.util.HashMap;
 import android.hardware.camera2.params.ColorSpaceTransform;
+import android.hardware.camera2.params.RggbChannelVector;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
@@ -30,7 +31,9 @@ import local.jiege.hook.common.Lut3dInvalidate;
 import local.jiege.hook.common.Settings;
 import local.jiege.hook.common.Symbols;
 import local.jiege.hook.softlight.SoftLight;
+import local.jiege.settings.LogLutStore;
 import local.jiege.settings.MasterAlign;
+import local.jiege.settings.MasterFilterContract;
 import local.jiege.settings.MasterStyle;
 import local.jiege.settings.MasterStyles;
 import local.jiege.settings.ModuleSettings;
@@ -64,11 +67,13 @@ public final class MasterColor {
     // A new preview table is baked when the one in use is off by more than this (10-bit codes; 99th percentile over
     // the mid-tone and highlight nodes of the table), measured on the exact tables of the two keys.
     private static final double PREVIEW_DISTANCE_CODES = 16;
-    private static final int KEY_SETTINGS_OFFSET = 52;   // MCOLKEY9: magic, path, cct, 9 matrix floats, then the look settings
+    private static final int KEY_SETTINGS_OFFSET = 64;   // MCOLKEYA: magic, path, cct, 9 matrix floats, 3 AWB gains, then the look settings
     // The settings are re-read at most this often; the page applies a change without restarting the camera, so this is the wait.
     private static final long SETTING_INTERVAL_MS = 100;
 
     private static final CaptureResult.Key<Integer> AWB_CCT = key("org.quic.camera2.statsconfigs.AWBFrameControlCCT", Integer.class);
+    // The camera AEC's result of the frame; the native side takes the Leica AWB's BV from it (aecFrameBv, kAecFrameInfoTag).
+    private static final CaptureResult.Key<byte[]> AEC_FRAME_INFO = key("com.qti.stats.internal.perFrame.frameControl.AECFrameInfo", byte[].class);
 
     private static volatile boolean enabled = true;
     private static volatile String look;
@@ -104,24 +109,38 @@ public final class MasterColor {
     private static boolean evMissingReported;
     // A film's exact lattice takes a moment to build; until it is ready the preview asks for a coarse stand-in (setting "exact" = 0).
     private static volatile boolean exactReady = true;
-    private static java.util.concurrent.ExecutorService appliedWriter;
+    private static volatile java.util.concurrent.ExecutorService appliedWriter;
     private static volatile int generation;   // bumped by every look change; a request of an older one is not published
+    private static volatile float[] latestAwbSamples;
+    private static volatile long latestAwbSampleAt;
+    // Worker-only state for the Leica preview auto white balance: smoothing and deduplication.
+    private static final LeicaAwbSmoother awbSmoother = new LeicaAwbSmoother();
+    private static byte[] publishedAwbKey;
+    private static int publishedAwbGen = -1;
+    private static String publishedAwbLens;
+    private static int smootherModel;   // the camera model the smoother's history belongs to (worker only)
+    private static int sampledModel;    // the camera model the sampler last ran for (syncAwbSampler)
 
     // Preview table worker: one thread. Requests queued while a table is baking are reduced to the latest; a table
     // that is baking always finishes and is published (the preview then follows the newest within one bake), and it is
     // baked before it is published, so the camera never waits for a bake.
     private static final class Request {
         final int generation, cct;
-        final float[] ccm;
+        final float[] ccm, gain;
         final String look, lens;
         final int tone, colour;
         final Map<String, Float> params;
-        Request(int generation, int cct, float[] ccm, String look, int tone, int colour, Map<String, Float> params, String lens) {
-            this.generation = generation; this.cct = cct; this.ccm = ccm; this.look = look;
+        final boolean leicaAwb;
+        final float[] awbSamples;
+        final byte[] aecFrameInfo;
+        Request(int generation, int cct, float[] ccm, float[] gain, String look, int tone, int colour, Map<String, Float> params,
+                String lens, boolean leicaAwb, float[] awbSamples, byte[] aecFrameInfo) {
+            this.generation = generation; this.cct = cct; this.ccm = ccm; this.gain = gain; this.look = look;
             this.tone = tone; this.colour = colour; this.params = params; this.lens = lens;
+            this.leicaAwb = leicaAwb; this.awbSamples = awbSamples; this.aecFrameInfo = aecFrameInfo;
         }
     }
-    private static final Request CLEAR = new Request(0, 0, null, null, 0, 0, null, null);
+    private static final Request CLEAR = new Request(0, 0, null, null, null, 0, 0, null, null, false, null, null);
     private static final Object QUEUE = new Object();
     private static Request pending;
     private static Thread worker;
@@ -145,6 +164,7 @@ public final class MasterColor {
         Log.guard(TAG, "master colour mode", () -> hookModeSwitch());
         Log.guard(TAG, "master colour applied", MasterColor::hookApplied);
         MasterPhysicalVignette.installCamera(classLoader);
+        LeicaAwbSampler.installCamera();
         Log.i(TAG, "installed");
     }
 
@@ -192,12 +212,50 @@ public final class MasterColor {
     }
 
     /**
+     * Mirrors the LOG engine's imported LUTs (LogLutStore, in the settings app's LSPosed preferences directory) into
+     * files/jiege/mastercolor/user, where the native style reads them. A LUT id is never reused, so one of the same size is
+     * the same file; the ones no longer imported are removed. Every setting change restarts the camera, so once per process.
+     */
+    private static void syncLogLuts() {
+        File dir = new File(ROOT, "user");
+        File settings;
+        try {
+            File prefs = new de.robv.android.xposed.XSharedPreferences(MasterFilterContract.MODULE_PACKAGE, ModuleSettings.FILE).getFile();
+            settings = prefs == null ? null : prefs.getParentFile();
+        } catch (Throwable error) {
+            Log.e(TAG, "LOG LUTs: settings directory unavailable", error);
+            return;
+        }
+        if (settings == null || (!dir.isDirectory() && !dir.mkdirs())) return;
+        java.util.Set<String> wanted = new java.util.HashSet<>();
+        File[] sources = settings.listFiles((d, name) -> name.startsWith(LogLutStore.LUT_PREFIX) && !name.endsWith(".tmp"));
+        for (File source : sources == null ? new File[0] : sources) {
+            wanted.add(source.getName());
+            File target = new File(dir, source.getName());
+            if (target.isFile() && target.length() == source.length()) continue;
+            File temp = new File(dir, source.getName() + ".part");
+            try (InputStream in = new FileInputStream(source); FileOutputStream out = new FileOutputStream(temp)) {
+                byte[] buffer = new byte[65536];
+                for (int n; (n = in.read(buffer)) > 0; ) out.write(buffer, 0, n);
+            } catch (Throwable error) {
+                temp.delete();
+                Log.e(TAG, "LOG LUT copy failed " + source.getName(), error);
+                continue;
+            }
+            if (!temp.renameTo(target)) temp.delete();
+        }
+        File[] existing = dir.listFiles();
+        for (File file : existing == null ? new File[0] : existing) if (!wanted.contains(file.getName())) file.delete();
+    }
+
+    /**
      * The camera starts a moment before its first preview frame reaches the baker: a look that has to prepare something from its
      * settings alone (a film's lattice) does it now, in the background, instead of on the first frame.
      */
     private static void warmCurrentLook() {
         Thread thread = new Thread(() -> {
             try {
+                syncLogLuts();
                 syncSetting(); // reads the settings and warms the look they name
             } catch (Throwable error) {
                 Log.e(TAG, "warm", error);
@@ -214,13 +272,14 @@ public final class MasterColor {
         Thread thread = new Thread(() -> {
             try {
                 float[] identity = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-                nativeWarm(keyBytes(5000, identity, id, 100, 100, params, "main23"), background);
+                nativeWarm(keyBytes(5000, identity, NO_GAIN, id, 100, 100, params, "main23"), background);
                 synchronized (MasterColor.class) {
                     // The exact lattice is ready: ask for the exact table (a different key) at the next preview result.
                     if (id.equals(look) && sameSelection(params, styleParams) && !exactReady) {
                         exactReady = true;
                         keyIdentity = null;
                         previewResultAt = 0;
+                        ++generation;
                     }
                 }
             } catch (Throwable error) {
@@ -233,6 +292,32 @@ public final class MasterColor {
     }
 
     private static native void nativeWarm(byte[] key, boolean background);
+    private static native void nativeSetPreviewAwb(int x, int y);
+    private static native int[] nativeSolveAwbPreview(byte[] key, float[] samples, byte[] aecFrameInfo);
+
+    /** The camera whose own AWB the look asks for (wb = 2): 0 none, 1 M9, 2 M240, 3 M10-R (leica_capture.cpp leicaAwbModel). */
+    private static int leicaAwbModel(String id, Map<String, Float> params) {
+        if (id == null || params == null) return 0;
+        Float wb = params.get("wb");
+        if (wb == null || Math.round(wb) != 2) return 0;
+        return "leica_m9".equals(id) ? 1 : id.startsWith("leica_m240_") ? 2 : id.startsWith("leica_m10r_") ? 3 : 0;
+    }
+
+    private static void syncAwbSampler() {
+        final int model = inMaster && enabled ? leicaAwbModel(look, styleParams) : 0;
+        // Windows of another camera model are not this model's: drop them, the next sample is the first of the new model.
+        if (model != sampledModel) {
+            sampledModel = model;
+            latestAwbSamples = null;
+            latestAwbSampleAt = 0;
+        }
+        LeicaAwbSampler.setActive(model);
+    }
+
+    static void onPreviewAwbSample(float[] samples) {
+        latestAwbSamples = samples;
+        latestAwbSampleAt = System.currentTimeMillis();
+    }
 
     // ---------------------------------------------------------------- switch
     /** Line 1 look, lines 2 and 3 the blend weights in percent, then one "name value" line per style setting (master_color.cpp masterColorLook). */
@@ -251,12 +336,12 @@ public final class MasterColor {
         }
     }
 
-    /** Whether two settings maps name the same LUT table selection: equal in everything except exposure and physical vignette. */
+    /** Whether two settings maps name the same LUT table selection: equal in everything except exposure and the optical vignette. */
     private static boolean sameSelection(Map<String, Float> a, Map<String, Float> b) {
         if (a.size() != b.size()) return false;
         for (Map.Entry<String, Float> entry : a.entrySet()) {
             String key = entry.getKey();
-            if ("exposure".equals(key) || "vignette".equals(key)) continue;
+            if ("exposure".equals(key) || "vignette".equals(key) || "vig_k".equals(key) || "vig_f".equals(key)) continue;
             if (!entry.getValue().equals(b.get(key))) return false;
         }
         return true;
@@ -313,6 +398,10 @@ public final class MasterColor {
             ? Math.max(0f, Math.min(1f, vigCompInt / 100f))
             : 0f;
         params.put("vig_comp", vigComp);
+        float[] model = ModuleSettings.vignetteModel(Settings.getInt(ModuleSettings.MASTER_VIGNETTE_STYLE),
+            Settings.getInt(ModuleSettings.MASTER_VIGNETTE_STRENGTH), Settings.getInt(ModuleSettings.MASTER_VIGNETTE_SHAPE));
+        params.put("vig_k", model[0]);
+        params.put("vig_f", model[1]);
         SoftLight.syncHncsGrain(inMaster);
         if (id.equals(look) && tone == tonePercent && colour == colourPercent && params.equals(styleParams)) return;
         writeLookFile(id, tone, colour, params);
@@ -328,6 +417,7 @@ public final class MasterColor {
                     ++generation;
                 }
             }
+            syncAwbSampler();
             return;
         }
         final boolean first, keepPreview;
@@ -346,6 +436,7 @@ public final class MasterColor {
             if (!keepPreview) previewDir = null;
             ++generation;
         }
+        syncAwbSampler();
         if (!first) changeNanos = System.nanoTime();
         Log.i(TAG, "master colour " + id + (blend ? " blend tone " + tone + "% colour " + colour + "%" : ""));
         if (!keepPreview) submit(CLEAR);
@@ -365,6 +456,7 @@ public final class MasterColor {
                 inMaster = master;
                 MasterPhysicalVignette.setMasterMode(master);
                 SoftLight.syncHncsGrain(master);
+                syncAwbSampler();
                 if (master) lastLoadArgs = param.args.clone();
                 String dir = master && enabled ? previewDir : null;
                 // Entering / leaving master or a new look table invalidates the cached LUT (index -1).
@@ -437,8 +529,40 @@ public final class MasterColor {
 
     private static void process(Request request) throws Throwable {
         String dir = null;
+        byte[] finalKey = null;
         if (request != CLEAR) {
-            dir = writeKey(request.cct, request.ccm, request.look, request.tone, request.colour, request.params, request.lens);
+            Map<String, Float> params = request.params;
+            int[] awbPt = null;
+            if (request.leicaAwb) {
+                // Each camera model has its own gain plane: its history is no start for another's.
+                final int model = leicaAwbModel(request.look, params);
+                if (model != smootherModel) {
+                    smootherModel = model;
+                    awbSmoother.reset();
+                }
+            }
+            if (request.leicaAwb && request.awbSamples != null) {
+                byte[] baseKey = keyBytes(request.cct, request.ccm, request.gain, request.look, request.tone, request.colour, params, request.lens);
+                awbPt = nativeSolveAwbPreview(baseKey, request.awbSamples, request.aecFrameInfo);
+                if (awbPt != null && awbPt.length == 2) {
+                    awbPt = awbSmoother.add(awbPt[0], awbPt[1], System.nanoTime());
+                    nativeSetPreviewAwb(awbPt[0], awbPt[1]);
+                    TreeMap<String, Float> withPoint = new TreeMap<>(params);
+                    withPoint.put("awb_x", (float) awbPt[0]);
+                    withPoint.put("awb_y", (float) awbPt[1]);
+                    params = withPoint;
+                }
+            } else if (!request.leicaAwb) {
+                awbSmoother.reset();
+                nativeSetPreviewAwb(-1, -1);
+                publishedAwbKey = null;
+            }
+            finalKey = keyBytes(request.cct, request.ccm, request.gain, request.look, request.tone, request.colour, params, request.lens);
+            if (request.leicaAwb && publishedAwbKey != null && publishedAwbGen == request.generation
+                && request.lens.equals(publishedAwbLens) && nativePreviewDistance(publishedAwbKey, finalKey) <= PREVIEW_DISTANCE_CODES) {
+                return;
+            }
+            dir = writeKeyBytes(request.cct, finalKey);
             if (dir == null) { clearPreview("preview: key write failed"); return; }
             // The native path hooks bake a table on the first read of its LMTLut0, here and not on a camera thread.
             if (superseded()) return;   // a newer table is already asked for: bake that one
@@ -447,7 +571,18 @@ public final class MasterColor {
                 if (request.generation != generation) return;
                 previewDir = dir;
             }
-            Log.i(TAG, "preview table " + dir);
+            if (request.leicaAwb) {
+                publishedAwbKey = finalKey;
+                publishedAwbGen = request.generation;
+                publishedAwbLens = request.lens;
+            } else {
+                publishedAwbKey = null;
+            }
+            Log.i(TAG, "preview table " + dir + (awbPt != null ? " awb=(" + awbPt[0] + "," + awbPt[1] + ")" : ""));
+        } else {
+            awbSmoother.reset();
+            nativeSetPreviewAwb(-1, -1);
+            publishedAwbKey = null;
         }
         long reloadStart = System.nanoTime();
         reload(dir);
@@ -541,12 +676,16 @@ public final class MasterColor {
                 inMaster = master;
                 MasterPhysicalVignette.setMasterMode(master);
                 SoftLight.syncHncsGrain(master);
+                syncAwbSampler();
                 if (!master) leaveMaster();
             }
         });
     }
 
     private static void leaveMaster() {
+        LeicaAwbSampler.setActive(0);
+        latestAwbSamples = null;
+        latestAwbSampleAt = 0;
         synchronized (QUEUE) { pending = null; }
         synchronized (MasterColor.class) {
             keyIdentity = null;
@@ -708,19 +847,32 @@ public final class MasterColor {
         String lens = lens(id);
         Integer cct = (Integer) read(metadata, AWB_CCT);
         float[] ccm = matrix((ColorSpaceTransform) read(metadata, CaptureResult.COLOR_CORRECTION_TRANSFORM));
+        // The sensor-RGB styles (the Leica cameras) need the gains; the others bake without them.
+        float[] gain = gains((RggbChannelVector) read(metadata, CaptureResult.COLOR_CORRECTION_GAINS));
+        if (gain == null) gain = NO_GAIN;
         if (lens == null || cct == null || cct < 1500 || cct > 20000 || ccm == null) {
             toleratedFailure("preview: incomplete colour metadata for camera " + id); return;
         }
         metadataFailSince = 0;
         int keyCct = Math.max(1700, Math.min(15000, cct));
         Map<String, Float> keyParams = previewParams();
-        byte[] key = keyBytes(keyCct, ccm, look, tonePercent, colourPercent, keyParams, lens);
+        boolean leicaAwb = leicaAwbModel(look, keyParams) != 0;
+        if (leicaAwb) {
+            byte[] aecFrameInfo = read(metadata, AEC_FRAME_INFO);
+            float[] samples = latestAwbSamples;
+            if (samples != null && now - latestAwbSampleAt > 2000) samples = null;
+            keyIdentity = id;
+            previewKey = null;
+            submit(new Request(generation, keyCct, ccm, gain, look, tonePercent, colourPercent, keyParams, lens, true, samples, aecFrameInfo));
+            return;
+        }
+        byte[] key = keyBytes(keyCct, ccm, gain, look, tonePercent, colourPercent, keyParams, lens);
         if (id.equals(keyIdentity) && previewKey != null && sameSettings(previewKey, key)
             && nativePreviewDistance(previewKey, key) <= PREVIEW_DISTANCE_CODES) return;
         keyIdentity = id;
         previewKey = key;
         Log.i(TAG, "preview key camera=" + id + " look=" + look + " cct=" + keyCct);
-        submit(new Request(generation, keyCct, ccm, look, tonePercent, colourPercent, keyParams, lens));
+        submit(new Request(generation, keyCct, ccm, gain, look, tonePercent, colourPercent, keyParams, lens, false, null, null));
     }
 
     /** The style settings of a preview key: the selection's, and "exact" = 0 while a film's exact lattice is still being built. */
@@ -742,18 +894,30 @@ public final class MasterColor {
     /** The distance between two keys' tables in 10-bit codes (see PREVIEW_DISTANCE_CODES); huge when a key is unreadable. */
     private static native double nativePreviewDistance(byte[] a, byte[] b);
 
-    /** MCOLKEY9: the common key, the look, the blend weights, the scene front stage lens, then the style settings by name. */
-    private static byte[] keyBytes(int cct, float[] ccm, String look, int tonePercent, int colourPercent, Map<String, Float> params, String lens) {
+    /** The frame's AWB gains on the sensor RGB (R, G, B; G = 1, the mean of the two greens); null when unusable. */
+    private static float[] gains(RggbChannelVector v) {
+        if (v == null) return null;
+        float g = 0.5f * (v.getGreenEven() + v.getGreenOdd()), r = v.getRed() / g, b = v.getBlue() / g;
+        return g > 0 && r > 0 && b > 0 && Float.isFinite(r) && Float.isFinite(b) ? new float[] {r, 1f, b} : null;
+    }
+
+    private static final float[] NO_GAIN = {0f, 0f, 0f};
+
+    /** MCOLKEYA: the common key (with the frame's AWB gains), the look, the blend weights, the scene front stage lens, then the style
+     *  settings by name. */
+    private static byte[] keyBytes(int cct, float[] ccm, float[] gain, String look, int tonePercent, int colourPercent, Map<String, Float> params,
+                                   String lens) {
         float tone = tonePercent / 100f, colour = colourPercent / 100f;
         byte[] name = look.getBytes(StandardCharsets.US_ASCII);
         byte[] camera = lens.getBytes(StandardCharsets.US_ASCII);
-        int size = 8 + 4 * 4 + 9 * 4 + 4 + name.length + 8 + 4 + camera.length + 4;
+        int size = 8 + 2 * 4 + 9 * 4 + 3 * 4 + 4 + 4 + name.length + 8 + 4 + camera.length + 4;
         for (String setting : params.keySet()) size += 4 + setting.length() + 4;
         ByteBuffer buffer = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN);
-        buffer.put("MCOLKEY9".getBytes(StandardCharsets.US_ASCII));
+        buffer.put("MCOLKEYA".getBytes(StandardCharsets.US_ASCII));
         buffer.putInt(2).putInt(cct);
         for (float v : ccm) buffer.putFloat(v);
-        buffer.putInt(0).putInt(0);
+        for (float v : gain) buffer.putFloat(v);
+        buffer.putInt(0);
         buffer.putInt(name.length).put(name);
         buffer.putFloat(tone).putFloat(colour);
         buffer.putInt(camera.length).put(camera);
@@ -765,8 +929,7 @@ public final class MasterColor {
         return buffer.array();
     }
 
-    private static String writeKey(int cct, float[] ccm, String look, int tonePercent, int colourPercent, Map<String, Float> params, String lens) {
-        byte[] bytes = keyBytes(cct, ccm, look, tonePercent, colourPercent, params, lens);
+    private static String writeKeyBytes(int cct, byte[] bytes) {
         long hash = 1469598103934665603L;
         for (byte b : bytes) hash = (hash ^ (b & 0xff)) * 1099511628211L;
         String dir = LIVE + String.format(Locale.ROOT, "p%05d_%016x", cct, hash);

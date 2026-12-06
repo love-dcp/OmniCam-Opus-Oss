@@ -129,6 +129,9 @@ public final class GalleryMoreSeries {
 
     public static void installGallery(ClassLoader classLoader) {
         Symbols symbols = Symbols.get();
+        for (String id : new String[]{"Personalized.setup", "Personalized.previewPhoto", "StyleAdapter.itemClick"}) {
+            Log.guard(TAG, "resolve " + id, () -> Log.i(TAG, "bind " + id + " -> " + symbols.method(id)));
+        }
         Log.guard(TAG, "series styles", () -> hookStyles(classLoader));
         Log.guard(TAG, "series style files", () -> hookStyleSource(symbols));
         Log.guard(TAG, "series title", () -> hookSeriesTitle(symbols));
@@ -153,7 +156,7 @@ public final class GalleryMoreSeries {
 
     private static boolean isEditable(String styleId) {
         if (styleId.startsWith(PhocusStyles.STYLE_PREFIX)) return false;
-        if (styleId.startsWith(LeicaStyles.STYLE_PREFIX)) return LeicaStyles.supportsBgEdit(styleId);
+        if (styleId.startsWith(LeicaStyles.STYLE_PREFIX)) return true;
         return true;
     }
 
@@ -211,26 +214,33 @@ public final class GalleryMoreSeries {
         String[] fullHide = {"sv_tool_container", "cl_tool_container", "rl_bottom_tool_frame_list", "rl_picture_area", "lv_picture_list",
             "btn_picture", "btn_text", "btn_background_color", "btn_texture", "btn_picture_edit", "btn_text_edit",
             "btn_composition_edit", "section_between_text_and_background", "section_between_background_and_composition"};
-        String[] leicaHide = {"rl_bottom_tool_frame_list", "rl_picture_area", "lv_picture_list",
-            "btn_picture", "btn_text", "btn_texture", "btn_picture_edit", "btn_text_edit", "btn_composition_edit",
-            "section_between_text_and_background", "section_between_background_and_composition"};
-        String[] bgShow = {"btn_background_color", "rl_background_area", "rl_background_color_list",
-            "fl_select_color", "fl_white_color", "fl_black_color", "fl_colorful_color", "tv_background_description"};
 
         XposedBridge.hookMethod(symbols.method("Personalized.setup"), new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
                 try {
-                    Object styleId = symbols.get("Personalized.style", param.thisObject);
-                    if (!(styleId instanceof String) || !LeicaStyles.supportsBgEdit((String) styleId)) return;
+                    Object styleObj = symbols.get("Personalized.style", param.thisObject);
+                    Object arg0 = param.args.length > 0 ? param.args[0] : null;
+                    Log.i(TAG, "setup enter before style=" + styleObj + " arg0=" + arg0);
+                    if (!(styleObj instanceof String) || !LeicaStyles.isLeicaStyle((String) styleObj)) return;
+                    String styleId = (String) styleObj;
+                    if (LeicaStyles.isOverlayStyle(styleId)) return;
                     if (param.args.length == 0 || param.args[0] == null) return;
                     Class<?> enumCls = XposedHelpers.findClass(BG_COLOR_ENUM, classLoader);
                     List<Object> colors = findBackgroundColorList(param.args[0], enumCls);
                     if (colors != null) {
                         colors.clear();
-                        colors.add(Enum.valueOf((Class) enumCls, "ABSORB"));
-                        colors.add(Enum.valueOf((Class) enumCls, "WHITE"));
-                        colors.add(Enum.valueOf((Class) enumCls, "BLACK"));
-                        colors.add(Enum.valueOf((Class) enumCls, "BLUR"));
+                        if (LeicaStyles.supportsBgEdit(styleId)) {
+                            if (LeicaStyles.supportsBlur(styleId)) {
+                                colors.add(Enum.valueOf((Class) enumCls, "ABSORB"));
+                                colors.add(Enum.valueOf((Class) enumCls, "WHITE"));
+                                colors.add(Enum.valueOf((Class) enumCls, "BLACK"));
+                                colors.add(Enum.valueOf((Class) enumCls, "BLUR"));
+                            } else {
+                                colors.add(Enum.valueOf((Class) enumCls, "WHITE"));
+                                colors.add(Enum.valueOf((Class) enumCls, "BLACK"));
+                            }
+                        }
+                        Log.i(TAG, "setup before style=" + styleId + " bgCount=" + colors.size());
                     }
                 } catch (Throwable error) {
                     Log.e(TAG, "inject leica background colors failed", error);
@@ -240,22 +250,26 @@ public final class GalleryMoreSeries {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 try {
                     Object styleObj = symbols.get("Personalized.style", param.thisObject);
+                    Log.i(TAG, "setup enter after style=" + styleObj);
                     if (!ours(styleObj)) return;
                     String styleId = (String) styleObj;
                     Context context = (Context) symbols.get("Editing.context", param.thisObject);
                     View root = findSectionRoot(param.thisObject, context);
                     if (root == null) return;
 
-                    if (LeicaStyles.supportsBgEdit(styleId)) {
-                        for (String name : leicaHide) {
-                            setViewVisibility(root, context, name, View.GONE);
+                    if (LeicaStyles.isLeicaStyle(styleId)) {
+                        boolean overlay = LeicaStyles.isOverlayStyle(styleId);
+                        boolean bgEdit = LeicaStyles.supportsBgEdit(styleId);
+                        boolean compEmpty = LeicaStyles.supportedCompositePositions(styleId).isEmpty();
+                        if (!overlay) {
+                            setViewVisibility(root, context, "btn_picture", View.GONE);
+                            if (!bgEdit) {
+                                setViewVisibility(root, context, "btn_background_color", View.GONE);
+                            }
+                        } else if (compEmpty) {
+                            setViewVisibility(root, context, "btn_composition_edit", View.GONE);
                         }
-                        for (String name : bgShow) {
-                            setViewVisibility(root, context, name, View.VISIBLE);
-                        }
-                        int bgBtnId = context.getResources().getIdentifier("btn_background_color", "id", context.getPackageName());
-                        View bgBtn = bgBtnId != 0 ? root.findViewById(bgBtnId) : null;
-                        if (bgBtn != null) bgBtn.performClick();
+                        Log.i(TAG, "setup after style=" + styleId + " overlay=" + overlay + " bgEdit=" + bgEdit + " compEmpty=" + compEmpty);
                     } else {
                         for (String name : fullHide) {
                             setViewVisibility(root, context, name, View.GONE);
@@ -365,7 +379,7 @@ public final class GalleryMoreSeries {
                 Object id = param.args[0];
                 SeriesDef s = seriesOf(id);
                 if (s == null) return;
-                param.setResult(s.isLeica && LeicaStyles.supportsBgEdit((String) id));
+                param.setResult(s.isLeica && !LeicaStyles.isOverlayStyle((String) id));
             }
         });
         XC_MethodHook list = new XC_MethodHook() {

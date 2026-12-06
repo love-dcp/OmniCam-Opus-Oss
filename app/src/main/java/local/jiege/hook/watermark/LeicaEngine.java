@@ -194,6 +194,10 @@ public final class LeicaEngine {
             return new FontSpec(size, color, typeface, weight, ls, shadowRadius, shadowDx, shadowDy, shadowColor);
         }
 
+        FontSpec withSize(float newSize) {
+            return new FontSpec(newSize, color, typeface, weight, letterSpacing, shadowRadius, shadowDx, shadowDy, shadowColor);
+        }
+
     }
 
     private static final class RectParamsSpec {
@@ -714,11 +718,14 @@ public final class LeicaEngine {
                 baseFont = new FontSpec(20f, 0xFF000000, "default", 400, 0f, 0f, 0f, 0f, 0);
             }
             FontSpec fontSpec = baseFont;
+            if (preset.fontScale != 1.0f && nd.optBoolean("support_scale", false)) {
+                fontSpec = fontSpec.withSize(fontSpec.size * preset.fontScale);
+            }
             if (nd.has("letterSpacing") || nd.has("letter_spacing")) {
                 double ls = nd.has("letterSpacing")
-                        ? nd.optDouble("letterSpacing", baseFont.letterSpacing)
-                        : nd.optDouble("letter_spacing", baseFont.letterSpacing);
-                fontSpec = baseFont.withLetterSpacing((float) ls);
+                        ? nd.optDouble("letterSpacing", fontSpec.letterSpacing)
+                        : nd.optDouble("letter_spacing", fontSpec.letterSpacing);
+                fontSpec = fontSpec.withLetterSpacing((float) ls);
             }
 
             String resolvedText = resolveTextExpr(rawText, cfg, preset, meta, hasselbladBadge, textUpper);
@@ -783,7 +790,7 @@ public final class LeicaEngine {
         }
         int effBg = Color.alpha(bgColor) >= 128 ? bgColor : containerBg;
         String orient = nd.optString("orientation", "overlap");
-        JSONArray childrenJson = nd.optJSONArray("childViews");
+        JSONArray childrenJson = withLeicaWordmark(nd, nid, cfg, bgPalette);
         boolean hadChildren = childrenJson != null && childrenJson.length() > 0;
         List<ViewNode> builtChildren = new ArrayList<>();
         if (childrenJson != null) {
@@ -815,6 +822,9 @@ public final class LeicaEngine {
 
         // Pure-text mode omits OEM logo bitmap and model_versionName pill; "model" renders the full name.
         if ("logo".equals(nid) || "model_versionName".equals(nid)) return false;
+
+        int slotKind = slotKindOf(rawText);
+        if (slotKind > 0 && preset.slotSrc[slotKind] != -1) return preset.slotSrc[slotKind] != -2;
 
         String sType = nd.optString("setting_optional_type", "");
         if ("type_model".equals(sType)) return preset.modelSwitch;
@@ -999,6 +1009,13 @@ public final class LeicaEngine {
             LeicaStyles.PhotoMeta meta,
             boolean hasselbladBadge,
             boolean textUpper) {
+        int slotKind = slotKindOf(rawText);
+        if (slotKind > 0) {
+            int chosen = preset.slotSrc[slotKind];
+            if (chosen >= 0 && chosen != slotNativeSource(slotKind)) {
+                return slotContent(chosen, cfg, preset, meta);
+            }
+        }
         if (rawText.startsWith("@model=")) {
             return preset.modelSwitch && meta != null ? meta.marketName : "";
         }
@@ -1018,6 +1035,73 @@ public final class LeicaEngine {
             return LeicaStyles.formatFilterText(rawText, meta, hasselbladBadge);
         }
         return textUpper ? rawText.toUpperCase(Locale.US) : rawText;
+    }
+
+    /**
+     * A style that ships the LEICA wordmark (leica_black / leica_white) but whose brand row lacks the divider and
+     * wordmark nodes (Style 94; Style 70 has them) gets the same two nodes style 70 declares, after the model name.
+     */
+    private static JSONArray withLeicaWordmark(JSONObject nd, String nid, StyleConfig cfg, BgPalette bgPalette) {
+        JSONArray children = nd.optJSONArray("childViews");
+        if (children == null || !"brand_layout".equals(nid)) return children;
+        for (int i = 0; i < children.length(); i++) {
+            JSONObject child = children.optJSONObject(i);
+            if (child != null && "leica".equals(child.optString("id"))) return children;
+        }
+        List<String> fg = bgPalette.foreground;
+        String ink = fg.size() > 3 ? fg.get(3) : "";
+        if (ink.isEmpty() || !new File(cfg.styleDir, "leica_" + ink + ".webp").isFile()) return children;
+        try {
+            JSONArray out = new JSONArray();
+            for (int i = 0; i < children.length(); i++) out.put(children.get(i));
+            out.put(new JSONObject("{\"type\":\"Layout\",\"id\":\"line_layout\",\"orientation\":\"horizontal\","
+                    + "\"layout_width\":\"2dp\",\"layout_height\":\"20dp\",\"background\":\"@foreground=0\","
+                    + "\"gravity\":\"center_vertical\",\"margin_left\":\"15.4dp\",\"margin_top\":\"0dp\",\"childViews\":[]}"));
+            out.put(new JSONObject("{\"type\":\"ImageView\",\"id\":\"leica\",\"layout_gravity\":\"center_vertical\","
+                    + "\"margin_left\":\"16dp\",\"margin_top\":\"0dp\",\"display_height\":\"28dp\",\"display_width\":\"0dp\","
+                    + "\"path\":\"pathType=select;path=leica;foreground=3\"}"));
+            return out;
+        } catch (org.json.JSONException error) {
+            return children;
+        }
+    }
+
+    /** Editable text slot a template text node belongs to: 1 exif (whole line only), 2 time, 3 location, 4 custom; 0 none. */
+    private static int slotKindOf(String rawText) {
+        if (rawText.startsWith("@exif=")) {
+            return rawText.contains("@{focal}") && rawText.contains("@{iso}") ? 1 : 0;
+        }
+        if (rawText.startsWith("@time=")) return 2;
+        if (rawText.startsWith("@location=")) return 3;
+        if (rawText.startsWith("@custom=")) return 4;
+        return 0;
+    }
+
+    /** OPPO textSource a slot shows when left alone. */
+    private static int slotNativeSource(int kind) {
+        switch (kind) {
+            case 1: return 1;
+            case 2: return 3;
+            case 3: return 4;
+            default: return 6;
+        }
+    }
+
+    /** The slot's chosen OPPO textSource rendered in the slot's own node: 0 model, 1 exif, 2 time+location, 3 time, 4 location, 6 custom. */
+    private static String slotContent(
+            int source, StyleConfig cfg, LeicaStyles.StylePreset preset, LeicaStyles.PhotoMeta meta) {
+        String time = LeicaStyles.formatTimeText("@time=@wm_time_yyyy_MM_dd_HH_mm", meta, cfg.i18n, "zh-rCN");
+        String loc = LeicaStyles.formatLocationText("@location=location_latlng_switch", meta,
+                "location_off".equals(preset.locationOption) ? "location_latlng" : preset.locationOption);
+        switch (source) {
+            case 0: return meta != null ? meta.marketName : "";
+            case 1: return LeicaStyles.formatExifText("@exif=@{focal}mm  f/@{aperture}  @{speed}s  ISO@{iso}", meta);
+            case 2: return loc.isEmpty() ? time : time + "  " + loc;
+            case 3: return time;
+            case 4: return loc;
+            case 6: return meta != null ? meta.customText : "";
+            default: return "";
+        }
     }
 
     private static Map<String, FontSpec> parseFonts(JSONObject raw, List<String> fgPalette) {

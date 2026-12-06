@@ -59,9 +59,19 @@ public final class GalleryColorPalette {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
                 if (!GalleryPaletteScope.masterPhoto()) return;
                 Object name = XposedHelpers.getObjectField(param.args[0], "mKeyName");
-                if ("hdr_transform_data".equals(name)) param.args[1] = new byte[0];
+                if ("hdr_transform_data".equals(name) && withholdsTransformData(param.thisObject)) param.args[1] = new byte[0];
             }
         });
+    }
+
+    /**
+     * Only the palette and filter stages re-render the master look; any other unit in the same editing session
+     * (the watermark unit above all) gets the photo's HDR data untouched, or it would draw its layer as an SDR edit
+     * and the gain map under thin text would no longer match.
+     */
+    private static boolean withholdsTransformData(Object unit) {
+        String name = unit.getClass().getName();
+        return name.contains(".processunit.palette.") || name.contains(".processunit.filter.");
     }
 
     /** The SDK's own loader (a system shared library): hooks go on its classes. */

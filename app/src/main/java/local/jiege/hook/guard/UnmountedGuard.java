@@ -30,16 +30,31 @@ public final class UnmountedGuard {
     private UnmountedGuard() {}
 
     /**
+     * Files the module adds and the stock ROM does not have, for a VFS redirector that keeps the
+     * directory's device.
+     */
+    private static final String MODULE_LUT = "/odm/etc/camera/meishe_lut/polaroid_sdr.mslut";
+    private static final String MODULE_LIBRARY = "/odm/lib64/libBasicTonePhotoX10.so";
+
+    /**
      * The config binds under /odm/etc are there, and on the X9 Ultra also the library binds under
      * /odm/lib64. The Find X8 Ultra keeps its stock algorithm libraries (their builds are not
      * interchangeable with the X9 Ultra ones), so requiring a library bind there would switch every
-     * feature off.
+     * feature off. When neither device differs - a VFS redirector keeps the directory's device - the
+     * files only the module adds decide.
      */
     public static boolean filesMounted() {
         try {
-            if (Os.stat(FEATURE_CONFIG).st_dev == Os.stat("/odm/etc/camera/config").st_dev) return false;
-            if (DeviceProfile.isPkj110()) return true;
-            return Os.stat(ROUTED_LIBRARY).st_dev != Os.stat("/odm/lib64").st_dev;
+            boolean configBound = Os.stat(FEATURE_CONFIG).st_dev != Os.stat("/odm/etc/camera/config").st_dev;
+            if (configBound) {
+                return DeviceProfile.isPkj110()
+                    || Os.stat(ROUTED_LIBRARY).st_dev != Os.stat("/odm/lib64").st_dev;
+            }
+        } catch (Exception ignored) {
+            // fall through to the module-only files
+        }
+        try {
+            return Os.stat(MODULE_LUT).st_size > 0 && Os.stat(MODULE_LIBRARY).st_size > 0;
         } catch (Exception error) {
             return false;
         }

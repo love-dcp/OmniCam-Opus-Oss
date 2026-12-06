@@ -63,10 +63,15 @@ public abstract class MasterStyle {
             return optionShown == null || optionShown.test(index, selections);
         }
 
-        /** The chosen option's id, the first for an index out of range. */
-        public String id(IntLookup selections) {
+        /** The chosen option, the first for an index out of range. */
+        public int indexOf(IntLookup selections) {
             int index = selections.get(key);
-            return ids[index < 0 || index >= ids.length ? 0 : index];
+            return index < 0 || index >= ids.length ? 0 : index;
+        }
+
+        /** The chosen option's id. */
+        public String id(IntLookup selections) {
+            return ids[indexOf(selections)];
         }
     }
 

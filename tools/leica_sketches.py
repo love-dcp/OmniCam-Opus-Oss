@@ -21,8 +21,10 @@ sys.path.insert(0, ENGINE)
 from PIL import Image  # noqa: E402
 
 from xiaomi_leica_watermark import (  # noqa: E402
+    DEFAULT_STYLE_PRESETS,
     PhotoMetadata,
     WatermarkOptions,
+    get_style_capabilities,
     get_style_info,
     render,
 )
@@ -96,11 +98,79 @@ def solve_framed_photo_size(style_id, width, target_ratio, meta):
     return max(100, min(width - 1, photo_h_l))
 
 
+LAYOUT_TO_OPPO_POS = {
+    "top_left": 0,
+    "bottom_left": 1,
+    "center": 2,
+    "center_middle": 2,
+    "bottom": 3,
+    "bottom_middle": 3,
+    "top_right": 4,
+    "bottom_right": 5,
+    "top": 8,
+    "top_middle": 8,
+    "center_top": 8,
+}
+
+
+def build_editable_elements(style_id):
+    cap = get_style_capabilities(style_id)
+    preset = DEFAULT_STYLE_PRESETS[style_id]
+    elements = []
+    # Slot ids are fixed per template node kind: 1 exif line, 2 time, 3 location, 4 custom text.
+    if cap.supports_exif:
+        elements.append({
+            "id": 1,
+            "visible": bool(preset.get("exif_switch", True)),
+            "editable": True,
+            "content": {"type": "text", "textSource": 1},
+        })
+    if cap.supports_time:
+        elements.append({
+            "id": 2,
+            "visible": bool(preset.get("time_switch", False)),
+            "editable": True,
+            "content": {"type": "text", "textSource": 3},
+        })
+    if cap.supports_location:
+        elements.append({
+            "id": 3,
+            "visible": preset.get("location_option", "location_off") != "location_off",
+            "editable": True,
+            "content": {"type": "text", "textSource": 4},
+        })
+    if cap.supports_custom_text:
+        elements.append({
+            "id": 4,
+            "visible": False,
+            "editable": True,
+            "content": {"type": "text", "textSource": 6, "content": ""},
+        })
+    # The native text-size handler walks the text elements and stops at the first one without a paint,
+    # before it stores composite.textSize; the colours must be a list because the background switch writes them back.
+    for element in elements:
+        element["paint"] = {"textSize": 10.0, "colors": ["#FFFFFF"]}
+    return elements
+
+
 def build_skeleton_json(style_id, meta):
     info = get_style_info(style_id)
     l, t, r, b = frame_paddings_for_style(style_id, meta)
     has_border = (l + t + r + b) > 0.1 and info.position != "in"
     bg_color = "#141414" if style_id == "111" else ("#00FFFFFF" if not has_border else "#FFFFFF")
+    bitmap_entry = {
+        "direction": 3 if has_border else 4,
+        "width": 0,
+        "height": 0,
+        "position": {"borderX": 0, "borderY": 0},
+        "elements": build_editable_elements(style_id),
+    }
+    if not has_border:
+        default_layout = DEFAULT_STYLE_PRESETS[style_id].get("layout", "bottom")
+        bitmap_entry["composite"] = {
+            "textSize": 1,
+            "position": LAYOUT_TO_OPPO_POS.get(default_layout, 3),
+        }
     return {
         "styleId": f"{STYLE_PREFIX}{style_id}",
         "version": 1,
@@ -119,23 +189,17 @@ def build_skeleton_json(style_id, meta):
             "backgroundType": 0,
             "color": bg_color,
         },
-        "bitmaps": [
-            {
-                "direction": 3 if has_border else 4,
-                "width": 0,
-                "height": 0,
-                "position": {"borderX": 0, "borderY": 0},
-                "elements": [],
-            }
-        ],
+        "bitmaps": [bitmap_entry],
     }
 
 
 def main():
-    photo_path = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_PHOTO
-    out_dir = sys.argv[2] if len(sys.argv) > 2 else os.path.join(HERE, "..", "module", "payload", "leica_series")
+    args = [a for a in sys.argv[1:] if a != "--json-only"]
+    json_only = "--json-only" in sys.argv[1:]
+    photo_path = args[0] if len(args) > 0 else DEFAULT_PHOTO
+    out_dir = args[1] if len(args) > 1 else os.path.join(HERE, "..", "module", "payload", "leica_series")
     os.makedirs(out_dir, exist_ok=True)
-    photo = Image.open(photo_path).convert("RGB")
+    photo = None if json_only else Image.open(photo_path).convert("RGB")
     meta = sample_meta()
     width = 1080
 
@@ -146,19 +210,20 @@ def main():
             json.dump(spec_json, fp, indent=2, ensure_ascii=False)
             fp.write("\n")
 
-        info = get_style_info(sid)
-        framed = info.position != "in"
-        for name_tpl, ratio in SHAPES:
-            height = solve_framed_photo_size(sid, width, ratio, meta) if framed else round(width * ratio)
-            cropped = center_crop(photo, width, height)
-            card = render(
-                cropped,
-                WatermarkOptions(style_id=sid, model_render_mode="text", badge_brand="leica"),
-                meta,
-            ).image
-            card = center_crop(card, TILE, round(TILE * ratio))
-            out_png = os.path.join(out_dir, f"{name_tpl % (STYLE_PREFIX + sid)}.png")
-            card.save(out_png, optimize=True)
+        if not json_only:
+            info = get_style_info(sid)
+            framed = info.position != "in"
+            for name_tpl, ratio in SHAPES:
+                height = solve_framed_photo_size(sid, width, ratio, meta) if framed else round(width * ratio)
+                cropped = center_crop(photo, width, height)
+                card = render(
+                    cropped,
+                    WatermarkOptions(style_id=sid, model_render_mode="text", badge_brand="leica"),
+                    meta,
+                ).image
+                card = center_crop(card, TILE, round(TILE * ratio))
+                out_png = os.path.join(out_dir, f"{name_tpl % (STYLE_PREFIX + sid)}.png")
+                card.save(out_png, optimize=True)
         print(sid, "ok")
 
 

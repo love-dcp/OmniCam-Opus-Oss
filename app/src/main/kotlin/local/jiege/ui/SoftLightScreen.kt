@@ -131,7 +131,7 @@ internal fun OpticalVignetteCompSlider(
     )
 }
 
-/** Sub-page for optical cos^4(theta) vignette simulation and internal luminance compensation. */
+/** Sub-page for the optical vignette: on / off / per engine, physical or flavour style, luminance compensation. */
 @Composable
 internal fun OpticalVignetteScreen(
     contentPadding: PaddingValues,
@@ -155,7 +155,7 @@ internal fun OpticalVignetteScreen(
     ) {
         item(key = "optical_vignette") {
             val summary = when (mode) {
-                ModuleSettings.VIGNETTE_ON -> "所有大师色彩风格均强制开启物理 cos⁴θ 光学暗角"
+                ModuleSettings.VIGNETTE_ON -> "所有大师色彩风格都加上光学暗角，并关闭原生暗角"
                 ModuleSettings.VIGNETTE_FOLLOW_ENGINE -> "由各个色彩引擎页面分别控制光学暗角开关与亮度补偿"
                 else -> "关闭物理暗角模拟，保留大师模式原生暗角"
             }
@@ -179,7 +179,59 @@ internal fun OpticalVignetteScreen(
                     )
                 }
             }
+            if (mode != ModuleSettings.VIGNETTE_OFF) {
+                UiGroup(title = "暗角风格") { VignetteStyleRows(store) }
+            }
             Spacer(Modifier.height(16.dp))
         }
+    }
+}
+
+/** The optical vignette's style (global): physical, or a flavour of fixed strength and shape. Shown wherever the vignette is switched on. */
+@Composable
+internal fun VignetteStyleRows(store: SettingsStore, onInteract: () -> Unit = {}) {
+    var style by remember { mutableIntStateOf(store.getInt(ModuleSettings.MASTER_VIGNETTE_STYLE).coerceIn(0, 1)) }
+    var strength by remember { mutableIntStateOf(store.getInt(ModuleSettings.MASTER_VIGNETTE_STRENGTH).coerceIn(0, 2)) }
+    var shape by remember { mutableIntStateOf(store.getInt(ModuleSettings.MASTER_VIGNETTE_SHAPE).coerceIn(0, 2)) }
+    CouiMenuRow(
+        title = "暗角风格",
+        summary = if (style == ModuleSettings.VIGNETTE_STYLE_FLAVOUR) {
+            "形状与强度固定，不随镜头变化，像相机校正后留下的暗角"
+        } else {
+            "按当前镜头的焦段计算，换镜头暗角随之变化"
+        },
+        items = listOf("物理", "风味"),
+        selectedIndex = style,
+        onSelect = { next ->
+            onInteract()
+            style = next
+            store.setInt(ModuleSettings.MASTER_VIGNETTE_STYLE, next)
+        },
+    )
+    if (style == ModuleSettings.VIGNETTE_STYLE_FLAVOUR) {
+        UiDivider()
+        CouiMenuRow(
+            title = "强度",
+            summary = "四角压暗的程度",
+            items = listOf("轻", "中", "重"),
+            selectedIndex = strength,
+            onSelect = { next ->
+                onInteract()
+                strength = next
+                store.setInt(ModuleSettings.MASTER_VIGNETTE_STRENGTH, next)
+            },
+        )
+        UiDivider()
+        CouiMenuRow(
+            title = "形状",
+            summary = "广角从画面中部就开始渐暗，中焦只压四角",
+            items = listOf("广角", "标准", "中焦"),
+            selectedIndex = shape,
+            onSelect = { next ->
+                onInteract()
+                shape = next
+                store.setInt(ModuleSettings.MASTER_VIGNETTE_SHAPE, next)
+            },
+        )
     }
 }

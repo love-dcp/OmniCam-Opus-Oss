@@ -34,7 +34,7 @@ PAYLOAD = PROJECT / "module/payload"
 # lens: (full-frame target mode, {feature1: 4K pro-video source mode})
 TUNING = {
     "main": (7, {53: 21, 55: 21, 57: 31}),
-    "wide": (3, {53: 22, 55: 22, 57: 23}),
+    "wide": (2, {53: 11, 55: 11, 57: 14}),   # single exposure: the wide AEC goes to one exposure in low light
     "tele": (3, {53: 18, 55: 18, 57: 27}),
 }
 # Own feature1 nodes of the target that collide with the references: usecase -> {old: new}

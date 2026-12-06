@@ -55,5 +55,8 @@ void og_scope_hook(const void *instance, struct CapsBitset *mask)
     u32 original=(u32)mask->low;
     /* 120fps and higher keys keep the stock path. */
     if (mask->high || (original & 0x1c00u)) return;
-    mask->low=0x800000u | (original & 0x2000u) | ((original & 0x0200u) ? 0x0200u : 0x0040u);
+    /* The ultra wide (framework camera 3) runs single exposure (0x0002), as stock 4K does: its AEC drops to one
+     * exposure in low light, and a two-exposure sensor mode then fuses an unused short frame (black). */
+    u32 base=(original & 0x0200u) ? 0x0200u : (camera==3 ? 0x0002u : 0x0040u);
+    mask->low=0x800000u | (original & 0x2000u) | base;
 }

@@ -3,13 +3,16 @@ package local.jiege.hook.watermark;
 import android.graphics.Color;
 import android.os.Build;
 import java.text.SimpleDateFormat;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
@@ -65,6 +68,9 @@ public final class LeicaStyles {
         public final boolean timeSwitch;
         public final boolean isOverlay;
         public final boolean supportsBgEdit;
+        public final float fontScale;
+        /** Per text-slot (index = slot id 1 exif, 2 time, 3 location, 4 custom) chosen textSource; -1 no slot, -2 slot hidden. */
+        public final int[] slotSrc;
 
         StylePreset(
                 int id,
@@ -77,6 +83,40 @@ public final class LeicaStyles {
                 boolean timeSwitch,
                 boolean isOverlay,
                 boolean supportsBgEdit) {
+            this(id, name, defaultLayout, defaultBackground, locationOption,
+                    modelSwitch, exifSwitch, timeSwitch, isOverlay, supportsBgEdit, 1.0f);
+        }
+
+        StylePreset(
+                int id,
+                String name,
+                String defaultLayout,
+                String defaultBackground,
+                String locationOption,
+                boolean modelSwitch,
+                boolean exifSwitch,
+                boolean timeSwitch,
+                boolean isOverlay,
+                boolean supportsBgEdit,
+                float fontScale) {
+            this(id, name, defaultLayout, defaultBackground, locationOption,
+                    modelSwitch, exifSwitch, timeSwitch, isOverlay, supportsBgEdit, fontScale, new int[]{-1, -1, -1, -1, -1});
+        }
+
+        StylePreset(
+                int id,
+                String name,
+                String defaultLayout,
+                String defaultBackground,
+                String locationOption,
+                boolean modelSwitch,
+                boolean exifSwitch,
+                boolean timeSwitch,
+                boolean isOverlay,
+                boolean supportsBgEdit,
+                float fontScale,
+                int[] slotSrc) {
+            this.slotSrc = slotSrc;
             this.id = id;
             this.name = name;
             this.defaultLayout = defaultLayout;
@@ -87,6 +127,7 @@ public final class LeicaStyles {
             this.timeSwitch = timeSwitch;
             this.isOverlay = isOverlay;
             this.supportsBgEdit = supportsBgEdit;
+            this.fontScale = fontScale;
         }
     }
 
@@ -192,6 +233,161 @@ public final class LeicaStyles {
     public static boolean supportsBgEdit(String styleId) {
         StylePreset p = getPreset(styleId);
         return p != null && p.supportsBgEdit;
+    }
+
+    public static boolean supportsBlur(String styleId) {
+        switch (parseStyleId(styleId)) {
+            case 1:
+            case 3:
+            case 4:
+            case 5:
+            case 69:
+            case 70:
+            case 94:
+            case 104:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    public static List<Integer> supportedCompositePositions(String styleId) {
+        switch (parseStyleId(styleId)) {
+            case 67:
+                return Arrays.asList(0, 8, 4, 2, 1, 3, 5);
+            case 68:
+            case 93:
+            case 135:
+                return Arrays.asList(3, 2, 8);
+            default:
+                return Collections.emptyList();
+        }
+    }
+
+    private static String compositePositionToLayout(int id, int pos, String fallback) {
+        if (id == 67) {
+            switch (pos) {
+                case 0: return "top_left";
+                case 8: return "top_middle";
+                case 4: return "top_right";
+                case 2: return "center_middle";
+                case 1: return "bottom_left";
+                case 3: return "bottom_middle";
+                case 5: return "bottom_right";
+                default: return fallback;
+            }
+        }
+        if (id == 68 || id == 93 || id == 135) {
+            switch (pos) {
+                case 3: return "bottom";
+                case 2: return "center";
+                case 8: return "top";
+                default: return fallback;
+            }
+        }
+        return fallback;
+    }
+
+    /** Resolves user-edited OPPO style JSON switches, layout, and font scale into an effective preset. */
+    public static StylePreset resolveOptions(StylePreset base, JSONObject styleJson) {
+        if (base == null || styleJson == null) return base;
+        JSONArray bitmaps = styleJson.optJSONArray("bitmaps");
+        JSONObject first = bitmaps != null && bitmaps.length() > 0 ? bitmaps.optJSONObject(0) : null;
+        if (first == null) return base;
+
+        String layout = base.defaultLayout;
+        float fontScale = base.fontScale;
+        if (base.isOverlay) {
+            JSONObject composite = first.optJSONObject("composite");
+            if (composite != null) {
+                if (composite.has("position")) {
+                    layout = compositePositionToLayout(base.id, composite.optInt("position", 3), layout);
+                }
+                if (base.id == 67 || base.id == 68 || base.id == 93 || base.id == 135) {
+                    int ts = composite.optInt("textSize", 1);
+                    fontScale = ts == 0 ? 0.85f : (ts == 2 ? 1.15f : 1.0f);
+                }
+            }
+        }
+
+        boolean modelOn = base.modelSwitch;
+        boolean exifOn = base.exifSwitch;
+        boolean timeOn = base.timeSwitch;
+        String locOpt = base.locationOption;
+
+        int[] slotSrc = {-1, -1, -1, -1, -1};
+        JSONArray elements = first.optJSONArray("elements");
+        if (elements != null) {
+            boolean hasEditableText = false;
+            boolean eExif = false;
+            boolean eTime = false;
+            boolean eLoc = false;
+            for (int i = 0; i < elements.length(); i++) {
+                JSONObject el = elements.optJSONObject(i);
+                if (el == null || !el.optBoolean("editable", false)) continue;
+                JSONObject content = el.optJSONObject("content");
+                if (content == null || !"text".equals(content.optString("type"))) continue;
+                hasEditableText = true;
+                int slot = el.optInt("id", 0);
+                boolean visible = el.optBoolean("visible", false);
+                int src = content.optInt("textSource", -1);
+                if (slot >= 1 && slot <= 4) {
+                    // A slot keeps its place in the template; the chosen content is rendered there.
+                    slotSrc[slot] = visible ? src : -2;
+                    if (!visible) continue;
+                    if (slot == 1) eExif = true;
+                    else if (slot == 2) eTime = true;
+                    else if (slot == 3) eLoc = true;
+                    continue;
+                }
+                if (!visible) continue;
+                if (src == 0) modelOn = true;
+                else if (src == 1) eExif = true;
+                else if (src == 2) {
+                    eTime = true;
+                    eLoc = true;
+                } else if (src == 3) eTime = true;
+                else if (src == 4) eLoc = true;
+            }
+            if (hasEditableText) {
+                exifOn = eExif;
+                timeOn = eTime;
+                if (!eLoc) {
+                    locOpt = "location_off";
+                } else if ("location_off".equals(locOpt)) {
+                    locOpt = (base.id == 88 || base.id == 89) ? "location_address" : "location_latlng";
+                }
+            }
+        }
+
+        return new StylePreset(
+                base.id, base.name, layout, base.defaultBackground, locOpt,
+                modelOn, exifOn, timeOn, base.isOverlay, base.supportsBgEdit, fontScale, slotSrc);
+    }
+
+    /** Extracts user-edited custom text from OPPO style JSON elements (textSource 6 or 5). */
+    public static String resolveCustomText(JSONObject styleJson, String fallback) {
+        if (styleJson == null) return fallback != null ? fallback : "";
+        JSONArray bitmaps = styleJson.optJSONArray("bitmaps");
+        JSONObject first = bitmaps != null && bitmaps.length() > 0 ? bitmaps.optJSONObject(0) : null;
+        JSONArray elements = first != null ? first.optJSONArray("elements") : null;
+        if (elements != null) {
+            for (int i = 0; i < elements.length(); i++) {
+                JSONObject el = elements.optJSONObject(i);
+                if (el == null || !el.optBoolean("editable", false) || !el.optBoolean("visible", false)) continue;
+                JSONObject content = el.optJSONObject("content");
+                if (content == null || !"text".equals(content.optString("type"))) continue;
+                int src = content.optInt("textSource", -1);
+                if (src == 6) {
+                    String txt = content.optString("content", "").trim();
+                    if (!txt.isEmpty()) return txt;
+                } else if (src == 5) {
+                    String txt = content.optString("aiContent", "").trim();
+                    if (!txt.isEmpty()) return txt;
+                }
+            }
+        }
+        return fallback != null ? fallback : "";
     }
 
     /** Resolves OPPO style JSON background object into Leica engine background mode. */

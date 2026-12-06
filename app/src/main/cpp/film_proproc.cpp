@@ -37,6 +37,7 @@
 #include "ccm_dump_source.h"
 #include "cl_api.h"
 #include "film_prelmt.h"
+#include "leica_capture.h"
 #include "native_hooks.h"
 
 namespace {
@@ -54,8 +55,8 @@ constexpr int kHalo = 21, kGridW = 22, kGridH = 23, kCell = 24, kSourceGain = 25
 constexpr int kMatrix = 28, kWeights = 37, kSigma = 46, kSources = 49, kPxPerMM = 52, kGlobalY = 53, kGlobalBright = 54;
 constexpr int kWhiteLo = 55, kDualLo = 56, kDualSpan = 57, kDualWeight = 58;
 constexpr int kPromLo = 59, kPromHi = 60, kRampDamp = 61, kWinFloor = 62, kDomeBase = 63;
-constexpr int kVigKx = 64, kVigBx = 65, kVigKy = 66, kVigBy = 67, kVigGain = 68;
-constexpr int kPopulationBase = 69, kPopulationStride = 64, kTapStride = 2 * kFilmMaxRadius + 1;
+constexpr int kVigKx = 64, kVigBx = 65, kVigKy = 66, kVigBy = 67, kVigGain = 68, kVigExp = 69;
+constexpr int kPopulationBase = 70, kPopulationStride = 64, kTapStride = 2 * kFilmMaxRadius + 1;
 constexpr int kNodes = kFilmLattice * kFilmLattice * kFilmLattice;
 constexpr int kGainBase = kPopulationBase + 2 * kPopulationStride;
 constexpr int kExposureBase = kGainBase + kNodes * 9;
@@ -89,9 +90,9 @@ std::string layoutDefines() {
     std::snprintf(text, sizeof(text),
                   "#define FILM_N %d\n#define FILM_POP %d\n#define FILM_POP_STRIDE %d\n#define FILM_GAIN %d\n#define FILM_EXPOSURE %d\n"
                   "#define FILM_INVERSE %d\n#define FILM_EXPONENT %.1ff\n#define FILM_EXP10_LOG2 3.32192809f\n"
-                  "#define FILM_VIG_EN %d\n#define FILM_VIG_KX %d\n#define FILM_VIG_BX %d\n#define FILM_VIG_KY %d\n#define FILM_VIG_BY %d\n#define FILM_VIG_GAIN %d\n",
+                  "#define FILM_VIG_EN %d\n#define FILM_VIG_KX %d\n#define FILM_VIG_BX %d\n#define FILM_VIG_KY %d\n#define FILM_VIG_BY %d\n#define FILM_VIG_GAIN %d\n#define FILM_VIG_EXP %d\n",
                   kFilmLattice, kPopulationBase, kPopulationStride, kGainBase, kExposureBase, kInverseBase, kFilmLinearExponent,
-                  kVigEnable, kVigKx, kVigBx, kVigKy, kVigBy, kVigGain);
+                  kVigEnable, kVigKx, kVigBx, kVigKy, kVigBy, kVigGain, kVigExp);
     return text;
 }
 
@@ -102,7 +103,7 @@ inline float3 film_vignette(float3 lin, int x, int y, __global const float* P) {
     float dy = mad((float)y, P[FILM_VIG_KY], P[FILM_VIG_BY]);
     float inv = native_recip(1.f + dx * dx + dy * dy);
     float gain = P[FILM_VIG_GAIN];
-    float3 out = lin * (inv * inv * gain);
+    float3 out = lin * (native_powr(inv, P[FILM_VIG_EXP]) * gain);
     if (gain > 1.001f) {
         float3 t = fmax(out - 0.85f, 0.f);
         float3 soft = 0.85f + 0.15f * (t / (0.15f + t));
@@ -680,7 +681,7 @@ bool liteProgramSource(std::string &out) {
                      "        float2 vigD = (dstCoordnorm * 2.f - 1.f) * filmVigParam.xy;\n"
                      "        float vigC1 = 1.f / (1.f + dot(vigD, vigD));\n"
                      "        float vigGain = filmVigParam.z;\n"
-                     "        srcVec *= vigC1 * vigC1 * vigGain;\n"
+                     "        srcVec *= native_powr(vigC1, filmVigParam.w) * vigGain;\n"
                      "        if (vigGain > 1.001f) {\n"
                      "            float3 normSrc = srcVec * (1.f / 65535.f);\n"
                      "            float3 t = fmax(normSrc - 0.85f, 0.f);\n"
@@ -776,7 +777,7 @@ struct Plan {
     bool luxBlend = false;
     int width = 0, height = 0;
     bool hasGrain = false, hasHalo = false, hasVignette = false;
-    float vigScaleX = 0.0f, vigScaleY = 0.0f, vigGain = 1.0f;
+    float vigScaleX = 0.0f, vigScaleY = 0.0f, vigGain = 1.0f, vigExp = 1.5f;
     BoostProfile boost = kBoostProfiles[0];
     FilmGrainPlan grain;
     FilmHalationPlan halo;
@@ -945,6 +946,7 @@ bool makeFrame(const clapi::Api &api, void *context, const Plan &plan, const flo
         pars[kVigKy] = plan.vigScaleY / halfH;
         pars[kVigBy] = (0.5f / halfH - 1.0f) * plan.vigScaleY;
         pars[kVigGain] = plan.vigGain;
+        pars[kVigExp] = plan.vigExp;
     }
     std::vector<uint16_t> icdf(size_t(2) * kIcdfSize, 0);
     if (plan.hasGrain) {
@@ -1201,7 +1203,23 @@ void filmTrace(const char *format, ...) {
 
 bool filmProProcOwns(const std::string &name) { return name == kStockName || name == kLiteName; }
 
-static float computeVigGain(float sx, float sy, const std::string &look, const mastercolor::Params &params) {
+// The optical vignette (1 + tan^2 theta)^-k in scene-linear light: MasterColor sends vig_k and vig_f. Physical: k = 1.5 (cos^3 theta,
+// an aplanatic pupil) at the frame's own focal length; flavour: a fixed virtual focal length and the k that gives the chosen
+// strength at the full frame's corner.
+struct VigModel {
+    float focalMm = 0.0f, exponent = 1.5f;
+};
+
+static VigModel vigModel(const mastercolor::Params &params, float realFocalMm) {
+    VigModel m;
+    auto f = params.find("vig_f");
+    m.focalMm = f != params.end() && f->second > 0.0f ? f->second : realFocalMm;
+    auto k = params.find("vig_k");
+    m.exponent = k != params.end() && k->second > 0.0f ? std::min(k->second, 8.0f) : 1.5f;
+    return m;
+}
+
+static float computeVigGain(float sx, float sy, float exponent, const std::string &look, const mastercolor::Params &params) {
     if (look == "oppo") return 1.0f;
     auto it = params.find("vig_comp");
     const float frac = it != params.end() ? std::clamp(it->second, 0.0f, 1.0f) : 0.0f;
@@ -1213,8 +1231,7 @@ static float computeVigGain(float sx, float sy, const std::string &look, const m
         const double y2 = y * y;
         for (int i = 0; i < nx; ++i) {
             const double x = ((i + 0.5) / nx * 2.0 - 1.0) * sx;
-            const double c1 = 1.0 / (1.0 + x * x + y2);
-            sum += c1 * c1;
+            sum += std::pow(1.0 + x * x + y2, -double(exponent));
         }
     }
     const double mean = std::max(1e-3, sum / (nx * ny));
@@ -1259,10 +1276,11 @@ static bool filmProProcRunLite(void *engine, const CaptureKernelArgs &builder, u
         filmTrace("lite vignette kernel built");
     }
     const int width = int(global[0]), height = scalar<int>(args[30]);
+    const VigModel vm = vigModel(params, focalMm);
     float sx = 0.0f, sy = 0.0f;
-    computeVignetteScales(width, height, focalMm, sx, sy);
-    const float vigGain = computeVigGain(sx, sy, look, params);
-    const float vigParam[4] = {sx, sy, vigGain, 0.0f};
+    computeVignetteScales(width, height, vm.focalMm, sx, sy);
+    const float vigGain = computeVigGain(sx, sy, vm.exponent, look, params);
+    const float vigParam[4] = {sx, sy, vigGain, vm.exponent};
     bool ok = true;
     for (unsigned i = 0; i < 33 && ok; ++i) {
         ok = clOk(api.setArg(program->kernel, i, args[i].size, args[i].value), "lite set arg");
@@ -1270,13 +1288,16 @@ static bool filmProProcRunLite(void *engine, const CaptureKernelArgs &builder, u
     if (ok) ok = clOk(api.setArg(program->kernel, 33, sizeof(vigParam), vigParam), "lite vig param arg");
     if (ok) ok = clOk(api.enqueue(queue, program->kernel, dim, offset, global, local, 0, nullptr, nullptr), "lite enqueue");
     if (ok && sync) ok = clOk(api.finish(queue), "lite finish");
-    if (ok) filmTrace("lite vignette %dx%d focal=%.1fmm scale=(%.4f, %.4f) gain=%.3f", width, height, focalMm, sx, sy, vigGain);
+    if (ok) filmTrace("lite vignette %dx%d focal=%.1fmm k=%.3f scale=(%.4f, %.4f) gain=%.3f", width, height, vm.focalMm, vm.exponent, sx, sy,
+                      vigGain);
     return ok;
 }
 
 bool filmProProcRun(void *engine, const std::string &name, const CaptureKernelArgs &builder, unsigned dim, const size_t *offset, const size_t *global,
                     const size_t *local, bool sync) {
     if (name == kLiteName) return filmProProcRunLite(engine, builder, dim, offset, global, local, sync);
+    softLightCaptureProProc(engine, builder, offset);
+    leicaCaptureProProc(engine, builder, offset, global);
     using namespace clapi;
     const Arg *args = builder.begin;
     if (builder.end - builder.begin != 43 || dim != 2 || !global) return false;
@@ -1355,9 +1376,11 @@ bool filmProProcRun(void *engine, const std::string &name, const CaptureKernelAr
         }
         if (wantVig) {
             built->hasVignette = true;
-            computeVignetteScales(width, height, focalMm, built->vigScaleX, built->vigScaleY);
-            built->vigGain = computeVigGain(built->vigScaleX, built->vigScaleY, look, params);
-            filmTrace("vignette %dx%d focal=%.1fmm scale=(%.4f, %.4f) gain=%.3f", width, height, focalMm,
+            const VigModel vm = vigModel(params, focalMm);
+            built->vigExp = vm.exponent;
+            computeVignetteScales(width, height, vm.focalMm, built->vigScaleX, built->vigScaleY);
+            built->vigGain = computeVigGain(built->vigScaleX, built->vigScaleY, vm.exponent, look, params);
+            filmTrace("vignette %dx%d focal=%.1fmm k=%.3f scale=(%.4f, %.4f) gain=%.3f", width, height, vm.focalMm, vm.exponent,
                       built->vigScaleX, built->vigScaleY, built->vigGain);
         }
         lastPlan = built;

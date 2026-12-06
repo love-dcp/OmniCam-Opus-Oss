@@ -94,13 +94,16 @@ def offsets(curve, stock):
 
 
 def main():
+    import leica_sensor
     stock = stock_curve()
-    engine = E.Engine(CCT)
-    renders = {"hncs": lambda s: engine.render(s / 0.18 * E.GREY_SCENE * engine.k)}
+    neutral = leica_sensor.lens_profile("main23").neutral_of_white(E.white_xyz(CCT))[0]
+    hncs_ramp = lambda s, path=None: E.render_sensor(s * neutral, "main23", neutral, "preview", look_path=path)
+    renders = {"hncs": lambda s: hncs_ramp(s)}
     for path in sorted(LOOKS.glob("*.bin")):
+        if path.stem.startswith("log_"):
+            continue
         if path.stem.startswith("hncs_"):
-            variant = E.Engine.from_look(path, CCT)
-            renders[path.stem] = lambda s, eng=variant: eng.render(s / 0.18 * E.GREY_SCENE * eng.k)
+            renders[path.stem] = lambda s, lp=path: hncs_ramp(s, lp)
             continue
         packed = looks.Packed(path)
         renders[path.stem] = lambda s, packed=packed: packed.render(s, CCT)

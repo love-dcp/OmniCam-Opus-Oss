@@ -26,14 +26,14 @@ public final class X100viStyle extends MasterStyle {
         GRAIN_STRENGTH_KEY,
         new String[] {"off", "weak", "strong"},
         new String[] {"关", "弱", "强"},
-        new String[] {"不添加胶片颗粒（默认）", "轻微银盐颗粒质感", "强烈银盐颗粒质感"},
+        new String[] {"无颗粒", "轻微颗粒", "明显颗粒"},
         ALWAYS);
     public static final Choice GRAIN_SIZE = new Choice(
         "颗粒大小",
         GRAIN_SIZE_KEY,
         new String[] {"small", "large"},
         new String[] {"小", "大"},
-        new String[] {"细密均匀的小颗粒", "粗犷明显的胶片大颗粒"},
+        new String[] {"细小", "粗大"},
         ALWAYS);
     private static final Param[] PARAMS = {
         new Param("highlight", "master_x100vi_highlight", "高光色调", "", 10, -20, 40, 0, "", 5),
@@ -42,11 +42,11 @@ public final class X100viStyle extends MasterStyle {
         new Param("wb_b", "master_x100vi_wb_b", "白平衡偏移 B", "", 1, -9, 9, 0, "", 1),
         new Param("color", "master_x100vi_color", "色彩", "", 1, -4, 4, 0, "", 1),
         new Param("color_chrome", "master_x100vi_color_chrome", "彩色效果", "", 1, 0, 2, 0,
-            "压暗高饱和色阶保留立体质感（0 关 · +1 弱 · +2 强）", 1),
+            "压暗高饱和色，增加立体感（0 关 · 1 弱 · 2 强）", 1),
         new Param("color_chrome_blue", "master_x100vi_color_chrome_blue", "彩色 FX 蓝", "", 1, 0, 2, 0,
-            "加深高饱和蓝与青色阶调层次（0 关 · +1 弱 · +2 强）", 1),
+            "加深高饱和蓝与青的层次（0 关 · 1 弱 · 2 强）", 1),
         new Param("dr", "master_x100vi_dr", "动态范围", "", 1, 0, 1, 0,
-            "高光滚降（0 DR100 · 1 DR200）；DR200 压高光、阴影与中间调不变", 1),
+            "0 为 DR100，1 为 DR200（压高光）", 1),
     };
     private static final Param[] MONO_PARAMS = {PARAMS[0], PARAMS[1], PARAMS[2], PARAMS[3], PARAMS[7]};
 

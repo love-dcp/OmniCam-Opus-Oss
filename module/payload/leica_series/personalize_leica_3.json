@@ -25,7 +25,23 @@
         "borderX": 0,
         "borderY": 0
       },
-      "elements": []
+      "elements": [
+        {
+          "id": 1,
+          "visible": true,
+          "editable": true,
+          "content": {
+            "type": "text",
+            "textSource": 1
+          },
+          "paint": {
+            "textSize": 10.0,
+            "colors": [
+              "#FFFFFF"
+            ]
+          }
+        }
+      ]
     }
   ]
 }

@@ -3,14 +3,13 @@ package local.jiege.settings;
 /** Hasselblad natural colour: official Phocus presets, Old Standard film curve, Reproduction, and Phocus CFilmGrainFilter capture grain. */
 public final class HncsStyle extends MasterStyle {
     static final String[] HNCS_IDS = {
-        "standard", "nature", "saturated", "extra_contrast", "lighten", "old_standard", "reproduction",
+        "standard", "saturated", "extra_contrast", "lighten", "old_standard", "reproduction",
     };
     static final String[] HNCS_LABELS = {
-        "标准", "自然", "高饱和", "高反差", "亮调", "经典标准", "翻拍",
+        "标准", "高饱和", "高反差", "亮调", "经典标准", "翻拍",
     };
     static final String[] HNCS_SUMMARIES = {
         "Phocus 默认标准色彩与 HDR 影调",
-        "S 曲线增强明暗对比（Nature）",
         "整体色彩饱和度柔和提升（Saturated）",
         "高光与反差层次增强（Extra contrast）",
         "提亮中间调同时保留高光细节（Lighten）",

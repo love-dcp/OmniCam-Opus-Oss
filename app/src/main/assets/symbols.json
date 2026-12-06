@@ -425,7 +425,41 @@
         "GRViewManager"
       ]
     },
-    "GrViewManager.immersiveButton": {
+    "GrHeadline.show": {
+   "kind": "method",
+   "params": ["boolean"],
+   "ret": "void",
+   "fields": ["Lcom/oplus/camera/feature/grphoto/R$id;->main_bar_id:I"],
+   "invokes": ["Ljava/util/Optional;->ifPresent(Ljava/util/function/Consumer;)V"],
+   "notInvokes": ["Landroid/animation/ValueAnimator;->cancel()V"]
+  },
+  "ModeTitle.show": {
+    "kind": "method",
+    "params": ["int"],
+    "ret": "void",
+    "strings": ["MoreModeControlPanelUI"]
+  },
+  "ModeTitle.setTitle": {
+    "kind": "method",
+    "params": ["java.lang.String"],
+    "ret": "void",
+    "strings": ["xpan"],
+    "invokes": ["Lcom/oplus/camera/ui/view/ModeTitleLayout;->setRetroMode(Z)V"]
+  },
+  "ModeTitleUi.setTitle": {
+    "kind": "method",
+    "params": ["java.lang.String"],
+    "ret": "void",
+    "invokes": ["@ModeTitle.setTitle"]
+  },
+  "ModeTitleUi.showAction": {
+    "kind": "method",
+    "name": "accept",
+    "params": ["java.lang.Object"],
+    "ret": "void",
+    "invokes": ["@ModeTitle.show"]
+  },
+  "GrViewManager.immersiveButton": {
       "kind": "method",
       "in": "@GrViewManager",
       "params": [
@@ -3402,7 +3436,17 @@
       ],
       "multi": true
     },
-    "MasterVideoMode.zoomConfig": {
+    "Keys.noneSatLens": {
+   "kind": "class",
+   "clinitStrings": [
+    "pref_none_sat_ultra_wide_angle_key"
+   ],
+   "staticFieldTypes": [
+    "com.oplus.camera.data.DataKey"
+   ],
+   "multi": true
+  },
+  "MasterVideoMode.zoomConfig": {
       "kind": "method",
       "params": [],
       "strings": [

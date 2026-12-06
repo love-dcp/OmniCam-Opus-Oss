@@ -78,7 +78,6 @@ public final class LeicaWatermark {
     public static void installGallery(ClassLoader classLoader) {
         hookGalleryMasterStyle(classLoader);
         hookGalleryIpuEditor(classLoader);
-        hookGalleryEditEntry();
     }
 
     private static void hookGalleryMasterStyle(ClassLoader classLoader) {
@@ -107,61 +106,16 @@ public final class LeicaWatermark {
                 param.setResult(CustomWatermarkSupport.STYLE_TYPE_PERSONALIZE);
             }
         });
-    }
-
-    private static void hookGalleryEditEntry() {
-        Symbols symbols = Symbols.get();
-        if (symbols == null) return;
-        XposedBridge.hookMethod(symbols.method("StyleAdapter.editEntry"), new XC_MethodHook() {
-            // Styles without editable items get no edit entry at all: the stock wiring (which also opens the
-            // edit page when the selected card is tapped again) is skipped.
+        XposedBridge.hookAllMethods(companion, "getOverlayStyleSupportCompositePosition", new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
-                Object item = param.args.length > 2 ? param.args[2] : null;
-                String id = cardStyleId(item);
-                if (!ours(id) || LeicaStyles.supportsBgEdit(id) || !(param.args[0] instanceof View)) return;
-                hideFixedEditIcon((View) param.args[0], item);
-                param.setResult(null);
+                Object id = param.args.length > 0 ? param.args[0] : null;
+                if (!ours(id)) return;
+                java.util.List<Integer> pos = LeicaStyles.supportedCompositePositions((String) id);
+                Log.i(TAG, "compositePositions style=" + id + " -> " + pos);
+                param.setResult(pos);
             }
         });
-        XposedBridge.hookMethod(symbols.method("StyleAdapter.bind"), new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                Object holder = param.args.length > 0 ? param.args[0] : null;
-                Object item = param.args.length > 2 ? param.args[2] : null;
-                if (holder == null || item == null) return;
-                View root = (View) XposedHelpers.getObjectField(holder, "itemView");
-                if (root == null) return;
-                int editId = root.getResources().getIdentifier("style_item_edit", "id", root.getContext().getPackageName());
-                View edit = editId != 0 ? root.findViewById(editId) : null;
-                if (edit != null) hideFixedEditIcon(edit, item);
-            }
-        });
-    }
-
-    private static void hideFixedEditIcon(View edit, Object item) {
-        String id = cardStyleId(item);
-        if (ours(id) && !LeicaStyles.supportsBgEdit(id)) {
-            edit.setOnClickListener(null);
-            edit.setClickable(false);
-            edit.setVisibility(View.GONE);
-        }
-    }
-
-    /** The style list's item (an obfuscated class) carries its style id as one of its string fields. */
-    private static String cardStyleId(Object item) {
-        if (item == null) return null;
-        for (java.lang.reflect.Field field : item.getClass().getDeclaredFields()) {
-            if (field.getType() != String.class) continue;
-            try {
-                field.setAccessible(true);
-                Object value = field.get(item);
-                if (value instanceof String && ours(value)) return (String) value;
-            } catch (IllegalAccessException ignored) {
-                return null;
-            }
-        }
-        return null;
     }
 
     private static void hookGalleryIpuEditor(ClassLoader classLoader) {
@@ -215,7 +169,7 @@ public final class LeicaWatermark {
                         int uprightW = (rotation == 90 || rotation == 270) ? photoSize.getHeight() : photoSize.getWidth();
                         int uprightH = (rotation == 90 || rotation == 270) ? photoSize.getWidth() : photoSize.getHeight();
 
-                        LeicaStyles.StylePreset preset = LeicaStyles.getPreset(id);
+                        LeicaStyles.StylePreset preset = LeicaStyles.resolveOptions(LeicaStyles.getPreset(id), json);
                         LeicaStyles.BgChoice bg = LeicaStyles.resolveBackgroundChoice(preset, json);
                         LeicaStyles.PhotoMeta dummy = LeicaStyles.buildMetaFromStrings(
                                 Build.MODEL, "23", "1.8", "1/250", "100", null,
@@ -259,10 +213,14 @@ public final class LeicaWatermark {
                 JSONObject styleJson = aiParams != null
                         ? (JSONObject) XposedHelpers.callMethod(aiParams, "getmStyleJsonObject")
                         : null;
-                LeicaStyles.StylePreset preset = LeicaStyles.getPreset(id);
+                LeicaStyles.StylePreset preset = LeicaStyles.resolveOptions(LeicaStyles.getPreset(id), styleJson);
                 LeicaStyles.BgChoice bg = LeicaStyles.resolveBackgroundChoice(preset, styleJson);
                 boolean hasselBadge = useHasselbladBadge();
-                LeicaStyles.PhotoMeta meta = extractGalleryMeta(info);
+                LeicaStyles.PhotoMeta meta = withCustomText(extractGalleryMeta(info), styleJson);
+                Log.i(TAG, "gallery addWatermark id=" + id + " layout=" + preset.defaultLayout
+                        + " scale=" + preset.fontScale + " E=" + preset.exifSwitch
+                        + " T=" + preset.timeSwitch + " loc=" + preset.locationOption
+                        + " custom=" + meta.customText + " bg=" + bg.name);
 
                 Bitmap uprightSrc = null;
                 Bitmap uprightSdr = null;
@@ -338,6 +296,15 @@ public final class LeicaWatermark {
                 }
             }
         });
+    }
+
+    private static LeicaStyles.PhotoMeta withCustomText(LeicaStyles.PhotoMeta m, JSONObject json) {
+        if (m == null || json == null) return m;
+        String custom = LeicaStyles.resolveCustomText(json, m.customText);
+        if (custom.equals(m.customText)) return m;
+        return new LeicaStyles.PhotoMeta(
+                m.marketName, m.focalLengthMm, m.aperture, m.shutterSpeed, m.iso,
+                m.takenAtMs, m.latitude, m.longitude, m.address, m.cvLens, m.filterName, custom);
     }
 
     private static String styleIdFromGalleryInfo(Object info) {
@@ -455,7 +422,7 @@ public final class LeicaWatermark {
                         Size picSize = (Size) param.args[0];
                         if (picSize == null || picSize.getWidth() <= 0 || picSize.getHeight() <= 0) return;
 
-                        LeicaStyles.StylePreset preset = LeicaStyles.getPreset(id);
+                        LeicaStyles.StylePreset preset = LeicaStyles.resolveOptions(LeicaStyles.getPreset(id), json);
                         LeicaStyles.BgChoice bg = LeicaStyles.resolveBackgroundChoice(preset, json);
                         LeicaStyles.PhotoMeta dummy = LeicaStyles.buildMetaFromStrings(
                                 Build.MODEL, "23", "1.8", "1/250", "100", null,
@@ -478,10 +445,14 @@ public final class LeicaWatermark {
                 Size picSize = (Size) symbols.get("WatermarkYuv.mPictureSize", yuv);
                 if (picSize == null || picSize.getWidth() <= 0 || picSize.getHeight() <= 0) return;
 
-                LeicaStyles.StylePreset preset = LeicaStyles.getPreset(id);
+                LeicaStyles.StylePreset preset = LeicaStyles.resolveOptions(LeicaStyles.getPreset(id), json);
                 LeicaStyles.BgChoice bg = LeicaStyles.resolveBackgroundChoice(preset, json);
                 boolean hasselBadge = useHasselbladBadge();
-                LeicaStyles.PhotoMeta meta = extractCameraMeta(symbols, yuv);
+                LeicaStyles.PhotoMeta meta = withCustomText(extractCameraMeta(symbols, yuv), json);
+                Log.i(TAG, "camera create id=" + id + " layout=" + preset.defaultLayout
+                        + " scale=" + preset.fontScale + " E=" + preset.exifSwitch
+                        + " T=" + preset.timeSwitch + " loc=" + preset.locationOption
+                        + " custom=" + meta.customText + " bg=" + bg.name);
                 LeicaEngine.Metrics m = LeicaEngine.computeMetrics(
                         preset, picSize.getWidth(), picSize.getHeight(), meta,
                         assetDir, bg, hasselBadge, true);

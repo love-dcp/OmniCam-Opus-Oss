@@ -1,7 +1,9 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstddef>
+#include <memory>
 #include <string>
 #include "master_core.h"
 
@@ -87,16 +89,22 @@ void monoPanSetFrameLux(int lux);
 void monoPanSetVignette(bool on);
 // The 35 mm equivalent focal length of the zoom bar (soft_light.cpp), 0 until it reports.
 float softLightFocalMm();
+// The soft light of a master or GR capture (soft_light.cpp): before ProProc's first tile, scatters the frame's linear source in place.
+struct CaptureKernelArgs;
+void softLightCaptureProProc(void *engine, const CaptureKernelArgs &args, const size_t *offset);
 
 // Master colour (master_color.cpp).
 extern void *gAlgoInterfaceHandle;  // libAlgoInterface handle (its deps include libcamera_metadata)
 struct MasterColorCapture {
     int cct = 0;
     std::array<float, 9> ccm{};
+    std::array<float, 3> cameraGain{};   // the frame's AWB gains (R, G, B; G = 1) from its metadata, all 0 when missing
     std::string cameraId;    // physical camera of the frame
     std::string lens;        // its scene front stage profile
     int luxIndex = -1;
     bool luxBlend = false;
+    int64_t timestamp = 0;   // the frame's sensor timestamp, its identity between the nodes of a capture
+    double bv = NAN;         // the camera AEC's APEX BV of the frame (aecFrameBv), NaN when the metadata lacks it
     std::string look = "hncs";
     float toneWeight = 1;    // blend mode weights 0..1; 1 / 1 = replacement
     float colourWeight = 1;
@@ -117,5 +125,11 @@ bool masterColorCaptureInfo(void *frame, int cctFromParams, MasterColorCapture &
 // ProProc, which runs before the filter node, has of the frame). False if no such frame has been seen.
 bool masterColorSceneOfFrame(const float ccm[9], int &cct, std::string &lens);
 std::string masterColorCaptureDir(const MasterColorCapture &capture, int width, int height);
+// HDRTransform works on `frame` (AlgoProcessData) on this thread; null when it is done.
+void masterColorSetHdrFrame(void *frame);
+// The quick image's frame, for the worker thread its HDRTransform runs on; null when it is done.
+void masterColorSetQuickHdrFrame(void *frame);
+// The HDR tail of the look that frame's LMT was baked for, null if it has none (the stock result stays).
+std::shared_ptr<const mastercolor::HdrTail> masterColorHdrTail();
 void masterColorPreparePath(const char *path);
 const char *masterColorRemapPath(const char *path, char *buf, size_t n);

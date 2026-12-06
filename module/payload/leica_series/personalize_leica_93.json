@@ -25,7 +25,57 @@
         "borderX": 0,
         "borderY": 0
       },
-      "elements": []
+      "elements": [
+        {
+          "id": 1,
+          "visible": true,
+          "editable": true,
+          "content": {
+            "type": "text",
+            "textSource": 1
+          },
+          "paint": {
+            "textSize": 10.0,
+            "colors": [
+              "#FFFFFF"
+            ]
+          }
+        },
+        {
+          "id": 2,
+          "visible": true,
+          "editable": true,
+          "content": {
+            "type": "text",
+            "textSource": 3
+          },
+          "paint": {
+            "textSize": 10.0,
+            "colors": [
+              "#FFFFFF"
+            ]
+          }
+        },
+        {
+          "id": 3,
+          "visible": true,
+          "editable": true,
+          "content": {
+            "type": "text",
+            "textSource": 4
+          },
+          "paint": {
+            "textSize": 10.0,
+            "colors": [
+              "#FFFFFF"
+            ]
+          }
+        }
+      ],
+      "composite": {
+        "textSize": 1,
+        "position": 3
+      }
     }
   ]
 }

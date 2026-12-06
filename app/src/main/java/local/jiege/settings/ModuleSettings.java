@@ -61,13 +61,42 @@ public final class ModuleSettings {
     /** Master colour per-engine white point offset: temperature (-800..800 K) and cyan-magenta tint (-50..50). */
     public static final String MASTER_WB_TEMP = "master_wb_temp";
     public static final String MASTER_WB_TINT = "master_wb_tint";
-    /** Optical cos^4(theta) vignette mode in Master mode: 0 off, 1 on, 2 follow per-engine preference. */
+    /** Optical vignette mode in Master mode: 0 off, 1 on, 2 follow per-engine preference. */
     public static final String MASTER_FILM_VIGNETTE = "master_look_vignette";
     public static final int VIGNETTE_OFF = 0;
     public static final int VIGNETTE_ON = 1;
     public static final int VIGNETTE_FOLLOW_ENGINE = 2;
     /** Global luminance compensation for optical vignette in non-stock master colour engines (0..100 -> 0.0..1.0). */
     public static final String MASTER_VIGNETTE_LUMA_COMP = "master_vignette_luma_comp";
+
+    /**
+     * How the optical vignette is shaped. Physical: cos^3(theta) at the frame's own focal length (an aplanatic pupil). Flavour:
+     * the same law with a fixed virtual lens (MASTER_VIGNETTE_SHAPE) and a fixed strength (MASTER_VIGNETTE_STRENGTH), like the
+     * corrected vignette a camera leaves in its pictures, whatever lens is in use.
+     */
+    public static final String MASTER_VIGNETTE_STYLE = "master_vignette_style";
+    public static final int VIGNETTE_STYLE_PHYSICAL = 0;
+    public static final int VIGNETTE_STYLE_FLAVOUR = 1;
+    public static final String MASTER_VIGNETTE_STRENGTH = "master_vignette_strength";
+    public static final String MASTER_VIGNETTE_SHAPE = "master_vignette_shape";
+    /** Flavour strengths: the darkening at the full frame's corner in EV (light, medium, strong). */
+    private static final float[] VIGNETTE_STRENGTH_EV = {0.3f, 0.7f, 1.2f};
+    /** Flavour shapes: the virtual lens's full-frame focal length in mm (wide, normal, short tele). */
+    private static final float[] VIGNETTE_SHAPE_MM = {24f, 35f, 50f};
+    /** Half the diagonal of the full frame (36 x 24 mm), the corner the flavour strength is set at. */
+    private static final double FULL_FRAME_HALF_DIAGONAL_MM = 21.6333;
+
+    /**
+     * The vignette law (1 + tan^2 theta)^-k sent to the engines: {k, focal length in mm, 0 = the frame's own}. Physical: k = 1.5
+     * (cos^3). Flavour: the virtual lens's focal length and the k whose darkening at the full frame's corner is the strength.
+     */
+    public static float[] vignetteModel(int style, int strength, int shape) {
+        if (style != VIGNETTE_STYLE_FLAVOUR) return new float[] {1.5f, 0f};
+        float ev = VIGNETTE_STRENGTH_EV[Math.max(0, Math.min(VIGNETTE_STRENGTH_EV.length - 1, strength))];
+        float focal = VIGNETTE_SHAPE_MM[Math.max(0, Math.min(VIGNETTE_SHAPE_MM.length - 1, shape))];
+        double t2 = Math.pow(FULL_FRAME_HALF_DIAGONAL_MM / focal, 2);
+        return new float[] {(float) (ev / (Math.log(1 + t2) / Math.log(2))), focal};
+    }
 
     public static String vignetteKey(int styleIndex) {
         return MASTER_FILM_VIGNETTE + "_" + styleIndex;
@@ -78,7 +107,8 @@ public final class ModuleSettings {
     }
 
     public static boolean isVignetteKey(String key) {
-        return hasNumericSuffix(key, MASTER_FILM_VIGNETTE) || hasNumericSuffix(key, MASTER_VIGNETTE_LUMA_COMP);
+        return hasNumericSuffix(key, MASTER_FILM_VIGNETTE) || hasNumericSuffix(key, MASTER_VIGNETTE_LUMA_COMP)
+            || MASTER_VIGNETTE_STYLE.equals(key) || MASTER_VIGNETTE_STRENGTH.equals(key) || MASTER_VIGNETTE_SHAPE.equals(key);
     }
 
     private static boolean hasNumericSuffix(String key, String base) {
@@ -258,6 +288,7 @@ public final class ModuleSettings {
         if (MASTER_LOOK.equals(key)) return MasterStyles.DEFAULT.index;
         if (MASTER_LOOK_MODE.equals(key)) return MasterStyles.MODE_REPLACE;
         if (MASTER_BLEND_TONE.equals(key) || MASTER_BLEND_COLOUR.equals(key)) return 100;
+        if (MASTER_VIGNETTE_STRENGTH.equals(key) || MASTER_VIGNETTE_SHAPE.equals(key)) return 1;
         if (isVignetteKey(key)) return 0;
         if (MasterAlign.isExposureKey(key)) return 0;
         Integer style = MasterStyles.defaultOf(key);

@@ -268,24 +268,34 @@ inline Vec3 hueSat(int hd, int sd, const std::vector<float> &table, const Vec3 &
 
 // The colorimetric scene a with hueSat(a) = s: fixed point on the map's hue shift and scales (the least saturated a where the
 // map saturates). tools/mastercolor/bake_adobe_transfer.py is the reference.
+// Each round's point is held as the (h, s, v) that dcpRgbToHsv would read back from it: the map is a function of hue and
+// saturation, so the round needs one table lookup and no RGB round trip. The canonical form mirrors dcpRgbToHsv: hue 0 when the
+// chroma v * s is at most 1e-6, saturation 0 when v is at most 1e-6.
 inline Vec3 inverseHueSat(int hd, int sd, const std::vector<float> &table, const Vec3 &s) {
     const Vec3 target = {std::max(s[0], 0.0), std::max(s[1], 0.0), std::max(s[2], 0.0)};
     double goal[3];
     dcpRgbToHsv(target, goal);
-    Vec3 a = target;
+    double h = goal[0], sat = goal[1], v = goal[2];
     for (int round = 0; round < 16; ++round) {
-        double ha[3], hf[3];
-        dcpRgbToHsv(a, ha);
-        dcpRgbToHsv(hueSat(hd, sd, table, a), hf);
-        const double dh = glslMod(hf[0] - ha[0] + 3.0, 6.0) - 3.0;
-        double ms = ha[1] > 1e-4 ? hf[1] / std::max(ha[1], 1e-4) : 1.0;
+        const double lookup[3] = {h, sat, 0.0};
+        const Vec3 mod = dcpSampleDims(1, hd, sd, table, lookup);
+        // hueSat's output, as dcpRgbToHsv reads it back.
+        const double vf = std::max(v * mod[2], 0.0);
+        const double sfRaw = std::min(std::max(sat * mod[1], 0.0), 1.0);
+        const double sf = vf > 1e-6 ? sfRaw : 0.0;
+        const double hf = vf * sfRaw > 1e-6 ? glslMod(h + mod[0] * 6.0 / 360.0, 6.0) : 0.0;
+        const double dh = glslMod(hf - h + 3.0, 6.0) - 3.0;
+        double ms = sat > 1e-4 ? sf / std::max(sat, 1e-4) : 1.0;
         if (!(ms > 1e-3)) ms = 1.0;
-        double mv = ha[2] > 1e-6 ? hf[2] / std::max(ha[2], 1e-6) : 1.0;
+        double mv = v > 1e-6 ? vf / std::max(v, 1e-6) : 1.0;
         if (!(mv > 1e-3)) mv = 1.0;
-        const double next[3] = {goal[0] - dh, std::min(std::max(goal[1] / ms, 0.0), 1.0), goal[2] / mv};
-        a = dcpHsvToRgb(next);
+        const double nh = goal[0] - dh, ns = std::min(std::max(goal[1] / ms, 0.0), 1.0), nv = std::max(goal[2] / mv, 0.0);
+        v = nv;
+        sat = nv > 1e-6 ? ns : 0.0;
+        h = nv * ns > 1e-6 ? glslMod(nh, 6.0) : 0.0;
     }
-    return a;
+    const double hsv[3] = {h, sat, v};
+    return dcpHsvToRgb(hsv);
 }
 
 inline double srgbDecode(double e) { return e < 0.04045 ? e / 12.92 : std::pow((e + 0.055) / 1.055, 2.4); }

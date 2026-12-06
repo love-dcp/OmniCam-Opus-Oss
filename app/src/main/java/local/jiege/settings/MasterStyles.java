@@ -12,7 +12,7 @@ public final class MasterStyles {
     public static final MasterStyle[] ALL = {
         new StockStyle(), new BasicStyle(), new HncsStyle(), new LumixStyle(), new FilmStyle(), new CanonStyle(),
         new DarktableStyle(), new LeicaStyle(), new LeicaM240Style(), new LeicaM10rStyle(), new X100viStyle(),
-        new AdobeSigmaStyle(), new AdobeOmStyle(), new AdobeSonyStyle(), new AdobeNikonStyle(),
+        new AdobeSigmaStyle(), new AdobeOmStyle(), new AdobeSonyStyle(), new AdobeNikonStyle(), new LogStyle(),
     };
 
     /**

@@ -124,7 +124,8 @@ public final class ModelSpoof {
                 int off = param.args.length == 1 ? 0 : (Integer) param.args[1];
                 int len = param.args.length == 1 ? data.length : (Integer) param.args[2];
                 if (len < 64 || off < 0 || off + len > data.length) return;
-                boolean start = data[off] == (byte) 0xFF && data[off + 1] == (byte) 0xD8 && data[off + 2] == (byte) 0xFF;
+                // JPEG, and HEIF: the deferred full-size HEIC is encoded natively with the device's own Model.
+                boolean start = JpegModelPatcher.startsImage(data, off, len);
                 if (!start && !jpegStreams.containsKey(param.thisObject)) return;
                 if (!Settings.get(ModuleSettings.MODEL_SPOOF_WATERMARK) || !Settings.get(ModuleSettings.MODEL_SPOOF_EXIF)) return;
                 patching.set(Boolean.TRUE);
@@ -166,6 +167,47 @@ public final class ModelSpoof {
             }
         });
         Log.i(TAG, "JPEG write hooks installed");
+        hookFinalImage();
+    }
+
+    /**
+     * The deferred full-size photo replaces the quick one in native code (the HEIC is encoded by the APS
+     * straight into a file, with the Exif block it builds from the device's own name), and the camera
+     * then hands it to the media store (Storage.updateImage). The file is patched there, through its
+     * media store uri opened read-write: the camera owns the item.
+     */
+    private static void hookFinalImage() {
+        XposedBridge.hookMethod(Symbols.get().method("Storage.updateImage"), new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                if (param.hasThrowable() || param.args[0] == null) return;
+                if (!Settings.get(ModuleSettings.MODEL_SPOOF_WATERMARK) || !Settings.get(ModuleSettings.MODEL_SPOOF_EXIF)) return;
+                try {
+                    android.net.Uri uri = pictureUri(param.args[0]);
+                    if (uri == null) {
+                        Log.i(TAG, "final photo: no uri");
+                        return;
+                    }
+                    Context app = (Context) XposedHelpers.callStaticMethod(XposedHelpers.findClass("android.app.ActivityThread", null), "currentApplication");
+                    try (android.os.ParcelFileDescriptor file = app.getContentResolver().openFileDescriptor(uri, "rw")) {
+                        Log.i(TAG, "final photo: " + patchFile(file.getFileDescriptor()));
+                    }
+                } catch (Throwable error) {
+                    Log.e(TAG, "final photo patch failed", error);
+                }
+            }
+        });
+        Log.i(TAG, "final photo hook installed");
+    }
+
+    /** The media store uri of a CameraPicture (its only Uri field). */
+    private static android.net.Uri pictureUri(Object picture) throws IllegalAccessException {
+        for (java.lang.reflect.Field field : picture.getClass().getDeclaredFields()) {
+            if (field.getType() != android.net.Uri.class || java.lang.reflect.Modifier.isStatic(field.getModifiers())) continue;
+            field.setAccessible(true);
+            Object uri = field.get(picture);
+            if (uri != null) return (android.net.Uri) uri;
+        }
+        return null;
     }
 
     /**

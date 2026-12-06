@@ -41,6 +41,17 @@ public final class SoftLight {
     private static native void nativeSetLevels(boolean weak, boolean medium, boolean strong);
     private static native void nativeSetNoLocalContrast(boolean on);
     private static native void nativeSetMasterMode(boolean master);
+    /** A capture request: the soft light the preview shows now is the one ProProc scatters into this capture. */
+    private static native void nativeLatchCapture();
+    /** The camera's own soft light choice: off clears the replaced soft light of the preview and the captures. */
+    private static native void nativeSetStockOn(boolean on);
+
+    /** Whether the filter presenter's soft light index is a soft light (not FilterUtil.sSoftLightNoneIndex). */
+    private static boolean stockOn(Symbols symbols, Object presenter) throws Throwable {
+        Object index = symbols.method("FilterPresenter.softLightIndex").invoke(presenter);
+        Class<?> util = XposedHelpers.findClass("com.oplus.camera.filter.FilterUtil", presenter.getClass().getClassLoader());
+        return !(index instanceof Integer) || (Integer) index != XposedHelpers.getStaticIntField(util, "sSoftLightNoneIndex");
+    }
     private static native void nativeSetHncsGrain(boolean masterMode, boolean enabled, int type, int amount, int size, int roughness, int color);
     private static native void nativeSetX100viGrain(boolean masterMode, boolean enabled, int strength, int size, boolean isAcros);
 
@@ -154,6 +165,8 @@ public final class SoftLight {
                     Object mode = symbols.get("FeaturePresenter.modeName", param.thisObject);
                     nativeSetMasterMode(FilterScope.MASTER_MODE.equals(mode) || GR_MODE.equals(mode));
                     syncHncsGrain(FilterScope.MASTER_MODE.equals(mode));
+                    nativeSetStockOn(stockOn(symbols, param.thisObject));
+                    if (stage.endsWith("captureRequest")) nativeLatchCapture();
                 }
             }));
         }

@@ -8,8 +8,12 @@
 #include <memory>
 #include <mutex>
 
+#include "leica_frame.h"
+#include "leica_wb.h"
+#include "master_core.h"
 #include "master_engine.h"
 #include "master_style.h"
+#include "native_hooks.h"
 
 namespace mastercolor {
 namespace {
@@ -18,6 +22,11 @@ using namespace detail;
 
 constexpr double kHdrMaxGain = 10000.0 / 203.0;
 constexpr double kGammaHass = 563.0 / 256.0;
+// Phocus CColorCorrect (0x180a0c7b0 / 0x180a0d9b0): near-neutral & shadow desaturation on HasselbladRGB [0, kHdrMaxGain].
+constexpr double kCcGrayLow = 0.005;
+constexpr double kCcGrayHigh = 0.07;
+constexpr double kCcDarkDrop = 0.123;
+constexpr double kCcDarkLumaLimit = 15500.0 / 65535.0;
 constexpr uint32_t kFlagCompandingGamma = 1u << 0;
 constexpr uint32_t kFlagIsReproduction = 1u << 1;
 constexpr uint32_t kFlagHighlightStrength = 1u << 2;
@@ -191,9 +200,107 @@ Vec3 applyHighlightStrength(const Vec3 &rgbHdrNorm) {
     return hsl2Rgb({hi[0], std::clamp(a * satB + b, 0.0, 1.0), (1.0 - sb) * hi[2] + sb * ho[2]});
 }
 
+// Phocus 4.1.1 Robertson 31-row table (PhocusApi64.dll @ 0x180c05000): {mired, u, v, isotherm slope}.
+constexpr double kPhocusRob[31][4] = {
+    {0.0, 0.18006, 0.26352, -0.24341},   {10.0, 0.18066, 0.26589, -0.25479},  {20.0, 0.18133, 0.26846, -0.26876},
+    {30.0, 0.18208, 0.27119, -0.28539},  {40.0, 0.18293, 0.27407, -0.30470},  {50.0, 0.18388, 0.27709, -0.32675},
+    {60.0, 0.18494, 0.28021, -0.35156},  {70.0, 0.18611, 0.28342, -0.37915},  {80.0, 0.18740, 0.28668, -0.40955},
+    {90.0, 0.18880, 0.28997, -0.44278},  {100.0, 0.19032, 0.29326, -0.47888}, {125.0, 0.19462, 0.30141, -0.58204},
+    {150.0, 0.19962, 0.30921, -0.70471}, {175.0, 0.20525, 0.31647, -0.84901}, {200.0, 0.21142, 0.32312, -1.01820},
+    {225.0, 0.21807, 0.32909, -1.21680}, {250.0, 0.22511, 0.33439, -1.45120}, {275.0, 0.23247, 0.33904, -1.72980},
+    {300.0, 0.24010, 0.34308, -2.06370}, {325.0, 0.24702, 0.34655, -2.46810}, {350.0, 0.25591, 0.34951, -2.96410},
+    {375.0, 0.26400, 0.35200, -3.58140}, {400.0, 0.27218, 0.35407, -4.36330}, {425.0, 0.28039, 0.35577, -5.37620},
+    {450.0, 0.28863, 0.35714, -6.72620}, {475.0, 0.29685, 0.35823, -8.59550}, {500.0, 0.30505, 0.35907, -11.3240},
+    {525.0, 0.31320, 0.35968, -15.6280}, {550.0, 0.32129, 0.36011, -23.3250}, {575.0, 0.32931, 0.36038, -40.7700},
+    {600.0, 0.33724, 0.36051, -116.450},
+};
+
+void xyzToTempTintRobertson(const leicawb::Vec3 &xyz, double &temp, double &tint) {
+    const double den = xyz[0] + 15.0 * xyz[1] + 3.0 * xyz[2];
+    const double u = 4.0 * xyz[0] / den;
+    const double v = 6.0 * xyz[1] / den;
+    double ds[31]{};
+    for (int i = 0; i < 31; ++i) {
+        const double sl = kPhocusRob[i][3];
+        ds[i] = (-(u - kPhocusRob[i][1]) * sl + (v - kPhocusRob[i][2])) / std::hypot(1.0, sl);
+    }
+    for (int i = 0; i < 30; ++i) {
+        if (ds[i] * ds[i + 1] <= 0.0) {
+            const double f = std::abs(ds[i]) / (std::abs(ds[i]) + std::abs(ds[i + 1]) + 1e-18);
+            const double mired = kPhocusRob[i][0] * (1.0 - f) + kPhocusRob[i + 1][0] * f;
+            temp = mired > 1e-9 ? 1e6 / mired : 50000.0;
+            const double n0 = std::hypot(1.0, kPhocusRob[i][3]);
+            const double n1 = std::hypot(1.0, kPhocusRob[i + 1][3]);
+            double vx = (1.0 / n0) * (1.0 - f) + (1.0 / n1) * f;
+            double vy = (kPhocusRob[i][3] / n0) * (1.0 - f) + (kPhocusRob[i + 1][3] / n1) * f;
+            const double vn = std::hypot(vx, vy);
+            vx /= vn;
+            vy /= vn;
+            const double u0 = kPhocusRob[i][1] * (1.0 - f) + kPhocusRob[i + 1][1] * f;
+            const double v0 = kPhocusRob[i][2] * (1.0 - f) + kPhocusRob[i + 1][2] * f;
+            tint = (u - u0) * vx + (v - v0) * vy;
+            return;
+        }
+    }
+    temp = 5500.0;
+    tint = 0.0;
+}
+
+leicawb::Vec3 tempTintToXyzRobertson(double temp, double tint) {
+    const double mired = std::clamp(1e6 / std::max(temp, 1667.0), 0.0, 600.0);
+    int idx = 0;
+    for (int i = 0; i < 30; ++i) {
+        if (mired >= kPhocusRob[i][0]) idx = i;
+    }
+    const double m0 = kPhocusRob[idx][0], u0 = kPhocusRob[idx][1], v0 = kPhocusRob[idx][2], s0 = kPhocusRob[idx][3];
+    const double m1 = kPhocusRob[idx + 1][0], u1 = kPhocusRob[idx + 1][1], v1 = kPhocusRob[idx + 1][2], s1 = kPhocusRob[idx + 1][3];
+    const double w0 = (m1 - mired) / (m1 - m0);
+    const double w1 = 1.0 - w0;
+    const double n0 = std::hypot(s0, 1.0), n1 = std::hypot(s1, 1.0);
+    const double nu = w0 * (1.0 / n0) + w1 * (1.0 / n1);
+    const double nv = w0 * (s0 / n0) + w1 * (s1 / n1);
+    const double nn = std::hypot(nu, nv);
+    const double u = w0 * u0 + w1 * u1 + tint * (nu / nn);
+    const double v = w0 * v0 + w1 * v1 + tint * (nv / nn);
+    const double den = u - 4.0 * v + 2.0;
+    const double x = 1.5 * u / den;
+    const double y = v / den;
+    return {x / y, 1.0, (1.0 - x - y) / y};
+}
+
+void phocusGainToTempTint(const Mat3 &camToXyz, const leicawb::Vec3 &gain, double &temp, double &tint) {
+    const double minG = std::min({gain[0], gain[1], gain[2]});
+    const leicawb::Vec3 n = {minG / gain[0], minG / gain[1], minG / gain[2]};
+    const leicawb::Vec3 xyz = {
+        camToXyz[0] * n[0] + camToXyz[1] * n[1] + camToXyz[2] * n[2],
+        camToXyz[3] * n[0] + camToXyz[4] * n[1] + camToXyz[5] * n[2],
+        camToXyz[6] * n[0] + camToXyz[7] * n[1] + camToXyz[8] * n[2],
+    };
+    xyzToTempTintRobertson(xyz, temp, tint);
+}
+
+leicawb::Profile x2dAdobeProfile(const EngineData &d) {
+    leicawb::Profile p;
+    for (int i = 0; i < 9; ++i) {
+        p.cm1[i] = d.x2dCm1[i];
+        p.cm2[i] = d.x2dCm2[i];
+        p.fm1[i] = d.x2dFm1[i];
+        p.fm2[i] = d.x2dFm2[i];
+    }
+    p.t1 = d.x2dT1;
+    p.t2 = d.x2dT2;
+    p.hasFm = true;
+    p.hd = d.x2dHue;
+    p.sd = d.x2dSat;
+    p.hs1 = d.x2dHs1;
+    p.hs2 = d.x2dHs2;
+    p.hsmSrgb = false;
+    return p;
+}
+
 struct Plan {
     const EngineData *d = nullptr;
-    Mat3 p3ToHass{}, hassToP3{}, rgbToYcc{}, yccToRgb{};
+    Mat3 camToHass{}, hassToP3{}, rgbToYcc{}, yccToRgb{};
     std::vector<float> table;
     const std::vector<float> *hdrFilm = nullptr;
     const std::vector<float> *gradation = nullptr;
@@ -201,9 +308,11 @@ struct Plan {
     double satScale = 1.0, contrast = 0.0, gamma = 1.0;
 };
 
-void renderPlan(const Plan &p, const Vec3 &scene, bool hdrFull, float out[3]) {
+void renderPlan(const Plan &p, const Vec3 &x2dWbScaled, bool hdrFull, float out[3]) {
     const EngineData &d = *p.d;
-    Vec3 hass = xform(p.p3ToHass, scene);
+    Vec3 hass = xform(p.camToHass, x2dWbScaled);
+    // Phocus feeds CColorCorrect 16-bit unsigned HasselbladRGB [0..65535] -> [0..kHdrMaxGain].
+    for (double &c : hass) c = std::clamp(c, 0.0, kHdrMaxGain);
     Vec3 ycc = xform(p.rgbToYcc, hass);
     if (ycc[0] > 1e-6) {
         double px = std::clamp(d.divFactor * ycc[1] / ycc[0] - d.cbStart, 0.0, double(d.gw - 1));
@@ -219,12 +328,22 @@ void renderPlan(const Plan &p, const Vec3 &scene, bool hdrFull, float out[3]) {
             double r1 = at(y0 + 1, x0, c) * (1.0 - fx) + at(y0 + 1, x0 + 1, c) * fx;
             mapped[c] = r0 * (1.0 - fy) + r1 * fy;
         }
-        hass = xform(p.yccToRgb, {ycc[0], mapped[0] * ycc[0] / d.divFactor, mapped[1] * ycc[0] / d.divFactor});
+        double mean = (hass[0] + hass[1] + hass[2]) / 3.0;
+        double sat = mean > 1e-12
+            ? std::max({std::abs(hass[0] - mean), std::abs(hass[1] - mean), std::abs(hass[2] - mean)}) / mean
+            : 0.0;
+        double grayW = sat < kCcGrayHigh ? (sat - kCcGrayLow) / (kCcGrayHigh - kCcGrayLow) : 1.0;
+        double tDark = std::max(1.0 - ycc[0] / kCcDarkLumaLimit, 0.0);
+        double darkW = 1.0 - kCcDarkDrop * tDark * tDark;
+        double w = std::max(0.0, std::min(grayW, darkW));
+        double chromaScale = ycc[0] * w / d.divFactor;
+        hass = xform(p.yccToRgb, {ycc[0], mapped[0] * chromaScale, mapped[1] * chromaScale});
+        for (double &c : hass) c = std::clamp(c, 0.0, kHdrMaxGain);
     }
     const double limit = hdrRgbLimit();
     Vec3 perc{};
     for (int c = 0; c < 3; ++c) {
-        double hdrNorm = eval1d(*p.hdrFilm, std::max(hass[c], 0.0) / kHdrMaxGain);
+        double hdrNorm = eval1d(*p.hdrFilm, hass[c] / kHdrMaxGain);
         perc[c] = std::clamp(fwdLStar(hdrNorm * kHdrMaxGain) / limit, 0.0, 1.0);
     }
     if (p.gradation || p.gamma != 1.0 || p.contrast != 0.0) {
@@ -272,12 +391,16 @@ void renderPlan(const Plan &p, const Vec3 &scene, bool hdrFull, float out[3]) {
     for (int c = 0; c < 3; ++c) out[c] = float(disp[c]);
 }
 
-void makePlan(const EngineData &d, double cct, Plan &p) {
+void makePlan(const EngineData &d, double cctPhocus, Plan &p) {
     p.d = &d;
-    double ttab = std::floor(std::min(std::max(cct, 2000.0), double(d.tableMax)));
+    double ttab = std::floor(std::min(std::max(cctPhocus, 2000.0), double(d.tableMax)));
     std::vector<double> t = interpolate(d.tables, ttab);
+    double tmat = std::clamp(cctPhocus, 2000.0, double(d.matrixMax));
+    std::vector<double> mVec = interpolate(d.matrices, tmat);
+    Mat3 matPhocus{};
+    for (int i = 0; i < 9; ++i) matPhocus[i] = mVec[i];
     Mat3 hassToXyzD50 = inv(kXyzD50ToHass);
-    p.p3ToHass = mul(kXyzD50ToHass, mul(cat(kD65, kD50), kP3ToXyz));
+    p.camToHass = mul(kXyzD50ToHass, matPhocus);
     p.hassToP3 = mul(mul(inv(kP3ToXyz), cat(kD50, kD65)), hassToXyzD50);
     p.rgbToYcc = kRgbToYcc;
     p.yccToRgb = inv(kRgbToYcc);
@@ -302,26 +425,43 @@ struct HncsLook : Look {
 class HncsRenderer : public Renderer {
 public:
     std::shared_ptr<const HncsLook> look;
+    std::unique_ptr<leicawb::Bridge> bridge;
     Plan plan;
-    Mat3 ppToP3Scene{};
-    double scale = 1.0;
+    double sensorScale = 1.0;
+    leicawb::Vec3 x2dScale{};
 
-    void render(const Vec3 &pp, float out[3]) const override {
-        Vec3 scene = xform(ppToP3Scene, pp);
-        renderPlan(plan, {scene[0] * scale, scene[1] * scale, scene[2] * scale}, false, out);
+    void render(const Vec3 &sensor, float out[3]) const override {
+        const leicawb::Vec3 x2dRaw = (*bridge)({sensor[0] * sensorScale, sensor[1] * sensorScale, sensor[2] * sensorScale});
+        renderPlan(plan, {x2dRaw[0] * x2dScale[0], x2dRaw[1] * x2dScale[1], x2dRaw[2] * x2dScale[2]}, false, out);
     }
 
-    // The direct HLG rendition (scene light / kHncsHdrPeak, no downstream compensation) was
-    // tuned for the X9U master chain, whose HDRTransform lifts it to the target. The X10
-    // chain this module's device runs does not: captures came out ~1.4 EV dark with crushed
-    // shadows (2026-12-02, five-look same-scene test -- only hncs was dark, every style on
-    // the shared invertOutput path was right). The preview bake never takes this branch and
-    // matches what the user sees, so capture renders display-linear and lets invertOutput
-    // compensate, exactly like the other styles.
-    bool renderHdr(const Vec3 &pp, float out[3]) const override {
-        (void)pp;
-        (void)out;
-        return false;
+    // The direct HLG rendition (scene light / kHncsHdrPeak, no downstream compensation) was tuned
+    // for the X9U master chain, whose HDRTransform lifts it to the target. The X10 chain the Find X8
+    // Ultra runs has no such lift: captures came out ~1.4 EV dark with crushed shadows (2026-12-02,
+    // five-look same-scene test -- only hncs was dark, every style on the shared invertOutput path
+    // was right). The preview bake never takes this branch and matches what the user sees, so on the
+    // X8 Ultra the capture renders display-linear and lets invertOutput compensate instead.
+    bool renderHdr(const Vec3 &sensor, float out[3]) const override {
+        if (deviceIsPkj110()) {
+            (void)sensor;
+            (void)out;
+            return false;
+        }
+        const leicawb::Vec3 x2dRaw = (*bridge)({sensor[0] * sensorScale, sensor[1] * sensorScale, sensor[2] * sensorScale});
+        renderPlan(plan, {x2dRaw[0] * x2dScale[0], x2dRaw[1] * x2dScale[1], x2dRaw[2] * x2dScale[2]}, true, out);
+        return true;
+    }
+};
+
+// The SDR base of the HNCS master: a luminance shoulder, hue and chroma held inside P3.
+class HncsTail : public HdrTail {
+public:
+    double peak() const override { return kHncsHdrPeak; }
+    void split(const Vec3 &master, Vec3 &sdr, Vec3 &hdr) const override {
+        hdr = master;
+        const double y = hdr[0] * kP3Luma[0] + hdr[1] * kP3Luma[1] + hdr[2] * kP3Luma[2];
+        const double scale = y > 0.0 ? shoulderC1(y, 0.35) / y : 0.0;
+        sdr = pullToP3Gamut({hdr[0] * scale, hdr[1] * scale, hdr[2] * scale}, 1.0);
     }
 };
 
@@ -330,6 +470,12 @@ public:
     const char *id() const override { return "hncs"; }
     bool ownsId(const std::string &look) const override { return look == "hncs"; }
     bool ownsKind(uint32_t kind) const override { return kind == 9; }
+    bool sensorInput() const override { return true; }
+
+    std::shared_ptr<const HdrTail> hdrTail(const std::shared_ptr<const Look> &, const Key &) const override {
+        static const auto tail = std::make_shared<const HncsTail>();
+        return tail;
+    }
 
     std::shared_ptr<const Look> parse(uint32_t, const std::vector<uint8_t> &blob, size_t &at) const override {
         const EngineData &engine = engineData();
@@ -355,26 +501,51 @@ public:
 
     std::unique_ptr<Renderer> prepare(const std::shared_ptr<const Look> &file, const Key &key, const Vec3 &greyScene) const override {
         const EngineData &d = engineData();
-        auto renderer = std::make_unique<HncsRenderer>();
-        renderer->ppToP3Scene = mul(mul(inv(kP3ToXyz), cat(kD50, kD65)), kProPhotoToXyz);
-        Vec3 grey = xform(renderer->ppToP3Scene, greyScene);
-        double greyY = grey[0] * kP3Luma[0] + grey[1] * kP3Luma[1] + grey[2] * kP3Luma[2];
+        leicawb::Vec3 neutral{};
+        if (!leicaFrameNeutral(key, neutral)) return nullptr;
+        leicawb::Profile src;
+        if (!sceneLensProfile(key.lens, src)) return nullptr;
+        const double greyY = greyScene[0] * kProPhotoToXyz[3] + greyScene[1] * kProPhotoToXyz[4] + greyScene[2] * kProPhotoToXyz[5];
         if (!(greyY > 0.0)) return nullptr;
-        double k = file ? double(std::static_pointer_cast<const HncsLook>(file)->k) : double(d.k);
-        renderer->scale = d.greyScene / greyY * k * std::exp2(double(style::exposure(key)));
-        makePlan(d, key.cct, renderer->plan);
+
+        const leicawb::Profile x2d = x2dAdobeProfile(d);
+        const leicawb::Vec3 whiteScene = src.whiteOfNeutral(neutral);
+        const double wbTemp = style::param(key, "wb_temp", 0.0f, -800.0f, 800.0f);
+        const double wbTint = style::param(key, "wb_tint", 0.0f, -50.0f, 50.0f);
+        leicawb::Vec3 wTarget = whiteScene;
+        if (wbTemp != 0.0 || wbTint != 0.0) {
+            double tScene = 5500.0, tintScene = 0.0;
+            xyzToTempTintRobertson(whiteScene, tScene, tintScene);
+            const double tTarget = std::clamp(tScene + wbTemp, 1667.0, 20000.0);
+            const double tintTarget = tintScene - wbTint * 0.0002;
+            wTarget = tempTintToXyzRobertson(tTarget, tintTarget);
+        }
+        const leicawb::Vec3 nTarget = x2d.neutralOfWhite(wTarget);
+        if (!(nTarget[0] > 0.0 && nTarget[1] > 0.0 && nTarget[2] > 0.0)) return nullptr;
+        const leicawb::Vec3 gainX2d = {1.0 / nTarget[0], 1.0 / nTarget[1], 1.0 / nTarget[2]};
+        double cctPhocus = 5500.0, tintPhocus = 0.0;
+        phocusGainToTempTint(d.phocusCamToXyz, gainX2d, cctPhocus, tintPhocus);
+
+        auto renderer = std::make_unique<HncsRenderer>();
+        makePlan(d, cctPhocus, renderer->plan);
+        double k = double(d.k);
         if (file) {
             renderer->look = std::static_pointer_cast<const HncsLook>(file);
             const HncsLook &lk = *renderer->look;
+            k = double(lk.k);
             renderer->plan.hdrFilm = &lk.hdrFilm;
             renderer->plan.gradation = (lk.flags & kFlagHasGradation) != 0 ? &lk.gradation : nullptr;
             renderer->plan.applyHs = false;
             renderer->plan.satScale = double(lk.satScale);
             renderer->plan.contrast = double(lk.contrast);
             renderer->plan.gamma = double(lk.gamma);
-            auto table = interpolate(lk.tables, std::floor(std::clamp(double(key.cct), 2000.0, double(d.tableMax))));
+            auto table = interpolate(lk.tables, std::floor(std::clamp(cctPhocus, 2000.0, double(d.tableMax))));
             renderer->plan.table.assign(table.begin(), table.end());
         }
+        renderer->sensorScale = 0.18 / greyY;
+        const double hncsScale = double(d.greyScene) / 0.18 * k * std::exp2(double(style::exposure(key)));
+        renderer->x2dScale = {gainX2d[0] * hncsScale, gainX2d[1] * hncsScale, gainX2d[2] * hncsScale};
+        renderer->bridge = std::make_unique<leicawb::Bridge>(src, x2d, whiteScene, 1.0, true, leicaHsmRounds(key.path));
         return renderer;
     }
 };

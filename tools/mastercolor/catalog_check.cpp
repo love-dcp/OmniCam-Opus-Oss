@@ -78,6 +78,6 @@ int main(int argc, char **argv) {
         key.params.clear();
         if (defaults != key.name() || !mastercolor::bake(key, f, 8) || d != f) return 1;
     }
-    std::printf("PASS %d looks, MCOLKEY9, style settings and rendering\n", count);
+    std::printf("PASS %d looks, MCOLKEYA, style settings and rendering\n", count);
     return 0;
 }

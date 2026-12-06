@@ -61,6 +61,7 @@ internal enum class SubPage(val title: String) {
     LOOK_FILM("胶片模拟"),
     LOOK_ADOBE("Adobe 色彩"),
     LOOK_TONEMAP("色调映射"),
+    LOOK_LOG("LOG"),
     SOFT_LIGHT("光学柔光模拟"),
     OPTICAL_VIGNETTE("光学暗角模拟"),
     KEY_MODE("启动模式"),
@@ -274,6 +275,7 @@ private fun SettingsRoot(
                                     LookCategory.FILM -> SubPage.LOOK_FILM
                                     LookCategory.ADOBE -> SubPage.LOOK_ADOBE
                                     LookCategory.TONEMAP -> SubPage.LOOK_TONEMAP
+                                    LookCategory.LOG -> SubPage.LOOK_LOG
                                 },
                             )
                         },
@@ -330,6 +332,7 @@ private fun SecondaryRoot(
         listState.canScrollForward || listState.canScrollBackward
     }
     val presetActions = remember { PresetScreenActions() }
+    val logActions = remember { LogLookActions() }
     val context = LocalContext.current
     var cameraBrand by rememberSaveable { mutableIntStateOf(initialCameraBrand(context, store)) }
     // 有配方的引擎页（胶片、X100VI）才有底栏; 各引擎的配方与页签互不相干。
@@ -378,6 +381,14 @@ private fun SecondaryRoot(
                         CouiTopIconAction(
                             onClick = { presetActions.addTrigger++ },
                             contentDescription = "新增预设",
+                        ) {
+                            UiIcon(imageVector = CouiIcons.Filled.Add, modifier = Modifier.size(20.dp))
+                        }
+                    }
+                    if (subPage == SubPage.LOOK_LOG) {
+                        CouiTopIconAction(
+                            onClick = { logActions.importTrigger++ },
+                            contentDescription = "导入 LUT",
                         ) {
                             UiIcon(imageVector = CouiIcons.Filled.Add, modifier = Modifier.size(20.dp))
                         }
@@ -455,6 +466,14 @@ private fun SecondaryRoot(
                     overscrollEffect = overscroll,
                     listState = listState,
                     store = store,
+                )
+                SubPage.LOOK_LOG -> LogLookScreen(
+                    contentPadding = contentPadding,
+                    nestedScroll = NoOpNestedScroll,
+                    overscrollEffect = overscroll,
+                    listState = listState,
+                    store = store,
+                    actions = logActions,
                 )
                 SubPage.SOFT_LIGHT -> SoftLightScreen(
                     contentPadding = contentPadding,

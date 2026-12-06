@@ -2,7 +2,7 @@
 
 Find X9 Ultra（PMA110）的 KernelSU 模块与设置应用：理光 GR、POP、X10 滤镜与调色盘、大师色彩、自然模式、哈苏超清、移轴模式、柔光（弱 = HDF、中 = 1/4 黑柔、强 = 白柔）、XPAN 显影实况、XPan 取景净化、AI 灵感构图（云端建议）、专业视频 OpenGate（0.6x / 1x / 3x 全幅读出，SDR / HDR / O-Log2）。LSPosed 钩子加原生库在相机进程里工作，模块文件通过 KSU 绑定覆盖 `/odm` 配置。
 
-同一套模块与 APK 也支持 **Find X8 Ultra（PKJ110）**：开机识别设备，X8U 用 Muse 移植的那套配置与原生补丁，X9 Ultra 专属的功能在那台机器上不加载。功能对照、payload 来源与上机验证清单见 [X8U.md](docs/X8U.md)。当前版本 **Opus 3.1.1（versionCode 527）**。
+同一套模块与 APK 也支持 **Find X8 Ultra（PKJ110）**：开机识别设备，X8U 用 Muse 移植的那套配置与原生补丁，X9 Ultra 专属的功能在那台机器上不加载。功能对照、payload 来源与上机验证清单见 [X8U.md](docs/X8U.md)。当前版本 **Opus 3.4.0（versionCode 629）**，由上游 3.3.0 / 3.4.0 与本地 3.2.02 合并而来。。
 
 ## 目录
 

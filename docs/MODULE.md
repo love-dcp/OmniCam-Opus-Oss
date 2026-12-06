@@ -77,7 +77,7 @@ POP 的流光胶片（美摄 LightFlow）在成片着色器里按横向画布摆
 
 ## 移轴模式
 
-相机里完整的移轴模式出厂关闭，缺的是配置，四层各需一处。**注意 `libCaptureBokeh.so` 只有部分机型带**：X8U（PKJ110）的 `/odm/lib64` 里没有它，`libAlgoInterface.so` 的 `tiltSiftLoadLib` dlopen 失败后 `gTiltShiftLib` 恒为 NULL，原厂一拍移轴照就崩在 `tiltShiftProcess+884`；成片模糊改由 Java 后处理补上（见本节末），拿来举例的机型（带该库）不需要那一步：
+相机里完整的移轴模式出厂关闭，引擎算法 `aps_algo_tilt_shift`、GL 预览库和 `libCaptureBokeh.so` 的 `TiltShiftBokeh` 都在，缺的是配置，四层各需一处：
 
 1. 特性标志 `com.oplus.feature.tilt.shift.photo.support`：HAL 侧写在 `payload/oplus_camera_config`（任何进程启动即可见），应用侧由 `service.sh` 写进相机 `override_config_data.xml`。
 2. 模式列表数据库 `mode_data.db`：按特性标志建库，`service.sh` 开机检查库里有没有 `tiltShift` 行，没有就删库一次（`$MODDIR/tilt_db_reset` 标记保证一次）。不能靠抬高 `com.oplus.camera.mode.data.db.version`：HAL 里它是 Byte（最大 127），且重启后系统会在覆盖配置加载前先起相机进程，对 203 的库做“降级”重建。所以版本保持 102。
@@ -89,7 +89,6 @@ POP 的流光胶片（美摄 LightFlow）在成片着色器里按横向画布摆
 移轴成片是 SDR，走普通 MFNR（自带移轴的机型也是这样：移轴被排出 TurboHDR 与 HybridRaw，落到 ISP 渲染的 NV12 单帧链）。`tiltShiftProcess` 只接受 `NV21` 和 `YUV_420_888`，所以 `tiltShift` 不在 `capture.hdr.cap.mode.value` 名单里。HybridRaw 在 SDR 下交出的是面向 HDR 的 10-bit P010，而 SDR 路径没有 `hdr_transform` 把它转回 SDR，成片会偏亮；MFNR 没有这个中间量。
 
 - 决策：入口 `PREREQUISITES_TILT_SHIFT_MFNR` 紧跟 `PREREQUISITES_PRIVACY_NOLINT`，条件为 `REAR_NORMAL` 且 `paramsHolder->tiltshift_open` 非 0，子链 `ALGO_MFNR`（NV12，算法清单空）。`SINGLE_ALGO_BASIC_TONE` 的移轴分支已去掉，移轴成片不过 BasicTone。四份决策配置（`payload`、`unlock25mp`、`face200m`、`face200m/unlock25mp`）都有，由 `tools/patch_tilt_mfnr.py` 写入。
-- **成片模糊（X8U）**：`hook/tilt/TiltShiftSave` 监听保存队列（`in.k.a`）里 `o == "tiltShift"` 的成片，等文件按 `JpegFile.complete()` 自证完整后，用 `hook/tilt/TiltShiftBlur` 在照片上画清晰带（半分辨率四趟盒滤波 + 全分辨率双线性混合，元数据与尾部帧由 `hook/common/JpegFile` 搬回），写回后再看住 2 分钟，防止相机随后覆盖成全尺寸原图。取景参数（中心/半径）由 `hook/tilt/TiltShiftGeometry` 从 `TexturePreviewRequest` 读；`setprop persist.omnicam.tiltshift.blur 0` 可关，`persist.omnicam.tiltshift.geo "cx,cy,half,feather,angle,strength"` 可临时覆盖几何。原厂那一半（`libAlgoInterface` 的 `tiltShiftProcess` → `libCaptureBokeh.so`）仍然保留：`tools/algo/tilt_x8u.S` 的跳板先调 `tiltShiftRegister`，库缺失时返回 -1，正是它把崩溃变成了"节点执行、没有模糊"。
 - 用例：这台机器的相机配置对 8 位拍照选 `sat_photo_none_yuv_case`（`PhotoMode.getSurfaceUseCase`：设备配置 `KEY_QCOM_NONE_YUV_CASE_SUPPORT` 开且未开 10 位拍照时），它没有 `capture_yuv` 流，MFNR 的 NV12 请求在 HAL 里没有链接，`OemLayer::NodeBase::ForwardDeterminConfigInfo` 中止，`vendor.qti.camera.provider-service` 崩溃。`hook/tilt/TiltShiftCapture` 钩 `PhotoMode.getSurfaceUseCase`，只对 `TiltShiftPhotoMode` 把 `sat_photo_none_yuv_case` 与 `sat_photo_none_yuv_full_size_case` 换成 `sat_photo_case` 与 `sat_photo_full_size_case`（带 `capture_yuv`，与自带移轴的机型一致）。方法由 `PhotoMode` 声明，所以钩 `PhotoMode` 并按实例类型过滤。
 - 决策文件的读取：开着「放宽 25MP」或「哈苏超清 200MP 解除人脸门禁」时，相机读的是 `files/jiege` 下的副本（`face200m.cpp` 重定向），不是 `/odm` 那份。
 
@@ -321,7 +320,7 @@ GR 预览封顶 30 fps，POP 60 fps，是模式本身的取景管线差异，不
 
 - 开关：设置页“拍摄 → 取景 → EV 快捷滑条”（`ModuleSettings.QUICK_EV_RULER`，默认开）；关闭后相机打开时不创建这把尺，改设置会重启相机。
 - 显示条件：模式为大师（`professional`）或理光（`gr`），入口按钮完全显示（自身与各级父级透明度乘积大于 0.99），`ExpandedFilterMenu.expanded()` 为假。每帧在 `onPreDraw` 里判断，面板一开始展开的那一帧尺就隐藏，没有过渡。
-- 位置：机身自然坐标里，入口按钮正上方居中，不随屏幕旋转改变物理位置，旋转时整把尺随屏幕转，只有数值与“EV”两处文字反向转回正读。原厂在横屏下把入口按钮自身旋转了，`getLocationInWindow` 只带动左上角，所以按钮中心沿各级父级的矩阵逐级换算（`QuickRuler.centerOf`）。理光模式隐藏右入口按钮，位置由左入口按钮推算：左按钮外缘与右按钮外缘左右镜像，右按钮中心 x = 自然宽 − 左按钮左缘 − 按钮边长/2，与大师模式一致。**AI 灵感构图入口（`ai_composition_switch_button`）显示时，它正占着滤镜入口上方那一格，尺改以它为锚整体上移**，右栏自上而下读作 EV 尺 / 构图入口 / 滤镜入口；这个入口随模式增删，尺按帧读它的位置，参考视图被销毁就每 500 ms 重新找一次，找不到就退回原来的滤镜入口锚点。
+- 位置：机身自然坐标里，入口按钮正上方居中，不随屏幕旋转改变物理位置，旋转时整把尺随屏幕转，只有数值与“EV”两处文字反向转回正读。原厂在横屏下把入口按钮自身旋转了，`getLocationInWindow` 只带动左上角，所以按钮中心沿各级父级的矩阵逐级换算（`QuickRuler.centerOf`）。理光模式隐藏右入口按钮，位置由左入口按钮推算：左按钮外缘与右按钮外缘左右镜像，右按钮中心 x = 自然宽 − 左按钮左缘 − 按钮边长/2，与大师模式一致。
 - 拖动：长按“EV”约 0.45 秒（震动，“EV”变橙）后可自由拖动，松手按中心所在半边吸附到入口按钮那一列或它的镜像列（`OvershootInterpolator`，260 ms）。左右列与高度偏移竖屏、横屏各记一份，存在相机自己的 `jiege_quick_ruler` 偏好里。双击数值回到 0。尺所在区域申请系统返回手势排除。
 - 值与相机同步：不自写存储，调用相机自带的不混淆类 `com.oplus.camera.util.AndroidTestAdapter`（用 `Activity` 与 `CameraManager` 实例化）。Auto 挡（`key_master_mode_auto_option` 为真）：`getSupportedGlobalEvList` 取选项表（`-3.0` … `+3.0`），`setGlobalEvValue` 写（相机按当前模式名分开存，所以大师与理光数值独立、实时生效），`getCurrentGlobalEvValue` 读；写入后用符号 `TopLeftMenu.updateEv`（`CameraMenuContainerTopLeft` 里按文字更新顶栏 EV 条目的方法）刷新顶栏读数。Pro 挡：`getProfessionalList` 取 EV 选项（整数 −18…18，按 Auto 挡选项表最大值除以最后一个序号换算成 EV，即每档 1/6），`setProfessionalParameter` 写，`getProfessionalExposureCompensation` 读，写入后 `ProParamStore.refreshPanel` 刷新原厂 Pro 条。选项表按“模式 + 挡位”各读一次；尺的刻度按选项序号计，文字用相机的写法（Auto 挡原样，Pro 挡为换算后的 EV），每 `round(1/EV 步长)` 档一根长线。
 - 每 150 ms 读一次相机当前值显示在尺上，原厂控件改 EV 时尺跟着变。
@@ -330,16 +329,16 @@ GR 预览封顶 30 fps，POP 60 fps，是模式本身的取景管线差异，不
 
 OG 是全幅读出的专业视频（X10 布局）。App 在 OG 下不走多摄（SAT），每颗镜头单独打开物理相机，会话 opmode 为 `0x800B`，开 HDR 或 10bit 时为 `0x830B`。开放超广、主摄、3x 长焦三颗镜头，与原厂电影模式用物理单摄跑视频的三颗相同；10x 超长焦不开 OG。
 
-- UI layer（`payload/og/camera.oemlayer.uilayer.so`，`tools/opengate/uilayer/`）：会话里有 4080×3064 或 4096×3072 视频流时，把选传感器模式用的 caps 键换成私有键 `0x800000`（保留 Dolby 位 `0x2000` 和 60fps 位 `0x0200`）。只有 `post-fs-data.sh` 插入映射行成功（`merged/og_ready`）后，`post-mount.sh` 才挂载它。
+- UI layer（`payload/og/camera.oemlayer.uilayer.so`，`tools/opengate/uilayer/`）：会话里有 4080×3064 或 4096×3072 视频流时，把选传感器模式用的 caps 键换成私有键 `0x800000`（保留 Dolby 位 `0x2000` 和 60fps 位 `0x0200`；30fps 下超广带单曝光位 `0x0002`，主摄、长焦带 DCG 位 `0x0040`）。只有 `post-fs-data.sh` 插入映射行成功（`merged/og_ready`）后，`post-mount.sh` 才挂载它。
 - HW 配置（开机时在现行文件上插入，`payload/og/`）：
-  - 私有键映射到各镜头与 4K 同读出的全幅模式：主摄 7、超广 3、长焦 3；
+  - 私有键映射到各镜头与 4K 同读出的全幅模式：主摄 7、长焦 3；超广 30fps 走单曝光模式 2（与原厂 4K 超广一样不做两帧合成：暗处 AEC 会退到单曝光，若传感器仍是两帧模式，没用的短帧参与合成就会截黑），60fps 走 3；
   - 三颗镜头的物理单摄 `0x800B` 会话各加一行 SHDR，拿到和 4K 一样的 HDR 合成；
 - 调校（`tools/opengate/build_opengate.py` 从上一版 payload 生成）：全幅模式的 usecase 2（实时）和 usecase 0（OG 离线 IPE `OplusOfflineReprocess` 用的是 usecase 0）下，feature1 节点引用 4K 专业视频的 feature1 节点：
   - 主摄 21 / 31；
-  - 超广 22 / 23；
+  - 超广 mode 2 引用 4K 的 11 / 14（SDR、Log 用 11，HDR 用 14）；
   - 长焦 18 / 27。
 
-  只引用真实节点。超广 mode 3 自带 feature1 53/55 节点，先改到该节点下没有任何请求会用的值，再挂引用。
+  只引用真实节点。超广 mode 2 自带 feature1 53/55 节点，先改到该节点下没有任何请求会用的值，再挂引用。
 - 菜单（`camera_unit_feature_config.protobuf`）：`rear_main`、`rear_wide`、`rear_tele`、`rear_sat` 四个单元加 `video_size_open_gate`，并带 X10 的画幅规则；OG 时帧率 [60,120] 改为 30。`rear_ultra_tele` 不加。
 - 功能列表 `master.video.feature.list` 扩到 17 项：
   - 14：OG；
@@ -355,15 +354,11 @@ OG 是全幅读出的专业视频（X10 布局）。App 在 OG 下不走多摄�
 
 两项都在“拍照模式自然化”下，由 `hook/natural/NaturalMode` 在 `files/jiege/natural` 里保持文件与设置一致。
 
-> **下面三条是 X9 Ultra（PMA110）的路径。** X8U（PKJ110）的 `conf_tuning_params.json` 与原生库是另一套：`TMCParamsSet` 没有 `lceStrength` / `highZoomLceContrastParam` / `hightZoom200MLceParm`，`libOPAlgoCamHybridRaw.so` 没有 `enhanceDecision` 符号，`libOPAlgoCamHDRTransformCamera.so` 只有 `DownTransform` 而没有 `TmcDownTransModule`。因此 X8U 上「关闭长焦反差增强」「关闭超长焦 AI 超分」「进一步柔化」不走这条路，界面上已逐行标注原因；实测与修复记录见 `docs/NATURAL.md`。「关闭 AI 细节增强」在 X8U 上靠 `EnhanceNetParamsSet.configEnhanceNetParamsEnable = 0` 关闭（库读到 0 会整段跳过，比只归零权重彻底），「关闭落日特调」两机通用。
->
-> **X8U 的「关闭局部对比度增强（LCE）」已改在算法入口做**（`natural_mode.cpp` 的 `applyLce`）：LCE 强度是 `TmcLdrEnhance::enhance` 的第一个 float 参数，函数序言 `fmov s15, s0`（`0x1e20400f`）把它存进 callee-saved 寄存器；标志文件 `lce_off` 存在时把这一条改写成 `fmov s15, wzr`（`0x1e2043ef`），撤销时写回原指令。实测中心区局部反差 −33 %，全局亮度分位与饱和度在 ±1.7 % 内；`status` 多一行 `lce: zeroed|stock`。
-
 - 关闭落日特调（`sunset_off.cpp`，标志文件 `sunset_off`）：
   - `libOPAlgoCamHybridRaw.so` 的 `TmcSunsetDetection::CheckSunset` 以 `isSunset = 网络分数 > 0.6` 结束。在导出函数里找唯一一处 0.6 比较后的 `cset wN, gt`，改为 `mov wN, wzr`，分类器恒判“不是落日”：不选落日 AITM，CvTmc 不进落日模式（≥ 10 倍的预截断、上采样边缘回注、特征统计里的落日开关）。
   - `persist.camera.hybridraw.SunsetEnhance` 读到 `1`（钩 `__system_property_get`），跳过橙黄提饱和。
   - 上层场景识别传入的落日状态（10 倍以上多帧 `teleSunSet`、25 倍以上跳过 LDR 增强）不归分类器管，不受影响。
-- 关闭长焦反差增强（tuning json，X9U）：`TMCParamsSet.highZoomLceContrastParam`（10–20 / 20–30 / 30–60 / ≥ 60 倍，原厂 1.2 / 1.3 / 1.4 / 1.6）与 `hightZoom200MLceParm` 全部改为 1。X8U 没有这张表，同一个开关改走原生补丁：与 LCE 共用 `TmcLdrEnhance::enhance` 的第一个 float 参数，标志文件 `tele_contrast_off` + 35 mm 等效焦距 ≥ 230 mm（10×）才清零，广角端写回原值（`natural_mode.cpp` 的 `applyLce` / `naturalSetFocalMm`）。
+- 关闭长焦反差增强（tuning json）：`TMCParamsSet.highZoomLceContrastParam`（10–20 / 20–30 / 30–60 / ≥ 60 倍，原厂 1.2 / 1.3 / 1.4 / 1.6）与 `hightZoom200MLceParm` 全部改为 1。
 - 关闭超长焦 AI 超分（`gan_off.cpp`，标志文件 `gan_off`）：`HybridRawImplStage2::processCore` 向虚函数 `enhanceDecision` 要第二段路线：1 `jddEnhancerProcess`、2 pro 双线性缩放、3 `ganSDProcess`（GAN 超分，60 倍以上为扩散模型）、4 Stage2 PostSR，其余为 `YUVBicubicResize`。导出函数 `enhanceDecision` 加内联钩子，标志文件存在时把返回的 3 改成 0，整张走双三次缩放（原厂调试属性 `persist.camera.hybridraw.stage2` 落在同一路线）。GAN 与扩散共用路线 3，无法只关其一。
 
 ## AI 灵感构图（`hook/aicomposition`）
@@ -376,7 +371,6 @@ OG 是全幅读出的专业视频（X10 布局）。App 在 OG 下不走多摄�
 - 送入：`runCompositionStreaming` 在原生失败后，在后台线程向云端要建议（总等待 20 秒），经相机自己的流式回调以事件 1、2 送入。原厂本地引擎（X10 的 lite2 视觉语言模型）一次推理最多写出两个框（`box_a`、`box_b`），两框 IoU ≥ 0.75 就丢掉倍率小的那个；云端一次只给一个，所以并发问两次（每路各建一对检测器与连接器；两路共用一对时会拿到同一个答复），按同一规则合并（`AiCompositionCloud.merge`），倍率低于 1.2 的按 1.2 算（相机丢弃更小的裁剪）。一轮构图只问一轮云端（`reset` 后再问）：每帧重算会被判成画面剧变而退出。
 - 变焦：进入构图前相机自己退到 1X（`startRealSceneComposition` → `executeZoomOutBeforeComposition`，到 1X 后等预览稳定再取帧），超出构图范围的变焦会取消构图；云端的倍率是相对 1X 的建议，由相机推到该倍率。这是原厂流程，模块不碰变焦。
 - 跟踪：`initializeTracker` / `track` 由 `AiCompositionAttitude` 接管。原厂每帧把旋转矢量传感器的姿态四元数（w, x, y, z，设备到世界，`vb.u` 300 帧环形缓冲按帧时间戳取最近一条）连同 360×480 的跟踪帧尺寸、变焦倍率（初始化时）、锚点像素交给引擎；这里取同一份四元数，按针孔模型把锚点的视线从起始姿态转到当前姿态再投影回像素（1X 焦距按 23 mm 等效、对角线 43.27 mm，乘变焦倍率），不自己开传感器。没有姿态或目标转到相机背后时保持上一个位置。返回的第四个值必须是 3（锁定），否则状态机判定画面变化较大而退出。
-
 ## 卸载与清理（`module/uninstall*.sh`，3.1.2 从 Muse 移植）
 
 Opus 原先没有卸载脚本：管理器删模块只删 `/data/adb/modules/ricoh_pop_x9u`，其余全部留在设备上——相机与相册里暂存的资源、`override_config_data.xml` 的 9 个特性键、`persist.omnicam.*`、`/data/adb/omnicam_opus/merged`、`/data/local/tmp/monopan` 和跑着的 `monopan_helper`。照 Muse 的做法补齐：

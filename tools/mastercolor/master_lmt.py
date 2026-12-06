@@ -177,15 +177,24 @@ def decode(code, path, lux_blend=False, ipe_gamma=None):
     raise ValueError(path)
 
 
-def render(code, path, cct, ccm, lux_blend=False, ipe_gamma=None, exposure_ev=0.0, engine=None, lens=None):
-    """LMT input codes (..., 3) -> LMT output codes (..., 3)."""
-    grey_lin = decode(np.full((1, 3), GREY_CODE), path, lux_blend, ipe_gamma)
-    grey_y = float(scene_p3(grey_lin, ccm, cct, lens)[0] @ P3_LUMA)
-    engine = E.Engine(cct) if engine is None else engine
-    scene = scene_p3(decode(code, path, lux_blend, ipe_gamma), ccm, cct, lens) * (E.GREY_SCENE / grey_y) * 2.0 ** exposure_ev
-    if path in ("main", "thumbnail"):
-        return engine.render_hdr(scene * engine.k)
-    return invert_output(engine.render(scene * engine.k))
+def render_hncs_sensor(code, path, cct, ccm, gain, look_path=None, lux_blend=False, exposure_ev=0.0, lens=None, wb_temp=0.0, wb_tint=0.0):
+    """HNCS via virtual X2D sensor (sensorInput): sensor RGB with frame grey at 0.18 -> X2D raw -> WB -> Phocus."""
+    grey = float(S.front(decode(np.full((1, 3), GREY_CODE), path, lux_blend), ccm, cct, lens)[0] @ S.PROPHOTO_TO_XYZ[1])
+    gain = np.asarray(gain, np.float64)
+    sensor = (decode(code, path, lux_blend) @ np.linalg.inv(np.asarray(ccm, np.float64).reshape(3, 3)).T) / gain * (0.18 / grey)
+    neutral = gain[1] / gain
+    out = E.render_sensor(sensor, lens, neutral, path, exposure_ev=exposure_ev, wb_temp=wb_temp, wb_tint=wb_tint, look_path=look_path)
+    return out if path in ("main", "thumbnail") else invert_output(out)
+
+
+def render(code, path, cct, ccm, lux_blend=False, ipe_gamma=None, exposure_ev=0.0, look_path=None, lens=None, gain=None,
+           wb_temp=0.0, wb_tint=0.0):
+    """LMT input codes (..., 3) -> LMT output codes (..., 3) for HNCS."""
+    if gain is None:
+        import leica_sensor
+        gain = 1.0 / leica_sensor.lens_profile(lens or "main23").neutral_of_white(E.white_xyz(cct))[0]
+    return render_hncs_sensor(code, path, cct, ccm, gain, look_path=look_path, lux_blend=lux_blend,
+                              exposure_ev=exposure_ev, lens=lens or "main23", wb_temp=wb_temp, wb_tint=wb_tint)
 
 
 def render_look(code, path, cct, ccm, look, lux_blend=False, exposure_ev=0.0, lens=None, param=None):
@@ -195,12 +204,21 @@ def render_look(code, path, cct, ccm, look, lux_blend=False, exposure_ev=0.0, le
     return invert_output(look.render(scene, cct) if param is None else look.render(scene, cct, param))
 
 
-def bake(path, cct, ccm, lux_blend=False, ipe_gamma=None, look=None, exposure_ev=0.0, lens=None):
+def render_sensor_look(code, path, cct, ccm, gain, look, lux_blend=False, lens=None, param=None):
+    """Leica cameras (looks.Packed.sensor_input): the sensor RGB (inverse CCM, the frame's AWB gains undone) with the frame's 18 % grey
+    at 0.18 -> look -> HDRT inverse."""
+    grey = float(S.front(decode(np.full((1, 3), GREY_CODE), path, lux_blend), ccm, cct, lens)[0] @ S.PROPHOTO_TO_XYZ[1])
+    gain = np.asarray(gain, np.float64)
+    sensor = (decode(code, path, lux_blend) @ np.linalg.inv(np.asarray(ccm, np.float64).reshape(3, 3)).T) / gain * (0.18 / grey)
+    return invert_output(look.render_sensor(sensor, lens, gain[1] / gain, path, param))
+
+
+def bake(path, cct, ccm, lux_blend=False, ipe_gamma=None, look=None, exposure_ev=0.0, lens=None, gain=None):
     """Planar float32 [R, G, B], each [B][G][R] (BasicTone / CombineLut LMTLut layout).
     look: None for HNCS, else a looks.Packed / looks.Lumix / looks.Film."""
     axis = np.linspace(0, 1, N)
     b, g, r = np.meshgrid(axis, axis, axis, indexing="ij")
     nodes = np.stack([r, g, b], -1).reshape(-1, 3)
-    out = (render(nodes, path, cct, ccm, lux_blend, ipe_gamma, exposure_ev, lens=lens) if look is None
+    out = (render(nodes, path, cct, ccm, lux_blend, ipe_gamma, exposure_ev, lens=lens, gain=gain) if look is None
            else render_look(nodes, path, cct, ccm, look, lux_blend, exposure_ev, lens)).reshape(N, N, N, 3)
     return np.stack([out[..., 0], out[..., 1], out[..., 2]]).astype(np.float32)

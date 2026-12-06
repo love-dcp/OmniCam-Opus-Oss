@@ -17,9 +17,9 @@ PROPHOTO_TO_XYZ = np.array([[0.7976749, 0.1351917, 0.0313534], [0.2880402, 0.711
 
 
 class Lens:
-    def __init__(self, name, focal, t1, t2, fm1, fm2, hs1, hs2):
+    def __init__(self, name, focal, t1, t2, fm1, fm2, cm1, cm2, hs1, hs2):
         self.name, self.focal, self.t1, self.t2 = name, focal, t1, t2
-        self.fm1, self.fm2, self.hs1, self.hs2 = fm1, fm2, hs1, hs2     # hs: [val][hue][sat][3]
+        self.fm1, self.fm2, self.cm1, self.cm2, self.hs1, self.hs2 = fm1, fm2, cm1, cm2, hs1, hs2     # hs: [val][hue][sat][3]
 
     def weight(self, cct):
         """Weight of table 2 at the frame CCT (interpolation in 1/T between the calibration illuminants)."""
@@ -28,9 +28,9 @@ class Lens:
 
 def load(path=SCENE_BIN):
     b = Path(path).read_bytes()
-    assert b[:8] == b"MCSCENE1"
+    assert b[:8] == b"MCSCENE2"
     version, n = struct.unpack_from("<II", b, 8)
-    assert version == 1
+    assert version == 2
     at, lenses = 16, {}
     for _ in range(n):
         length = struct.unpack_from("<I", b, at)[0]; at += 4
@@ -39,11 +39,13 @@ def load(path=SCENE_BIN):
         f = lambda k: np.frombuffer(b[at:at + 4 * k], "<f4").astype(np.float64)
         fm1 = f(9).reshape(3, 3); at += 36
         fm2 = f(9).reshape(3, 3); at += 36
+        cm1 = f(9).reshape(3, 3); at += 36
+        cm2 = f(9).reshape(3, 3); at += 36
         hd, sd, vd = struct.unpack_from("<3I", b, at); at += 12
         k = vd * hd * sd * 3
         hs1 = f(k).reshape(vd, hd, sd, 3); at += 4 * k
         hs2 = f(k).reshape(vd, hd, sd, 3); at += 4 * k
-        lenses[name] = Lens(name, focal, t1, t2, fm1, fm2, hs1, hs2)
+        lenses[name] = Lens(name, focal, t1, t2, fm1, fm2, cm1, cm2, hs1, hs2)
     assert at == len(b)
     return lenses
 

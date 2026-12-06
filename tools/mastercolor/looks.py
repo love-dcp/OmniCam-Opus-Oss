@@ -438,6 +438,15 @@ class Packed:
             _, self.in_scale, _ = struct.unpack("<Iff", b[at:at + 12]); at += 12
             self.film = np.frombuffer(b[at:at + 65 ** 3 * 6], "<u2").astype(np.float64).reshape(65, 65, 65, 3) / 65535
 
+    def sensor_input(self):
+        """The Leica cameras render the sensor's own RGB (master_style.h sensorInput)."""
+        return self.kind in (10, 16, 17)
+
+    def render_sensor(self, sensor, lens, neutral, path, param=None):
+        """Sensor RGB with the frame's grey at 0.18 (n, 3), the lens' scene profile and the sensor neutral of the frame's white."""
+        import leica_sensor
+        return leica_sensor.render(self.kind, self.params, sensor, lens, neutral, path, param)
+
     def render(self, prophoto, cct, param=None):
         """param: the key's look parameters (up to four, NaN / None = the file's default), clamped as master_core.cpp."""
         if self.kind == 16:
@@ -451,7 +460,7 @@ class Packed:
         if self.kind == 10:
             import m9_engine as M
             at = lambda i: 0.0 if (param is None or len(param) <= i or param[i] is None or not np.isfinite(param[i])) else float(param[i])
-            return M.render(self.params, prophoto, cct, contrast=at(0), saturation=at(1))
+            return M.render(self.params, prophoto, cct, contrast=at(0), saturation=at(1), mono=at(2))
         if self.kind == 11:
             import firmware_engines as F
             return F.render(self.kind, self.params, prophoto, cct)

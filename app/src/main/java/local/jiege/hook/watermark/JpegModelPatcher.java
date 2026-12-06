@@ -6,14 +6,16 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
 /**
- * Rewrites the model name in JPEG bytes the camera has already encoded (its native code writes the
- * name, so Java cannot set it beforehand). Pure Java, no Android classes.
+ * Rewrites the model name in JPEG or HEIF bytes the camera has already encoded (its native code writes
+ * the name, so Java cannot set it beforehand). Pure Java, no Android classes.
  *
  * The name is replaced in place and the data never changes size: the camera's photos are multi-picture
  * files (main picture, gain map, appended camera data) whose offset tables would all be wrong if the
  * leading Exif segment grew. Two places carry the name:
  *
- *   the IFD0 Model tag of the leading Exif APP1 segment: a name that fits the old value (with its
+ *   the IFD0 Model tag of the Exif block (a JPEG's leading APP1 segment; otherwise the first "Exif\0\0"
+ *   header followed by a TIFF byte order mark, as in a HEIF's Exif item or a bare Exif buffer, or a TIFF
+ *   header at the start): a name that fits the old value (with its
  *   terminating zero, or exactly without it) is written over it, the tag count follows; a longer one
  *   is left alone;
  *   the camera's appended data, where the name sits in a zero-padded field: anywhere in the file, a
@@ -38,7 +40,14 @@ public final class JpegModelPatcher {
         }
     }
 
-    /** The Model tag of the leading Exif segment of {@code data[base..]}, or null. */
+    /** True when {@code data[at..]} starts a JPEG (SOI and a marker) or a HEIF (an ftyp box). */
+    public static boolean startsImage(byte[] data, int at, int length) {
+        if (length < 12 || at < 0 || at + 12 > data.length) return false;
+        if (data[at] == (byte) 0xFF && data[at + 1] == (byte) 0xD8 && data[at + 2] == (byte) 0xFF) return true;
+        return data[at + 4] == 'f' && data[at + 5] == 't' && data[at + 6] == 'y' && data[at + 7] == 'p';
+    }
+
+    /** The Model tag of the Exif block of {@code data[base..]}, or null. */
     public static String readModel(byte[] data, int base) {
         Tiff tiff = Tiff.find(data, base);
         if (tiff == null) return null;
@@ -118,7 +127,7 @@ public final class JpegModelPatcher {
         return true;
     }
 
-    /** The leading Exif APP1 segment as a TIFF block. */
+    /** The Exif block as a TIFF block: a JPEG's leading APP1 segment, else the first Exif header (HEIF item, bare Exif buffer). */
     private static final class Tiff {
         final ByteBuffer buffer;
         final int start;
@@ -132,7 +141,8 @@ public final class JpegModelPatcher {
 
         static Tiff find(byte[] data, int base) {
             if (base < 0 || data.length < base + 20) return null;
-            if ((data[base] & 0xFF) != 0xFF || (data[base + 1] & 0xFF) != 0xD8 || (data[base + 2] & 0xFF) != 0xFF || (data[base + 3] & 0xFF) != 0xE1) return null;
+            if ((data[base] & 0xFF) != 0xFF || (data[base + 1] & 0xFF) != 0xD8) return findExif(data, base);
+            if ((data[base + 2] & 0xFF) != 0xFF || (data[base + 3] & 0xFF) != 0xE1) return null;
             int segmentLength = ((data[base + 4] & 0xFF) << 8) | (data[base + 5] & 0xFF);
             if (data[base + 6] != 'E' || data[base + 7] != 'x' || data[base + 8] != 'i' || data[base + 9] != 'f' || data[base + 10] != 0 || data[base + 11] != 0) return null;
             int start = base + 12;
@@ -142,6 +152,25 @@ public final class JpegModelPatcher {
                 : data[start] == 'I' && data[start + 1] == 'I' ? ByteOrder.LITTLE_ENDIAN : null;
             if (order == null) return null;
             return new Tiff(ByteBuffer.wrap(data).order(order), start, length);
+        }
+
+        /** A TIFF header at {@code base}, else the first "Exif\0\0" followed by a TIFF header; it runs to the end of the data at most. */
+        private static Tiff findExif(byte[] data, int base) {
+            ByteOrder order = tiffOrder(data, base);
+            if (order != null) return new Tiff(ByteBuffer.wrap(data).order(order), base, data.length - base);
+            for (int at = base; at + 14 <= data.length; at++) {
+                if (data[at] != 'E' || data[at + 1] != 'x' || data[at + 2] != 'i' || data[at + 3] != 'f' || data[at + 4] != 0 || data[at + 5] != 0) continue;
+                order = tiffOrder(data, at + 6);
+                if (order != null) return new Tiff(ByteBuffer.wrap(data).order(order), at + 6, data.length - at - 6);
+            }
+            return null;
+        }
+
+        private static ByteOrder tiffOrder(byte[] data, int at) {
+            if (at + 8 > data.length) return null;
+            if (data[at] == 'M' && data[at + 1] == 'M' && data[at + 2] == 0 && data[at + 3] == 42) return ByteOrder.BIG_ENDIAN;
+            if (data[at] == 'I' && data[at + 1] == 'I' && data[at + 2] == 42 && data[at + 3] == 0) return ByteOrder.LITTLE_ENDIAN;
+            return null;
         }
 
         /** Absolute position of the IFD0 Model entry (ASCII), or -1. */

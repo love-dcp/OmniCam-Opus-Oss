@@ -459,7 +459,7 @@ elif [ -f "$HWSRC" ] && ! grep -q '0x800040' "$HWSRC"; then
         !r && /^\[OemCamSeamlessSettingMap\]/ { emit(rows); r = 1 }
         END { print r + 0, s + 0 > "/dev/stderr" }
     ' "$HWSRC" > "$HWOG" 2> "$MERGED_ROOT/og_count"
-    OGROWS=$(grep -cE '^ *lighthouse[a-z]+\[0x80[02][02](40|00)\]\[-1\] = [0-9]+;' "$HWOG")
+    OGROWS=$(grep -cE '^ *lighthouse[a-z]+\[0x80[02][02](40|00|02)\]\[-1\] = [0-9]+;' "$HWOG")
     SHROWS=$(grep -cE '^ *Mode\[5[2-4]\] += +[023]; +0x800B; +0x000[148];.*#OpenGate' "$HWOG")
     if [ "$(cat "$MERGED_ROOT/og_count" 2>/dev/null)" = "1 1" ] && [ "$OGROWS" = "12" ] && [ "$SHROWS" = "3" ]; then
         HWSRC=$HWOG

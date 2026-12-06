@@ -74,6 +74,17 @@ public final class Rec709LutBaker {
         public int size() {
             return size;
         }
+
+        /** Output channel c of entry i (entries in file order, red fastest). */
+        public double value(int i, int c) {
+            return table[i * 3 + c];
+        }
+
+        /** Whether the input domain is the unit cube. */
+        public boolean unitDomain() {
+            for (int c = 0; c < 3; c++) if (min[c] != 0 || max[c] != 1) return false;
+            return true;
+        }
     }
 
     private Rec709LutBaker() {}

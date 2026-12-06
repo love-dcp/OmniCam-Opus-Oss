@@ -7,16 +7,26 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
+namespace leicawb {
+struct Profile;
+}
+
 namespace mastercolor {
+
+class HdrTail;   // master_style.h
 
 enum class Path : int { Main = 0, Thumbnail = 1, Preview = 2 };
 
 // Scene front stage (scene.bin): the Adobe Standard profile of a rear lens. `equivalentFocal` is the
 // 35 mm equivalent focal length of the physical camera; false when no lens is within 25 %.
 bool sceneLensFor(double equivalentFocal, std::string &lens);
+// The lens' whole Adobe Standard profile (ColorMatrix, ForwardMatrix, HueSatMap at both illuminants) for a style that needs the
+// source camera itself (a white balance other than the frame's); false if the lens is unknown.
+bool sceneLensProfile(const std::string &lens, leicawb::Profile &profile);
 
 // A style's own settings, passed to it as they are: name -> value in the unit the style declares. The baker never
 // interprets them; a name the style does not know is ignored, a missing one is the style's default.
@@ -27,6 +37,7 @@ struct Key {
     Path path = Path::Main;
     int cct = 5000;                  // Kelvin, already bucketed by the caller
     std::array<float, 9> ccm{};      // post-AWB CCM of the frame (row major)
+    std::array<float, 3> cameraGain{};   // the frame's AWB gains on the sensor RGB (R, G, B; G = 1), all 0 when unknown
     std::string lens;                // scene front stage profile name (scene.bin)
     bool luxBlend = false;           // main path: trunc(luxindex) > 280
     std::string look = "hncs";       // a style's look id: "hncs", "lumix_standard", "film_<film>", ... (master_style.h)
@@ -40,7 +51,7 @@ struct Key {
     std::string name() const;        // stable directory name
 };
 
-// Loads hncs_engine.bin (format 4) and scene.bin next to it; false if either is missing or malformed. Look files are read from
+// Loads hncs_engine.bin (format 6) and scene.bin next to it; false if either is missing or malformed. Look files are read from
 // looks/ next to it on first use.
 bool loadEngine(const std::string &path, std::string *error);
 bool engineReady();
@@ -51,12 +62,23 @@ constexpr int kLutSize = 64;
 // code = axisMax * i / (n - 1) per channel, [B][G][R] with R fastest, 3 doubles per node; `grey` is the front stage output of the
 // frame's 18 % grey. False if the engine is not loaded or the key has no front stage.
 bool codeLatticeScene(const Key &key, int n, double axisMax, std::vector<double> &scene, std::array<double, 3> &grey);
+// Luminance (ProPhoto Y) of the frame's 18 % grey after the scene front stage: the scale a style puts at 0.18.
+bool sceneGreyLuminance(const Key &key, double &y);
 // The same for post-CCM linear light (what ProProc has before it encodes): an n^3 lattice with lin = (i / (n - 1))^exponent per channel.
 bool linearLatticeScene(const Key &key, int n, double exponent, std::vector<double> &scene, std::array<double, 3> &grey);
 // The largest input code the stock encoding reaches (the sensor clip).
 double lmtInputCap();
+// Linear light of that clip over the frame's 18 % grey.
+double sensorHeadroom();
+// The tail of the key's look (Style::hdrTail); null for a blended key and for a look without an HDR master.
+std::shared_ptr<const HdrTail> hdrTailOf(const Key &key);
+// Decodes one preview LMT input code (RGB in [0, 1]) to post-CCM linear light using the builtin curve.
+bool decodePreviewCode(const double code[3], double lin[3]);
 // Precomputes a 2D vignette transfer LUT [cos4 row j in 0..h-1][code col i in 0..w-1] in [0, 1] using the full builtin curve.
 bool builtinVignetteLut(float *outCode, int w, int h);
+// The builtin curve as two tables of n samples for the preview soft light: decode[i] the linear light (the clip at 1) of code
+// i / (n - 1), encode[i] the code of linear light (i / (n - 1))^2.
+bool builtinSoftCurves(int n, float *decode, float *encode);
 // Planes R, G, B, each [B][G][R] with R fastest (BasicTone / CombineLut LMTLut layout).
 bool bake(const Key &key, std::vector<float> &lut, int threads, const std::vector<uint32_t> *only = nullptr);
 
@@ -86,7 +108,7 @@ bool blendWithStock(const Key &key, const std::vector<std::vector<float>> &looks
 bool readKeyFile(const std::string &path, Key &key);
 // Lets the key's style prepare ahead of the first bake (Style::warm); false if the engine is not ready or no style owns the look.
 bool warmLook(const Key &key, bool background);
-// The same from the key's bytes (MCOLKEY9).
+// The same from the key's bytes (MCOLKEYA).
 bool readKeyBytes(const uint8_t *data, size_t size, Key &key);
 
 // How far apart two keys' tables are, in 10-bit codes: the 99th percentile of the difference over a lattice

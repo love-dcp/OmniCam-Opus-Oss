@@ -46,7 +46,68 @@ final class GrModeHooks {
         Log.guard(TAG, "GR soft light capture", () -> StockSoftLight.installCapture(symbols, "gr", () -> true));
         Log.guard(TAG, "GR soft light panel", () -> StockSoftLight.installPanel(symbols, "gr", "common"));
         Log.guard(TAG, "GR soft light icon", () -> GrSoftLightEntry.install(symbols, classLoader));
+        Log.guard(TAG, "GR mode bar in 更多", () -> hookModeBarInMore(symbols));
+        Log.guard(TAG, "GR mode title text", () -> hookModeTitleText(symbols));
         Log.i(TAG, "GR mode hooks installed");
+    }
+
+
+    /**
+     * GR kept in "更多" shows its title capsule ("理光 GR ×") instead of the bottom mode bar. The GR photo
+     * feature's resume shows the whole bar again (headline_view) whatever the mode, so the bar sat under the
+     * capsule and its touches were dropped (it is centred on photo while the mode is GR). When the capsule is
+     * showing, the bar goes back to hidden, as it was hidden before.
+     */
+    private static void hookModeBarInMore(Symbols symbols) {
+        XposedBridge.hookMethod(symbols.method("GrHeadline.show"), new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                if (!Boolean.TRUE.equals(param.args[0])) return;
+                android.app.Activity activity = activityOf(param.thisObject);
+                if (activity == null) return;
+                View title = activity.findViewById(activity.getResources().getIdentifier("mode_title_layout", "id", activity.getPackageName()));
+                View bar = activity.findViewById(activity.getResources().getIdentifier("headline_view", "id", activity.getPackageName()));
+                if (title != null && bar != null && title.getVisibility() == View.VISIBLE) bar.setVisibility(View.INVISIBLE);
+            }
+        });
+    }
+
+    /** The Activity a camera UI helper object holds (its first Activity-typed field). */
+    private static android.app.Activity activityOf(Object owner) {
+        for (java.lang.reflect.Field field : owner.getClass().getDeclaredFields()) {
+            if (field.getType() != android.app.Activity.class) continue;
+            field.setAccessible(true);
+            try { return (android.app.Activity) field.get(owner); } catch (IllegalAccessException ignored) { return null; }
+        }
+        return null;
+    }
+
+    /**
+     * The title capsule ("理光 GR ×") needs its text set by the camera's mode-title UI (ModeTitleUi.setTitle, which also
+     * lays the capsule out) before it is shown. The mode switch does that; a quick-key launch of GR into an already
+     * running camera resumes GR without it, and the Pro parameter bar then shows an untitled capsule: no mode name,
+     * sitting on the shutter button. When the capsule is shown in GR without a text, the camera's own title step runs.
+     */
+    private static void hookModeTitleText(Symbols symbols) {
+        final Method setTitle = symbols.method("ModeTitleUi.setTitle");
+        XposedBridge.hookMethod(symbols.method("ModeTitleUi.showAction"), new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                Object ui = null;
+                int visibility = -1;
+                for (java.lang.reflect.Field field : param.thisObject.getClass().getDeclaredFields()) {
+                    field.setAccessible(true);
+                    if (field.getType() == setTitle.getDeclaringClass()) ui = field.get(param.thisObject);
+                    else if (field.getType() == int.class) visibility = field.getInt(param.thisObject);
+                }
+                if (ui == null || visibility != View.VISIBLE || !GrState.isGrMode()) return;
+                android.app.Activity activity = activityOf(param.args[0]);
+                if (activity == null) return;
+                String pkg = activity.getPackageName();
+                View name = activity.findViewById(activity.getResources().getIdentifier("mode_name", "id", pkg));
+                int title = activity.getResources().getIdentifier("camera_mode_gr_mode", "string", pkg);
+                if (!(name instanceof android.widget.TextView) || ((android.widget.TextView) name).length() > 0 || title == 0) return;
+                setTitle.invoke(ui, activity.getString(title));
+            }
+        });
     }
 
     /** CameraEntry's mode entry has no GR case; enter as professional and restore the argument. */

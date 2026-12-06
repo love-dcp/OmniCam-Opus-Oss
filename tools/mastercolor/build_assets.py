@@ -40,7 +40,7 @@ def main():
         grey = looks.lumix_grey()
         for style in looks.LUMIX_STYLES:
             (args.out / ("lumix_" + style + ".bin")).write_bytes(looks.pack_lumix(style, grey))
-    # HNCS look presets ("hncs" is built into hncs_engine.bin; the 6 variants live in looks/hncs_<id>.bin).
+    # HNCS look presets ("hncs" is built into hncs_engine.bin; the 5 variants live in looks/hncs_<id>.bin).
     for legacy in args.out.glob("hncs_*_*.bin"):
         legacy.unlink()
     sys.path.insert(0, str(HERE))
@@ -48,9 +48,8 @@ def main():
 
     k_std = E.Engine(5500).k
     k_old = E.Engine(5500, film=E.FILM_OLD, companding_gamma=True).k
-    k_rep = E.Engine(5500, film=E.FILM_REPRO, tables=E.REPRO_TABLES, is_reproduction=True, apply_hs=False).k
+    k_rep = E.Engine(5500, film=E.FILM_REPRO, tables=E.REPRO_TABLES, is_reproduction=True).k
     variants = [
-        ("nature", k_std, E.FLAG_HIGHLIGHT_STRENGTH | E.FLAG_HAS_GRADATION, 1.0, 0.0, 1.0, E.FILM, E.TABLES, E.NATURE_GRADATION),
         ("saturated", k_std, E.FLAG_HIGHLIGHT_STRENGTH, 1.10, 0.0, 1.0, E.FILM, E.TABLES, None),
         ("extra_contrast", k_std, E.FLAG_HIGHLIGHT_STRENGTH, 1.0, 0.20, 1.20, E.FILM, E.TABLES, None),
         ("lighten", k_std, E.FLAG_HIGHLIGHT_STRENGTH | E.FLAG_HAS_GRADATION, 1.0, 0.0, 1.0, E.FILM, E.TABLES, E.LIGHTEN_GRADATION),

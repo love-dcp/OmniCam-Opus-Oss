@@ -1,6 +1,6 @@
 // Host check for the blend mode (master_core.cpp): bakes a look, blends it with the stock LMT at a few
 // weights and writes the tables for tools/mastercolor/blend_check.py.
-//   blend_check <hncs dir with hncs_engine.bin + looks/> <stock lmt dir> <out dir> <MCOLKEY9> [look]
+//   blend_check <hncs dir with hncs_engine.bin + looks/> <stock lmt dir> <out dir> <MCOLKEYA> [look]
 #include <cstdio>
 #include <string>
 #include <vector>

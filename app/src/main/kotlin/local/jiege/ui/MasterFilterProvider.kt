@@ -56,8 +56,9 @@ object MasterFilters {
     /** True when the camera can read the store (LSPosed preferences directory in use). */
     fun visibleToCamera(context: android.content.Context): Boolean = sharedDirectory(context.applicationContext) != null
 
-    private fun directory(context: android.content.Context): java.io.File =
-        sharedDirectory(context) ?: java.io.File(context.filesDir, "master")
+    /** The store directory (module LSPosed preferences, else private files). */
+    fun directory(context: android.content.Context): java.io.File =
+        sharedDirectory(context.applicationContext) ?: java.io.File(context.applicationContext.filesDir, "master")
 
     @Suppress("DEPRECATION")
     private fun sharedDirectory(context: android.content.Context): java.io.File? = try {

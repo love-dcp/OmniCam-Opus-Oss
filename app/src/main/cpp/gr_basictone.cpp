@@ -278,10 +278,34 @@ void applyProfilePath(void *object) {
                         : activeProfile == kMaster ? activeMasterDir.c_str() : kHostLmtPath;
     if (std::strlen(desired) < 240 && std::strcmp(lmtPath, desired) != 0) {
         std::strcpy(lmtPath, desired);
+        // The path is not part of the vendor cache key, so a profile switch forces a reload. The key
+        // offset differs between the two backends (see backendLayout), hence the table.
         if (backendLayout) *reinterpret_cast<int *>(static_cast<char *>(object) + backendLayout->cacheKey) = -1;
         __android_log_print(ANDROID_LOG_INFO, kTag, "BasicTone profile=%s path=%s",
                             activeProfile == kGr ? "GR" : activeProfile == kMaster ? "master-colour" : "host", desired);
     }
+}
+
+// The HDRTransform library sees buffers only; the node around it has the frame (hdr_master.cpp). The node table has two entries:
+// the main image runs on the calling thread; the quick image (hdrTransformRefProcess) hands doHdrTransformRefProcess to a worker thread
+// and waits for it, so its frame is published to every thread for the length of the call, one call at a time.
+uintptr_t (*originalHdrTransformProcess)(void *);
+uintptr_t (*originalHdrTransformRefProcess)(void *);
+
+uintptr_t hdrTransformProcess(void *frame) {
+    masterColorSetHdrFrame(frame);
+    uintptr_t result = originalHdrTransformProcess(frame);
+    masterColorSetHdrFrame(nullptr);
+    return result;
+}
+
+uintptr_t hdrTransformRefProcess(void *frame) {
+    static std::mutex quickMutex;
+    std::lock_guard<std::mutex> lock(quickMutex);
+    masterColorSetQuickHdrFrame(frame);
+    uintptr_t result = originalHdrTransformRefProcess(frame);
+    masterColorSetQuickHdrFrame(nullptr);
+    return result;
 }
 
 // The loader the 7.006.103 build exports: loadLut(CamMode).
@@ -366,6 +390,10 @@ void hookAlgoInterface(HookFunction hook, void *handle) {
     getSettingInt = reinterpret_cast<decltype(getSettingInt)>(resolveSettingInt(info.dli_fbase));
     hookExport(hook, handle, lmtSymbol, reinterpret_cast<void *>(getLmtParams),
                reinterpret_cast<void **>(&originalGetLmtParams), kTag);
+    hookExport(hook, handle, "_ZN7android19hdrTransformProcessEPNS_15AlgoProcessDataE", reinterpret_cast<void *>(hdrTransformProcess),
+               reinterpret_cast<void **>(&originalHdrTransformProcess), kTag);
+    hookExport(hook, handle, "_ZN7android22hdrTransformRefProcessEPNS_15AlgoProcessDataE", reinterpret_cast<void *>(hdrTransformRefProcess),
+               reinterpret_cast<void **>(&originalHdrTransformRefProcess), kTag);
     filterProcessV1 = reinterpret_cast<decltype(filterProcessV1)>(
         dlsym(handle, "_ZN7android15doFilterProcessEPNS_15AlgoProcessDataEi"));
     filterRegisterV1 = reinterpret_cast<decltype(filterRegisterV1)>(

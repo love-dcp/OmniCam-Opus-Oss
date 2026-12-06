@@ -14,6 +14,7 @@ import local.jiege.hook.common.Settings;
 import local.jiege.hook.common.Symbols;
 import local.jiege.hook.masterlut.MasterLutSlots;
 import local.jiege.settings.ModuleSettings;
+import local.jiege.hook.softlight.SoftLightPreview;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -22,7 +23,8 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Preview-side physical cos^4(theta) optical vignette for the Film Engine in Master mode:
+ * Preview-side optical vignette (1 + tan^2 theta)^-k for the master colour engines in Master mode (MasterColor sends vig_k and
+ * vig_f; film_proproc.cpp does the same on the capture):
  * - Observes Master mode's native vignette toggle (Lut3dData.vigSwitch) and suppresses the stock
  *   post-LUT vignette whenever the user enables Film Engine physical vignette.
  * - Injects a linear-light optical vignette into the BasicTone preview shaders right before
@@ -48,12 +50,13 @@ public final class MasterPhysicalVignette {
             "uniform int uFilmVigEnable;\n" +
             "uniform vec2 uFilmVigScale;\n" +
             "uniform float uFilmVigGain;\n" +
+            "uniform float uFilmVigExp;\n" +
             "uniform sampler2D uFilmVigTex;\n" +
             "vec4 applyFilmVig(vec4 c, vec2 uv) {\n" +
             "    if (uFilmVigEnable <= 0) return c;\n" +
             "    highp vec2 d = (uv * 2.0 - 1.0) * uFilmVigScale;\n" +
             "    highp float c1 = 1.0 / (1.0 + dot(d, d));\n" +
-            "    highp float g = clamp((c1 * c1 * uFilmVigGain) / " + MAX_VIG_GAIN + "f, 0.0, 1.0);\n" +
+            "    highp float g = clamp((pow(c1, uFilmVigExp) * uFilmVigGain) / " + MAX_VIG_GAIN + "f, 0.0, 1.0);\n" +
             "    highp float v = g * " + spanH + " + " + halfH + ";\n" +
             "    highp vec3 u = clamp(c.rgb, 0.0, 1.0) * 0.99609375 + 0.001953125;\n" +
             "    return vec4(\n" +
@@ -68,27 +71,37 @@ public final class MasterPhysicalVignette {
         final int enable;
         final int scale;
         final int gain;
+        final int exp;
         final int tex;
         final int origVigSwitch;
+        final boolean basicTone;
         boolean samplerSet;
         int lastEnable = -1;
         float lastSx = -1f;
         float lastSy = -1f;
         float lastGain = -1f;
+        float lastExp = -1f;
         int lastOrigVig = -1;
 
         Uniforms(int program) {
             enable = GLES20.glGetUniformLocation(program, "uFilmVigEnable");
             scale = GLES20.glGetUniformLocation(program, "uFilmVigScale");
             gain = GLES20.glGetUniformLocation(program, "uFilmVigGain");
+            exp = GLES20.glGetUniformLocation(program, "uFilmVigExp");
             tex = GLES20.glGetUniformLocation(program, "uFilmVigTex");
             origVigSwitch = GLES20.glGetUniformLocation(program, "uVigSwitch");
+            basicTone = GLES20.glGetUniformLocation(program, "uBasicToneLut3dTexture") >= 0
+                || (origVigSwitch >= 0 && GLES20.glGetUniformLocation(program, "uLut3dTexture") >= 0
+                    && GLES20.glGetUniformLocation(program, "uTextureSampler") >= 0);
         }
     }
 
     private static volatile boolean masterMode;
     private static volatile boolean filmPhysicalSelected;
     private static volatile float vigCompFraction;
+    /** (1 + tan^2 theta)^-vigExponent; vigFocalMm > 0 replaces the frame's focal length (the flavour vignette). */
+    private static volatile float vigExponent = 1.5f;
+    private static volatile float vigFocalMm;
     private static volatile boolean nativeVigOn;
     private static volatile boolean vigSwitchObserved;
     private static volatile float cachedFocalMm;
@@ -134,6 +147,10 @@ public final class MasterPhysicalVignette {
             ? Math.max(0f, Math.min(1f, params.get("vig_comp")))
             : 0f;
         vigCompFraction = comp;
+        Float k = params == null ? null : params.get("vig_k");
+        Float f = params == null ? null : params.get("vig_f");
+        vigExponent = k != null && k > 0f ? Math.min(k, 8f) : 1.5f;
+        vigFocalMm = f != null && f > 0f ? f : 0f;
     }
 
     static boolean isActive() {
@@ -151,8 +168,7 @@ public final class MasterPhysicalVignette {
             double y2 = y * y;
             for (int i = 0; i < nx; i++) {
                 double x = ((i + 0.5) / nx * 2.0 - 1.0) * sx;
-                double c1 = 1.0 / (1.0 + x * x + y2);
-                sum += c1 * c1;
+                sum += Math.pow(1.0 + x * x + y2, -vigExponent);
             }
         }
         double mean = Math.max(1e-3, sum / (nx * ny));
@@ -197,7 +213,12 @@ public final class MasterPhysicalVignette {
                 String src = (String) res;
                 if (!src.contains("uVigSwitch")) return;
                 String patched = injectShader(src, String.valueOf(param.args[0]));
-                if (patched != null) param.setResult(patched);
+                if (patched == null) patched = src;
+                String m9 = LeicaAwbSampler.inject(patched);
+                if (m9 != null) patched = m9;
+                String soft = SoftLightPreview.inject(patched);
+                if (soft != null) patched = soft;
+                if (patched != src) param.setResult(patched);
             }
         });
         XposedBridge.hookMethod(symbols.method("GlShader.use"), new XC_MethodHook() {
@@ -222,6 +243,8 @@ public final class MasterPhysicalVignette {
                     }
                 }
                 if (u.enable >= 0) applyUniforms(u, ctx, classLoader);
+                LeicaAwbSampler.onShaderUse(program, u.basicTone);
+                SoftLightPreview.onShaderUse(program, u.basicTone);
             }
         });
         if (symbols.has("GlShader.setInt")) {
@@ -343,8 +366,9 @@ public final class MasterPhysicalVignette {
             double aspect = currentAspect(classLoader);
             double halfLongMm = aspect >= 4.0 / 3.0 ? HALF_LONG_43 : HALF_SHORT_43 * aspect;
             double halfShortMm = aspect >= 4.0 / 3.0 ? HALF_LONG_43 / aspect : HALF_SHORT_43;
-            float sx = (float) (halfLongMm / Math.max(focal, 1.0));
-            float sy = (float) (halfShortMm / Math.max(focal, 1.0));
+            float lens = vigFocalMm > 0f ? vigFocalMm : focal;
+            float sx = (float) (halfLongMm / Math.max(lens, 1.0));
+            float sy = (float) (halfShortMm / Math.max(lens, 1.0));
             float vigGain = computeVigGain(sx, sy);
             if (u.lastEnable != 1) {
                 GLES20.glUniform1i(u.enable, 1);
@@ -354,6 +378,11 @@ public final class MasterPhysicalVignette {
                 GLES20.glUniform2f(u.scale, sx, sy);
                 u.lastSx = sx;
                 u.lastSy = sy;
+            }
+            float exponent = vigExponent;
+            if (u.exp >= 0 && Math.abs(exponent - u.lastExp) > 1e-4f) {
+                GLES20.glUniform1f(u.exp, exponent);
+                u.lastExp = exponent;
             }
             if (u.gain >= 0 && Math.abs(vigGain - u.lastGain) > 1e-4f) {
                 GLES20.glUniform1f(u.gain, vigGain);

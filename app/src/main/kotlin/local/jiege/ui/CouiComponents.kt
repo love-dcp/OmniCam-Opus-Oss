@@ -590,27 +590,88 @@ internal fun UiGroup(
     val colors = CouiPageDefaults.themeColors()
     val topSpacing = if (title.isNullOrEmpty()) CouiPageDefaults.groupSpacing else CouiPageDefaults.categoryTopSpacing
     Column(modifier.fillMaxWidth().padding(top = topSpacing)) {
-        if (!title.isNullOrEmpty()) {
-            Row(
-                Modifier.padding(horizontal = 32.dp, vertical = 8.dp).heightIn(min = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = title,
-                    kind = CouiTextKind.GroupTitle,
-                    color = colors.summary,
-                    modifier = Modifier.weight(1f).semantics { heading() },
-                    textAlign = TextAlign.Start,
-                )
-                headerActions()
-            }
-        }
+        if (!title.isNullOrEmpty()) UiGroupTitle(title, headerActions)
         Column(
             Modifier.padding(horizontal = CouiPageDefaults.horizontalMargin).fillMaxWidth()
                 .clip(UiCardShape).background(colors.card),
             content = content,
         )
         if (!footer.isNullOrEmpty()) Footer(text = footer, color = colors.summary)
+    }
+}
+
+@Composable
+private fun UiGroupTitle(title: String, headerActions: @Composable RowScope.() -> Unit = {}) {
+    val colors = CouiPageDefaults.themeColors()
+    Row(
+        Modifier.padding(horizontal = 32.dp, vertical = 8.dp).heightIn(min = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            kind = CouiTextKind.GroupTitle,
+            color = colors.summary,
+            modifier = Modifier.weight(1f).semantics { heading() },
+            textAlign = TextAlign.Start,
+        )
+        headerActions()
+    }
+}
+
+/**
+ * A UiGroup whose rows are separate lazy items: the card is drawn row by row (the first rounds its top, the last its bottom).
+ * A group of many rows (the imported LUTs) as one clipped Column is one layer taller than the GPU's texture limit (8192 px on
+ * the PMA110), and the rows past that limit stop taking touches.
+ */
+internal fun androidx.compose.foundation.lazy.LazyListScope.uiGroupRows(
+    key: String,
+    title: String? = null,
+    footer: String? = null,
+    count: Int,
+    row: @Composable ColumnScope.(Int) -> Unit,
+) {
+    item(key = "${key}_head") {
+        val topSpacing = if (title.isNullOrEmpty()) CouiPageDefaults.groupSpacing else CouiPageDefaults.categoryTopSpacing
+        Column(Modifier.fillMaxWidth().padding(top = topSpacing)) {
+            if (!title.isNullOrEmpty()) UiGroupTitle(title)
+        }
+    }
+    for (index in 0 until count) {
+        item(key = "${key}_row_$index") {
+            val colors = CouiPageDefaults.themeColors()
+            val shape = remember(index == 0, index == count - 1) { UiCardSegmentShape(index == 0, index == count - 1) }
+            Column(
+                Modifier.padding(horizontal = CouiPageDefaults.horizontalMargin).fillMaxWidth()
+                    .clip(shape).background(colors.card),
+            ) {
+                row(index)
+                if (index < count - 1) UiDivider()
+            }
+        }
+    }
+    if (!footer.isNullOrEmpty()) {
+        item(key = "${key}_foot") { Footer(text = footer, color = CouiPageDefaults.themeColors().summary) }
+    }
+}
+
+/** UiCardShape cut to one row of a card: the corners of the rows in between are square. */
+private class UiCardSegmentShape(private val roundTop: Boolean, private val roundBottom: Boolean) : androidx.compose.ui.graphics.Shape {
+    override fun createOutline(
+        size: Size,
+        layoutDirection: LayoutDirection,
+        density: androidx.compose.ui.unit.Density,
+    ): androidx.compose.ui.graphics.Outline {
+        if (roundTop && roundBottom) return UiCardShape.createOutline(size, layoutDirection, density)
+        val bounds = Rect(Offset.Zero, size)
+        if (!roundTop && !roundBottom) return androidx.compose.ui.graphics.Outline.Rectangle(bounds)
+        // The full card shape on a box taller than the row, moved so that only the wanted pair of corners falls inside it.
+        val extra = 4f * UiCardShape.radius.value * density.density
+        val tall = (UiCardShape.createOutline(Size(size.width, size.height + extra), layoutDirection, density)
+            as androidx.compose.ui.graphics.Outline.Generic).path
+        if (!roundTop) tall.translate(Offset(0f, -extra))
+        val row = Path().apply { addRect(bounds) }
+        val cut = Path.combine(androidx.compose.ui.graphics.PathOperation.Intersect, tall, row)
+        return androidx.compose.ui.graphics.Outline.Generic(cut)
     }
 }
 

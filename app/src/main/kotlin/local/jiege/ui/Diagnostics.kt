@@ -123,20 +123,30 @@ internal class InjectionState(
         /**
          * Whether the KernelSU module is actually mounted.
          *
-         * <p>Two probes, because the two profiles mount different things. Both bind the camera
-         * config files out of the module directory, and on PMA110 the engine library is bound over
-         * /odm/lib64/libAlgoInterface.so as well. PKJ110 deliberately keeps the stock X8U engine
+         * <p>Two probes plus a fallback, because the two profiles mount different things. Both bind the
+         * camera config files out of the module directory, and on PMA110 the engine library is bound
+         * over /odm/lib64/libAlgoInterface.so as well. PKJ110 deliberately keeps the stock X8U engine
          * library (post-mount.sh: "X8U keeps its stock algo libraries"), so probing that library
          * alone reported "未挂载" on a perfectly mounted X8U - measured 2026-11-29, with all three
-         * /odm/etc/camera/config files bound and the camera hooks live.
+         * /odm/etc/camera/config files bound and the camera hooks live. When neither device differs -
+         * a VFS redirector keeps the directory's device - the files only the module adds decide.
          */
         private fun moduleMounted(): Boolean =
             bound("/odm/etc/camera/config/camera_unit_config", "/odm/etc/camera/config")
                 || bound("/odm/lib64/libAlgoInterface.so", "/odm/lib64")
+                || present("/odm/etc/camera/meishe_lut/polaroid_sdr.mslut",
+                    "/odm/lib64/libBasicTonePhotoX10.so")
 
         /** A bind mount from the module directory lives on a different device than its parent. */
         private fun bound(path: String, parent: String): Boolean = try {
             Os.stat(path).st_dev != Os.stat(parent).st_dev
+        } catch (_: Exception) {
+            false
+        }
+
+        /** Files only the module adds, for a VFS redirector that keeps the directory's device. */
+        private fun present(vararg paths: String): Boolean = try {
+            paths.all { Os.stat(it).st_size > 0L }
         } catch (_: Exception) {
             false
         }

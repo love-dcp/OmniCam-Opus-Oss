@@ -43,6 +43,7 @@
 #include <sys/system_properties.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -57,8 +58,10 @@
 #include <thread>
 #include <vector>
 
+#include "cl_api.h"
 #include "hncs_grain.h"
 #include "x100vi_grain.h"
+#include "master_core.h"
 #include "native_hooks.h"
 #include "soft_light_curve.h"
 #include "soft_light_weights.h"
@@ -78,6 +81,26 @@ std::atomic<bool> gMasterMode{false};  // the camera is in 大师模式; every o
 std::atomic<bool> gNoLocalContrast{false};  // setting: captures with a replaced soft light skip the fusion
 std::atomic<bool> gCaptureSoft{false};  // the capture HDRTransform is working on carries a replaced soft light
 std::atomic<int> gLevels{0};  // replaced levels, bit = ProMist type; a clear bit leaves the stock soft light
+// The replaced soft light the preview shows (from its Meishe render) and the one latched for the capture at the shutter.
+// The filter of the capture being processed: the preview's soft light when the shutter was pressed.
+std::atomic<const SoftFilter *> gPreviewFilter{nullptr};
+std::atomic<const SoftFilter *> gCaptureFilter{nullptr};
+// The camera's own soft light choice (FilterPresenter): the Meishe effect stops being called when it is turned off, so
+// gPreviewFilter alone would keep the last soft light.
+std::atomic<bool> gStockOn{false};
+
+// The photo editor re-renders a JPEG: it has no linear light, so it scatters the HLG frame it is given.
+bool inGallery() {
+    static const bool gallery = [] {
+        char cmd[128] = {};
+        if (FILE *f = std::fopen("/proc/self/cmdline", "re")) {
+            std::fread(cmd, 1, sizeof(cmd) - 1, f);
+            std::fclose(f);
+        }
+        return std::strstr(cmd, "gallery") != nullptr;
+    }();
+    return gallery;
+}
 
 // SMsEffectParam: the ProMist switch and type.
 constexpr size_t kSoftEnable = 0x48;
@@ -106,7 +129,9 @@ private:
     uint8_t *flag_;
 };
 
-enum Transfer { kSrgb, kHlg };
+// kBuiltin: the master LMT's input code (the HybridRaw builtin curve over linear light with the sensor clip at 1), the preview's
+// BasicTone input.
+enum Transfer { kSrgb, kHlg, kBuiltin };
 
 // Per-level, per-channel weights for an image of this diagonal. Beyond the end of the table the
 // pyramid base moves up one level per doubling of the focal length.
@@ -142,7 +167,9 @@ LevelWeights levelWeights(const SoftFilter &f, float diagonalPx, int builtLevels
 }
 
 // Light of a clipped source over its recorded value: the HDF only, 1 elsewhere.
-float sourceGain(const SoftFilter &f) { return &f == &kHdf ? kSourceGain : 1.0f; }
+// On the LMT's input (kBuiltin, and the capture's ProProc source) the clip is the Hybrid Raw's, which lit white surfaces do not
+// reach, so every filter takes it; on the HLG output white surfaces reach the clip too and only the HDF does.
+float sourceGain(const SoftFilter &f, Transfer tr) { return tr == kBuiltin || &f == &kHdf ? kSourceGain : 1.0f; }
 
 // Pyramid level (1 = half size) whose texels average about kSourceDeg, for this image diagonal.
 int sourceLevel(const SoftFilter &f, float diagonalPx, int builtLevels) {
@@ -189,7 +216,7 @@ inline void shoulder(float rgb[3], float top) {
 }
 
 // Stops below the clip where the boost starts: the top half stop of the frame, the shoulder knee on display white.
-inline float boostStops(Transfer tr) { return tr == kHlg ? 0.5f : -std::log2(kShoulder); }
+inline float boostStops(Transfer tr) { return tr == kSrgb ? -std::log2(kShoulder) : 0.5f; }
 
 // Scatter source: pixels near the clip scaled up, gain times at the clip.
 inline void boostClipped(float rgb[3], float log2Top, float stops, float gain) {
@@ -477,7 +504,7 @@ void scatterImage(Img &img, const SoftFilter &filter, Transfer tr, const YuvCodi
     std::vector<Image> levels;
     {
         int w = l0.w, h = l0.h;
-        float log2Top = std::log2(topOf(tr)), stops = boostStops(tr), boost = sourceGain(filter);
+        float log2Top = std::log2(topOf(tr)), stops = boostStops(tr), boost = sourceGain(filter, tr);
         auto fetch0 = [&](int x, int y, float v[3]) {
             l0.get(x, y, v);
             boostClipped(v, log2Top, stops, boost);
@@ -490,7 +517,7 @@ void scatterImage(Img &img, const SoftFilter &filter, Transfer tr, const YuvCodi
     }
     int built = int(levels.size());
     LevelWeights lw = levelWeights(filter, std::hypot(float(l0.w), float(l0.h)), built);
-    float gain = sourceGain(filter), log2Top = std::log2(topOf(tr));
+    float gain = sourceGain(filter, tr), log2Top = std::log2(topOf(tr));
     int gateLevel = sourceLevel(filter, std::hypot(float(l0.w), float(l0.h)), built);
     Image gate;
     if (gain > 1.0f) gate = levels[gateLevel - 1];
@@ -616,7 +643,7 @@ float curveAt(int row, float pos) {
 }
 vec3 decode(vec3 v) {
     v = clamp(v, 0.0, 1.0);
-    if (uHlg == 1) {
+    if (uHlg >= 1) {
         float n = float(textureSize(uCurve, 0).x - 1);
         return vec3(curveAt(0, v.r * n), curveAt(0, v.g * n), curveAt(0, v.b * n));
     }
@@ -630,6 +657,11 @@ float encodeHlg(float e) {
 }
 vec3 encode(vec3 e) {
     if (uHlg == 1) return vec3(encodeHlg(e.r), encodeHlg(e.g), encodeHlg(e.b));
+    if (uHlg == 2) {
+        float n = float(textureSize(uCurve, 0).x - 1);
+        vec3 q = sqrt(clamp(e, 0.0, 1.0)) * n;
+        return vec3(curveAt(1, q.r), curveAt(1, q.g), curveAt(1, q.b));
+    }
     e = clamp(e, 0.0, 1.0);
     return mix(12.92 * e, 1.055 * pow(e, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, e));
 }
@@ -699,16 +731,37 @@ uniform float uTop;
 uniform sampler2D uGate;   // pyramid level averaging the source neighbourhood
 uniform vec2 uFullTexel;
 uniform vec3 uSource;      // log2 clip, gate stops, core gain at the clip (1 = off)
+// Cubic B-spline of the gate level (uHlg 2, the LMT's input, as the capture's ProProc pass does it).
+vec3 gateAt(vec2 uv) {
+    if (uHlg != 2) return texture(uGate, uv).rgb;
+    vec2 size = vec2(textureSize(uGate, 0));
+    vec2 t = uv * size - 0.5;
+    vec2 i = floor(t), f = t - i;
+    vec2 f2 = f * f, f3 = f2 * f;
+    vec2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0, w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+    vec2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0, w3 = f3 / 6.0;
+    vec2 g0 = w0 + w1, g1 = w2 + w3;
+    vec2 h0 = (i - 0.5 + w1 / g0) / size, h1 = (i + 1.5 + w3 / g1) / size;
+    return g0.y * (g0.x * texture(uGate, vec2(h0.x, h0.y)).rgb + g1.x * texture(uGate, vec2(h1.x, h0.y)).rgb) +
+           g1.y * (g0.x * texture(uGate, vec2(h0.x, h1.y)).rgb + g1.x * texture(uGate, vec2(h1.x, h1.y)).rgb);
+}
 vec3 scatterAt(ivec2 p, out vec3 e) {
     vec2 centre = vec2(p) + 0.5;
     float k = 1.0;
     if (uSource.z > 1.0) {
-        vec3 m = texture(uGate, centre * uFullTexel).rgb;
+        vec3 m = gateAt(centre * uFullTexel);
         float t = clamp((log2(max(max(m.r, max(m.g, m.b)), 1e-6)) - (uSource.x - uSource.y)) / uSource.y, 0.0, 1.0);
         k = 1.0 + (uSource.z - 1.0) * t;
     }
     e = texelFetch(uLinear, p, 0).rgb;
     vec3 acc = (uCore * k * e + tentUp(uUp1, uUp1Texel, centre)) / uTransmission;
+    if (uHlg == 2) {
+        // The LMT's input is past the CCM: the added light rolls off on its largest channel, all three alike, as the capture does.
+        float nAcc = max(acc.r, max(acc.g, acc.b)), nE = max(e.r, max(e.g, e.b));
+        if (nAcc <= uShoulder) return acc;
+        float comp = uShoulder + (uTop - uShoulder) * tanh((nAcc - uShoulder) / (uTop - uShoulder));
+        return acc * mix(1.0, comp / nAcc, clamp((nAcc - nE) / nAcc, 0.0, 1.0));
+    }
     float peak = max(acc.r, max(acc.g, acc.b));
     float comp = peak <= uShoulder ? peak : uShoulder + (uTop - uShoulder) * tanh((peak - uShoulder) / (uTop - uShoulder));
     return acc * (comp / max(peak, 1e-6));
@@ -897,6 +950,7 @@ struct Target {
 
 struct GlPipeline {
     GLuint linearize = 0, down = 0, up = 0, composite = 0, vao = 0, fbo = 0, curve = 0;
+    GLuint builtinCurve = 0;  // the master builtin curve (kBuiltin), made once the master engine has loaded
     GLuint linearizeYuv = 0, outLuma = 0, outChroma = 0;  // capture frames: planes in, planes out
     int w = 0, h = 0;
     Target l0;
@@ -1033,6 +1087,22 @@ void drawInto(GlPipeline &p, GLuint tex, int w, int h) {
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
+GLuint curveFor(GlPipeline &p, Transfer tr) {
+    if (tr != kBuiltin) return p.curve;
+    if (!p.builtinCurve) {
+        constexpr int n = 4096;
+        std::vector<float> rows(2 * n);
+        if (!mastercolor::builtinSoftCurves(n, rows.data(), rows.data() + n)) return 0;
+        glGenTextures(1, &p.builtinCurve);
+        glBindTexture(GL_TEXTURE_2D, p.builtinCurve);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, n, 2);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, n, 2, GL_RED, GL_FLOAT, rows.data());
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    }
+    return p.builtinCurve;
+}
+
 void bindTex(int unit, GLuint tex) {
     glActiveTexture(GL_TEXTURE0 + unit);
     glBindTexture(GL_TEXTURE_2D, tex);
@@ -1096,7 +1166,7 @@ GLint loc(GLuint program, const char *name) {
 }
 
 void setCurveUniforms(GLuint prog, Transfer tr) {
-    glUniform1i(loc(prog, "uHlg"), tr == kHlg ? 1 : 0);
+    glUniform1i(loc(prog, "uHlg"), tr == kHlg ? 1 : tr == kBuiltin ? 2 : 0);
     glUniform1i(loc(prog, "uCurve"), 2);
     glUniform3f(loc(prog, "uCurveLimits"), kSoftLog2SceneMin, kSoftLog2SceneMax, kSoftSceneToHlg[0]);
 }
@@ -1107,7 +1177,7 @@ void buildPyramid(GlPipeline &p, int w, int h, const SoftFilter &filter, Transfe
     glUniform1i(loc(p.down, "uSrc"), 0);
     const Target *src = &p.l0;
     for (auto &level : p.levels) {
-        glUniform3f(loc(p.down, "uBoost"), std::log2(topOf(tr)), boostStops(tr), src == &p.l0 ? sourceGain(filter) : 1.0f);
+        glUniform3f(loc(p.down, "uBoost"), std::log2(topOf(tr)), boostStops(tr), src == &p.l0 ? sourceGain(filter, tr) : 1.0f);
         glUniform2f(loc(p.down, "uSrcTexel"), 1.0f / src->w, 1.0f / src->h);
         bindTex(0, src->tex);
         drawInto(p, level.tex, level.w, level.h);
@@ -1148,11 +1218,11 @@ void bindScatter(GlPipeline &p, GLuint prog, int w, int h, const SoftFilter &fil
     glUniform1f(loc(prog, "uTop"), topOf(tr));
     glUniform1i(loc(prog, "uGate"), 3);
     glUniform2f(loc(prog, "uFullTexel"), 1.0f / w, 1.0f / h);
-    glUniform3f(loc(prog, "uSource"), std::log2(topOf(tr)), kSourceStops, sourceGain(filter));
+    glUniform3f(loc(prog, "uSource"), std::log2(topOf(tr)), kSourceStops, sourceGain(filter, tr));
     bindTex(3, p.levels[gateLevel - 1].tex);
     bindTex(0, p.l0.tex);
     bindTex(1, p.ups[0].tex);
-    bindTex(2, p.curve);
+    bindTex(2, curveFor(p, tr));
 }
 
 // Scatters srcTex into dstTex (RGBA8, same size): the filter's input frame goes in, the scattered frame
@@ -1174,7 +1244,7 @@ void scatterTexture(GLuint srcTex, GLuint dstTex, int w, int h, const SoftFilter
     glUseProgram(p.linearize);
     glUniform1i(loc(p.linearize, "uSrc"), 0);
     setCurveUniforms(p.linearize, tr);
-    bindTex(2, p.curve);
+    bindTex(2, curveFor(p, tr));
     bindTex(0, srcTex);
     drawInto(p, p.l0.tex, w, h);
 
@@ -1208,6 +1278,32 @@ GLuint scatterScratch(int w, int h) {
     s.w = w;
     s.h = h;
     return s.tex;
+}
+
+// ---- preview: the master BasicTone draw, on the LMT's input --------------------------------------
+//
+// The BasicTone shader (SoftLightPreview.java injects it) has a stage switch: stage 1 outputs the code it is about to send through the
+// LMT, stage 2 reads that code from uSoftTex instead. Before the stock draw, the same draw is issued at stage 1 into a code frame of
+// our own; the frame is decoded through the builtin curve to the linear light the capture's ProProc scatters (the clip at 1),
+// scattered by the same passes, and encoded back; the stock draw then runs at stage 2 and the LMT, every look and everything after
+// see the scattered light, as the capture does.
+
+struct PreviewFrames {
+    GLuint fbo = 0;
+    Target code, scattered;
+    int w = 0, h = 0;
+    GLint savedFbo = 0, savedViewport[4] = {}, savedUnit15 = 0;
+};
+std::map<EGLContext, PreviewFrames> gPreviewFrames;
+constexpr int kPreviewUnit = 15;
+
+PreviewFrames *previewFrames() {
+    EGLContext ctx = eglGetCurrentContext();
+    return ctx == EGL_NO_CONTEXT ? nullptr : &gPreviewFrames[ctx];
+}
+
+const SoftFilter *previewFilter() {
+    return gMasterMode.load() && gStockOn.load() && !inGallery() ? gPreviewFilter.load() : nullptr;
 }
 
 // ---- capture: the same passes on the GPU, in a context of our own -----------------------------
@@ -1314,7 +1410,7 @@ bool runYuv(const YuvPlanes &f, const SoftFilter &filter, Transfer tr) {
     glUseProgram(p.linearizeYuv);
     setYuvUniforms(p.linearizeYuv, f, scale);
     setCurveUniforms(p.linearizeYuv, tr);
-    bindTex(2, p.curve);
+    bindTex(2, curveFor(p, tr));
     drawInto(p, p.l0.tex, w, h);
 
     buildPyramid(p, w, h, filter, tr);
@@ -1446,6 +1542,300 @@ void grainHardwareBuffer(AHardwareBuffer *ahb, Transfer tr, YuvCoding coding) {
     AHardwareBuffer_unlock(ahb, nullptr);
 }
 
+// ---- capture: the master ProProc pass, on the linear light -------------------------------------
+//
+// A clipped source is brighter than recorded through every filter: on the linear light the clip is the Hybrid Raw's (grey + 5.9
+// stops), which lit white surfaces do not reach, so black and white mist take the HDF's source gain too.
+// Before the frame's first tile, the whole ProProc source (demosaiced camera RGB before white balance, half, interleaved, the
+// sensor clip at maxValue) is scattered in place in the camera's own OpenCL context: the same pyramid as above, with the clip at 1
+// and no transfer function, so the halo is made of the light the sensor received, whatever look the LMT then gives the frame.
+
+const char kProProcSource[] = R"softcl(
+inline float3 lvl(__global const half* L, int w, int h, int x, int y) {
+    x = clamp(x, 0, w - 1); y = clamp(y, 0, h - 1);
+    return vload_half4(y * w + x, L).xyz;
+}
+// Bilinear at edge coordinates (q.x, q.y) of a level (texel centres at i + 0.5), clamped.
+inline float3 bil(__global const half* L, int w, int h, float qx, float qy) {
+    float tx = qx - 0.5f, ty = qy - 0.5f;
+    int x0 = (int)floor(tx), y0 = (int)floor(ty);
+    float fx = tx - (float)x0, fy = ty - (float)y0;
+    return mix(mix(lvl(L, w, h, x0, y0), lvl(L, w, h, x0 + 1, y0), fx), mix(lvl(L, w, h, x0, y0 + 1), lvl(L, w, h, x0 + 1, y0 + 1), fx), fy);
+}
+// The light a source pixel scatters: white balanced and held at the white the frame renders, so a source that clipped in one
+// channel (green first, on the sensor) scatters as the white it is shown as, not in the colour of its unclipped channels.
+inline float3 srcAt(__global const half* S, int stride, int w, int h, int x, int y, float inv, float4 g) {
+    x = clamp(x, 0, w - 1); y = clamp(y, 0, h - 1);
+    return min(vload_half3(y * stride + x, S) * inv * g.xyz, (float3)(1.f));
+}
+inline float3 boost(float3 v, float4 b) {   // b: log2 clip, ramp stops, gain at the clip
+    float peak = max(v.x, max(v.y, v.z));
+    float t = clamp((log2(max(peak, 1e-6f)) - (b.x - b.y)) / b.y, 0.f, 1.f);
+    return v * (1.f + (b.z - 1.f) * t);
+}
+// 2x2 mean around edge coordinate (X, Y) of the source.
+inline float3 srcTap(__global const half* S, int stride, int w, int h, int X, int Y, float inv, float4 g, float4 b) {
+    float3 m = (srcAt(S, stride, w, h, X - 1, Y - 1, inv, g) + srcAt(S, stride, w, h, X, Y - 1, inv, g) +
+                srcAt(S, stride, w, h, X - 1, Y, inv, g) + srcAt(S, stride, w, h, X, Y, inv, g)) * 0.25f;
+    return boost(m, b);
+}
+inline float3 lvlTap(__global const half* L, int w, int h, int X, int Y) {
+    return (lvl(L, w, h, X - 1, Y - 1) + lvl(L, w, h, X, Y - 1) + lvl(L, w, h, X - 1, Y) + lvl(L, w, h, X, Y)) * 0.25f;
+}
+#define DOWN13(T) \
+    float3 a = T(cx, cy) * 0.125f; \
+    a += (T(cx - 1, cy - 1) + T(cx + 1, cy - 1) + T(cx - 1, cy + 1) + T(cx + 1, cy + 1)) * 0.125f; \
+    a += (T(cx - 2, cy - 2) + T(cx + 2, cy - 2) + T(cx - 2, cy + 2) + T(cx + 2, cy + 2)) * 0.03125f; \
+    a += (T(cx - 2, cy) + T(cx + 2, cy) + T(cx, cy - 2) + T(cx, cy + 2)) * 0.0625f;
+
+__kernel void sl_down_src(__global const half* S, int stride, int sw, int sh, float inv, float4 g, float4 b, __global half* D, int dw, int dh) {
+    int x = get_global_id(0), y = get_global_id(1);
+    if (x >= dw || y >= dh) return;
+    int cx = 2 * x + 1, cy = 2 * y + 1;
+#define T_SRC(X, Y) srcTap(S, stride, sw, sh, X, Y, inv, g, b)
+    DOWN13(T_SRC)
+    vstore_half4((float4)(a, 0.f), y * dw + x, D);
+}
+__kernel void sl_copy(__global const half* S, __global half* D, uint n) {
+    uint i = get_global_id(0);
+    if (i < n) vstore_half4(vload_half4(i, S), i, D);
+}
+__kernel void sl_down(__global const half* S, int sw, int sh, __global half* D, int dw, int dh) {
+    int x = get_global_id(0), y = get_global_id(1);
+    if (x >= dw || y >= dh) return;
+    int cx = 2 * x + 1, cy = 2 * y + 1;
+#define T_LVL(X, Y) lvlTap(S, sw, sh, X, Y)
+    DOWN13(T_LVL)
+    vstore_half4((float4)(a, 0.f), y * dw + x, D);
+}
+// 2x tent upsample of a coarser level at the centre of fine texel (x, y).
+inline float3 tentUp(__global const half* C, int cw, int ch, int x, int y) {
+    float qx = ((float)x + 0.5f) * 0.5f, qy = ((float)y + 0.5f) * 0.5f;
+    float3 acc = (float3)(0.f);
+    for (int j = -1; j <= 1; j++)
+        for (int i = -1; i <= 1; i++)
+            acc += (i == 0 ? 0.5f : 0.25f) * (j == 0 ? 0.5f : 0.25f) * bil(C, cw, ch, qx + (float)i, qy + (float)j);
+    return acc;
+}
+// U = w * L + tentUp(coarser U), in place over L.
+__kernel void sl_up(__global half* L, int w, int h, float4 weight, __global const half* C, int cw, int ch, int hasCoarser) {
+    int x = get_global_id(0), y = get_global_id(1);
+    if (x >= w || y >= h) return;
+    float3 u = weight.xyz * vload_half4(y * w + x, L).xyz;
+    if (hasCoarser) u += tentUp(C, cw, ch, x, y);
+    vstore_half4((float4)(u, 0.f), y * w + x, L);
+}
+// Cubic B-spline at edge coordinates (qx, qy) of a level: the gate's threshold is steep, and a bilinear level 8 pixels a texel
+// would draw its contour around a source as a polygon, stepped along a diagonal tube.
+inline float4 bsw(float t) {
+    float t2 = t * t, t3 = t2 * t;
+    return (float4)((1.f - 3.f * t + 3.f * t2 - t3), (4.f - 6.f * t2 + 3.f * t3), (1.f + 3.f * t + 3.f * t2 - 3.f * t3), t3) / 6.f;
+}
+inline float3 bspline(__global const half* L, int w, int h, float qx, float qy) {
+    float tx = qx - 0.5f, ty = qy - 0.5f;
+    int x0 = (int)floor(tx), y0 = (int)floor(ty);
+    float4 wx = bsw(tx - (float)x0), wy = bsw(ty - (float)y0);
+    float wxa[4] = {wx.x, wx.y, wx.z, wx.w}, wya[4] = {wy.x, wy.y, wy.z, wy.w};
+    float3 acc = (float3)(0.f);
+    for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 4; i++) acc += wxa[i] * wya[j] * lvl(L, w, h, x0 - 1 + i, y0 - 1 + j);
+    return acc;
+}
+// The pixel through the filter, written back over the source.
+// Works white balanced (g), like the pyramid, and writes back in the source's own units.
+__kernel void sl_final(__global half* S, int stride, int w, int h, float inv, float clip, float4 g, __global const half* U1, int uw, int uh,
+                       __global const half* G, int gw, int gh, float4 core, float4 trans, float4 sh, float4 src,
+                       float4 m0, float4 m1, float4 m2) {
+    int x = get_global_id(0), y = get_global_id(1);
+    if (x >= w || y >= h) return;
+    float k = 1.f;
+    if (src.z > 1.f) {
+        float3 m = bspline(G, gw, gh, ((float)x + 0.5f) * (float)gw / (float)w, ((float)y + 0.5f) * (float)gh / (float)h);
+        float t = clamp((log2(max(max(m.x, max(m.y, m.z)), 1e-6f)) - (src.x - src.y)) / src.y, 0.f, 1.f);
+        k = 1.f + (src.z - 1.f) * t;
+    }
+    // Held at the rendered white like the scattered light: a channel past it (red or blue of a source the sensor clipped in green)
+    // would otherwise keep its ratio through the shoulder and colour the source's core.
+    float3 e = min(vload_half3(y * stride + x, S) * inv * g.xyz, (float3)(1.f));
+    float3 halo = tentUp(U1, uw, uh, x, y);
+    float3 acc = (core.xyz * k * e + halo) / trans.xyz;
+    // The added light rolls off on the largest channel after the CCM, all three scaled alike: no channel reaches the clip on its
+    // own, so the LMT never sees a hue turned by one channel stopping while the others go on, and the light keeps its colour.
+    float knee = sh.x, top = sh.y;
+    float nAcc = max(max(dot(acc, m0.xyz), dot(acc, m1.xyz)), dot(acc, m2.xyz));
+    float nE = max(max(dot(e, m0.xyz), dot(e, m1.xyz)), dot(e, m2.xyz));
+    if (nAcc > knee) {
+        float comp = knee + (top - knee) * tanh((nAcc - knee) / (top - knee));
+        float share = clamp((nAcc - nE) / nAcc, 0.f, 1.f);
+        acc *= mix(1.f, comp / nAcc, share);
+    }
+    vstore_half3(acc / g.xyz * clip, y * stride + x, S);
+}
+)softcl";
+
+struct ProProcProgram {
+    clapi::Api api;
+    void *program = nullptr, *downSrc = nullptr, *down = nullptr, *up = nullptr, *fin = nullptr, *copy = nullptr;
+    explicit ProProcProgram(clapi::Api a) : api(a) {}
+    ~ProProcProgram() {
+        for (void *k : {downSrc, down, up, fin, copy}) if (k) api.releaseKernel(k);
+        if (program) api.releaseProgram(program);
+    }
+};
+
+std::unique_ptr<ProProcProgram> buildProProc(const clapi::Api &api, void *context, void *queue) {
+    using clapi::clOk;
+    void *device = nullptr;
+    if (!clOk(api.queueInfo(queue, 0x1091, sizeof(device), &device, nullptr), "soft light queue device")) return nullptr;
+    const char *text = kProProcSource;
+    int error = 0;
+    auto p = std::make_unique<ProProcProgram>(api);
+    p->program = api.createProgram(context, 1, &text, nullptr, &error);
+    if (!clOk(error, "soft light createProgram")) return nullptr;
+    const void *devices[] = {device};
+    if (!clOk(api.buildProgram(p->program, 1, devices, "-cl-fast-relaxed-math", nullptr, nullptr), "soft light buildProgram")) {
+        char log[4096] = {};
+        api.buildInfo(p->program, device, 0x1183, sizeof(log) - 1, log, nullptr);
+        __android_log_print(ANDROID_LOG_ERROR, TAG, "soft light build log: %s", log);
+        return nullptr;
+    }
+    struct { void **slot; const char *name; } kernels[] = {{&p->downSrc, "sl_down_src"}, {&p->down, "sl_down"}, {&p->up, "sl_up"}, {&p->fin, "sl_final"}, {&p->copy, "sl_copy"}};
+    for (auto &k : kernels) {
+        *k.slot = api.createKernel(p->program, k.name, &error);
+        if (!clOk(error, k.name)) return nullptr;
+    }
+    return p;
+}
+
+struct KernelArgs {
+    const clapi::Api &api;
+    void *kernel;
+    unsigned index = 0;
+    bool ok = true;
+    template <typename T> KernelArgs &operator<<(const T &v) {
+        ok = ok && clapi::clOk(api.setArg(kernel, index, sizeof(T), &v), "soft light arg");
+        index++;
+        return *this;
+    }
+};
+
+struct Float4 { float x, y, z, w; };
+
+}  // namespace
+
+void softLightCaptureProProc(void *engine, const CaptureKernelArgs &builder, const size_t *offset) {
+    using namespace clapi;
+    static std::mutex mutex;
+    static void *lastDst = nullptr;
+    static std::map<void *, std::unique_ptr<ProProcProgram>> programs;
+    const Arg *args = builder.begin;
+    if (builder.end - builder.begin != 43 || !gMasterMode.load()) return;
+    const SoftFilter *filter = gCaptureFilter.load();
+    if (!filter) return;
+    void *dst = scalar<void *>(args[28]);
+    const int firstRow = int(offset ? offset[1] : 0) + scalar<int>(args[29]);
+    std::lock_guard<std::mutex> lock(mutex);
+    if (dst == lastDst && firstRow != 0) return;
+    lastDst = dst;
+    const auto start = std::chrono::steady_clock::now();
+
+    Api api(engine);
+    void *queue = field<void *>(engine, 0x50);
+    void *src = scalar<void *>(args[0]);
+    const int w = scalar<int>(args[1]), h = scalar<int>(args[2]), stride = scalar<int>(args[3]);
+    const float clip = scalar<float>(args[20]);
+    const Float4 gains{scalar<float>(args[12]), 1.0f, scalar<float>(args[13]), 0.0f};
+    if (!(gains.x > 0.0f && gains.z > 0.0f)) return;
+    if (w < 8 || h < 8 || stride < w || !(clip > 0.0f)) return;
+    // The frame the photo shows: ProProc's destination is this share of the source.
+    const float cropW = scalar<float>(args[24]) * w, cropH = scalar<float>(args[25]) * h;
+    const float diagonal = cropW > 0 && cropH > 0 ? std::hypot(cropW, cropH) : std::hypot(float(w), float(h));
+
+    void *context = nullptr;
+    if (!clOk(api.queueInfo(queue, 0x1090, sizeof(context), &context, nullptr), "soft light queue context")) return;
+    auto &program = programs[context];
+    if (!program) program = buildProProc(api, context, queue);
+    if (!program) {
+        programs.erase(context);
+        return;
+    }
+
+    struct Level { void *mem; int w, h; };
+    std::vector<Level> levels;
+    auto release = [&] { for (auto &l : levels) api.releaseMem(l.mem); };
+    int lw = w, lh = h;
+    while (int(levels.size()) < kSoftLevels - 1 && std::min(lw, lh) >= 4) {
+        lw /= 2, lh /= 2;
+        int error = 0;
+        void *mem = api.createBuffer(context, 1, size_t(lw) * lh * 8, nullptr, &error);   // read-write, half4
+        if (!clOk(error, "soft light level")) {
+            release();
+            return;
+        }
+        levels.push_back({mem, lw, lh});
+    }
+    const int built = int(levels.size());
+    const LevelWeights weights = levelWeights(*filter, diagonal, built);
+    const int gateLevel = sourceLevel(*filter, diagonal, built);
+    const float inv = 1.0f / clip;
+    auto run = [&](void *kernel, int gw, int gh, const char *label) {
+        const size_t local[2] = {16, 16};
+        const size_t global[2] = {size_t((gw + 15) / 16 * 16), size_t((gh + 15) / 16 * 16)};
+        return clOk(api.enqueue(queue, kernel, 2, nullptr, global, local, 0, nullptr, nullptr), label);
+    };
+
+    // Down: the first level boosts the light near the clip (the HDF's clipped sources), the rest only blur.
+    const Float4 boost{0.0f, boostStops(kHlg), kSourceGain, 0.0f};
+    bool ok = (KernelArgs{api, program->downSrc} << src << stride << w << h << inv << gains << boost << levels[0].mem << levels[0].w << levels[0].h).ok &&
+              run(program->downSrc, levels[0].w, levels[0].h, "soft light down");
+    for (int i = 1; ok && i < built; i++) {
+        ok = (KernelArgs{api, program->down} << levels[i - 1].mem << levels[i - 1].w << levels[i - 1].h << levels[i].mem << levels[i].w
+                                             << levels[i].h).ok &&
+             run(program->down, levels[i].w, levels[i].h, "soft light down");
+    }
+    // The source gate reads its level before the up chain overwrites it.
+    const Level &gate = levels[gateLevel - 1];
+    void *gateCopy = nullptr;
+    if (ok) {
+        int error = 0;
+        gateCopy = api.createBuffer(context, 1, size_t(gate.w) * gate.h * 8, nullptr, &error);
+        ok = clOk(error, "soft light gate") &&
+             (KernelArgs{api, program->copy} << gate.mem << gateCopy << unsigned(gate.w * gate.h)).ok &&
+             clOk(api.enqueue(queue, program->copy, 1, nullptr, std::array<size_t, 1>{size_t((gate.w * gate.h + 255) / 256 * 256)}.data(),
+                              std::array<size_t, 1>{256}.data(), 0, nullptr, nullptr), "soft light gate copy");
+    }
+    // Up: U_i = w_i L_i + tent(U_i+1), coarsest first, in place.
+    for (int i = built; ok && i >= 1; i--) {
+        const Level &l = levels[i - 1];
+        const bool coarser = i < built;
+        const Level &c = coarser ? levels[i] : l;
+        ok = (KernelArgs{api, program->up} << l.mem << l.w << l.h << Float4{weights.w[0][i], weights.w[1][i], weights.w[2][i], 0} << c.mem
+                                           << c.w << c.h << int(coarser)).ok &&
+             run(program->up, l.w, l.h, "soft light up");
+    }
+    if (ok) {
+        const float top = 1.0f;
+        const Float4 core{weights.core[0] + weights.w[0][0], weights.core[1] + weights.w[1][0], weights.core[2] + weights.w[2][0], 0};
+        const Float4 trans{weights.transmission[0], weights.transmission[1], weights.transmission[2], 0};
+        const Float4 shoulderAt{kShoulder * top, top, 0, 0};
+        const Float4 source{std::log2(top), kSourceStops, kSourceGain, 0};
+        std::array<float, 9> m{};
+        ok = clOk(api.read(queue, scalar<void *>(args[17]), 1, 0, sizeof(m), m.data(), 0, nullptr, nullptr), "soft light CCM");
+        const Float4 m0{m[0], m[1], m[2], 0}, m1{m[3], m[4], m[5], 0}, m2{m[6], m[7], m[8], 0};
+        ok = ok && (KernelArgs{api, program->fin} << src << stride << w << h << inv << clip << gains << levels[0].mem << levels[0].w << levels[0].h
+                                            << gateCopy << gate.w << gate.h << core << trans << shoulderAt << source << m0 << m1 << m2).ok &&
+             run(program->fin, w, h, "soft light final") && clOk(api.finish(queue), "soft light finish");
+    }
+    if (gateCopy) api.releaseMem(gateCopy);
+    release();
+    __android_log_print(ANDROID_LOG_INFO, TAG, "capture %s %dx%d (crop diagonal %.0f px, %d levels, gate %d, focal %.0f mm): %s in %lld ms",
+                        filter == &kHdf ? "HDF" : filter == &kBlackMist ? "black mist" : "white mist", w, h, double(diagonal), built, gateLevel,
+                        double(gFocalMm.load()), ok ? "scattered" : "FAILED",
+                        (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+}
+
+namespace {
+
 // ---- hooks -----------------------------------------------------------------------------------
 
 // SMsGPUTextureInfo: texture id, width, height, -, format, primaries, transfer (2 = HLG), -.
@@ -1469,8 +1859,14 @@ RenderHdrTexture origHdrTexture;
 int hookHdrTexture(void *core, void *effect, const GpuTextureInfo *in, unsigned n, GpuTextureInfo *out, const void *param,
                    const void *metadata, int flags) {
     const SoftFilter *filter = filterFor(param);
+    if (!inGallery()) gPreviewFilter.store(filter);
     Transfer tr;
     if (!filter || !in || n < 1 || !out || !transferOf(out->transfer, tr)) return origHdrTexture(core, effect, in, n, out, param, metadata, flags);
+    if (!inGallery()) {
+        // The camera's preview was scattered on the LMT's input, in the BasicTone draw.
+        StockSoftOff off(param);
+        return origHdrTexture(core, effect, in, n, out, param, metadata, flags);
+    }
     // The soft light acts on the light reaching the filter: scatter the input frame, then let the
     // filter (look, palette, film) render it.
     GLuint scattered = scatterScratch(int(in[0].width), int(in[0].height));
@@ -1493,6 +1889,11 @@ int renderHardwareBuffer(void *core, void *effect, const HardwareBufferInfo *in,
     Transfer tr;
     gCaptureSoft.store(filter != nullptr);
     if (!filter || !in || n < 1 || !in[0].buffer || !out || !out->buffer || !transferOf(uint32_t(in[0].transfer), tr)) {
+        return origHardwareBuffer(core, effect, in, n, out, param, metadata, flags);
+    }
+    if (!inGallery()) {
+        // The camera's own captures were scattered on their linear light in ProProc.
+        StockSoftOff off(param);
         return origHardwareBuffer(core, effect, in, n, out, param, metadata, flags);
     }
     AHardwareBuffer_Desc desc{};
@@ -1571,67 +1972,6 @@ bool readHostFrame(const void *element, HostFrame &f) {
     return true;
 }
 
-struct HostCopy {
-    std::unique_ptr<uint8_t[]> y, uv;
-};
-
-// Scatters a private copy of the frame; false leaves the stock path.
-bool scatterHostFrame(const HostFrame &f, const SoftFilter &filter, HostCopy &copy) {
-    if ((f.type != kYuvP010 && f.type != kYuvNv21) || !f.y || !f.uv || f.w < 16 || f.h < 16 || f.yStride < uint32_t(f.w) ||
-        f.uvStride < uint32_t(f.w)) {
-        __android_log_print(ANDROID_LOG_WARN, TAG, "host: frame left to the stock soft light (type %d, %dx%d, strides %u/%u)", f.type, f.w, f.h,
-                            f.yStride, f.uvStride);
-        return false;
-    }
-    size_t ySize = size_t(f.yStride) * f.h, uvSize = size_t(f.uvStride) * ((f.h + 1) / 2);
-    copy.y.reset(new (std::nothrow) uint8_t[ySize]);
-    copy.uv.reset(new (std::nothrow) uint8_t[uvSize]);
-    if (!copy.y || !copy.uv) {
-        __android_log_print(ANDROID_LOG_ERROR, TAG, "host: input copy not allocatable (%zu bytes)", ySize + uvSize);
-        return false;
-    }
-    auto start = std::chrono::steady_clock::now();
-    std::memcpy(copy.y.get(), f.y, ySize);
-    std::memcpy(copy.uv.get(), f.uv, uvSize);
-    YuvCoding coding = yuvCoding(f.matrix, f.range);
-    __android_log_print(ANDROID_LOG_INFO, TAG, "host capture %dx%d %s, matrix %d range %d, focal %.0f mm", f.w, f.h,
-                        f.type == kYuvP010 ? "P010" : "NV21", f.matrix, f.range, double(gFocalMm.load()));
-    if (f.type == kYuvP010) {
-        P010Image img;
-        img.w = f.w & ~1;
-        img.h = f.h & ~1;
-        img.yBase = copy.y.get();
-        img.yStride = f.yStride;
-        img.uBase = copy.uv.get();
-        img.vBase = copy.uv.get() + 2;
-        img.uStride = img.vStride = f.uvStride;
-        img.uPixel = img.vPixel = 4;
-        img.c = coding;
-        img.detectJustification();
-        if (!scatterYuvGpu({true, img.yBase, img.uBase, f.yStride, f.uvStride, img.w, img.h, img.c}, filter, kHlg)) {
-            scatterImage(img, filter, kHlg, img.c);
-        }
-    } else {
-        Nv21Image img(copy.y.get(), f.yStride, copy.uv.get(), f.uvStride, f.w & ~1, f.h & ~1, coding);
-        if (!scatterYuvGpu({false, copy.y.get(), copy.uv.get(), f.yStride, f.uvStride, img.w, img.h, img.c}, filter, kHlg)) {
-            scatterImage(img, filter, kHlg, img.c);
-        }
-    }
-    __android_log_print(ANDROID_LOG_INFO, TAG, "host capture took %lld ms", (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - start).count());
-    return true;
-}
-
-// The input array element of an info array call, pointing at the scattered copy.
-struct HostElement {
-    uint8_t bytes[kHostElement];
-    void point(const HostCopy &copy) {
-        uint8_t *y = copy.y.get(), *uv = copy.uv.get();
-        std::memcpy(bytes + 0x00, &y, sizeof y);
-        std::memcpy(bytes + 0x08, &uv, sizeof uv);
-    }
-};
-
 void grainHostFrame(const HostFrame &f, Transfer tr) {
     if ((f.type != kYuvP010 && f.type != kYuvNv21) || !f.y || !f.uv || f.w < 16 || f.h < 16) {
         __android_log_print(ANDROID_LOG_WARN, TAG, "hncs grain host skip: type=%d ptr=%p/%p %dx%d",
@@ -1670,30 +2010,11 @@ int hookPlain(void *core, void *effect, const void *in, const void *out, int typ
               int flags) {
     const SoftFilter *filter = filterFor(param);
     gCaptureSoft.store(filter != nullptr);
-    HostFrame f;
-    HostCopy copy;
+    // GR captures were scattered on their linear light in ProProc: only the stock ProMist is kept off here.
     int ret;
-    if (filter && in && out) {
-        // The frame is described by the first 0x30 bytes and the arguments.
-        uint8_t element[kHostElement] = {};
-        std::memcpy(element, in, 0x30);
-        std::memcpy(element + 0x30, &w, sizeof w);
-        std::memcpy(element + 0x34, &h, sizeof h);
-        std::memcpy(element + 0x38, &type, sizeof type);
-        std::memcpy(element + 0x44, &matrix, sizeof matrix);
-        std::memcpy(element + 0x48, &range, sizeof range);
-        readHostFrame(element, f);
-        if (scatterHostFrame(f, *filter, copy)) {
-            uint8_t patched[0x30];
-            std::memcpy(patched, in, sizeof patched);
-            uint8_t *y = copy.y.get(), *uv = copy.uv.get();
-            std::memcpy(patched + 0x00, &y, sizeof y);
-            std::memcpy(patched + 0x08, &uv, sizeof uv);
-            StockSoftOff off(param);
-            ret = origPlain(core, effect, patched, out, type, matrix, range, param, w, h, flags);
-        } else {
-            ret = origPlain(core, effect, in, out, type, matrix, range, param, w, h, flags);
-        }
+    if (filter) {
+        StockSoftOff off(param);
+        ret = origPlain(core, effect, in, out, type, matrix, range, param, w, h, flags);
     } else {
         ret = origPlain(core, effect, in, out, type, matrix, range, param, w, h, flags);
     }
@@ -1716,15 +2037,10 @@ RenderHostBuffer origHostBuffer;
 int hookHostBuffer(void *core, void *effect, const void *in, unsigned n, const void *out, const void *param, int flags) {
     const SoftFilter *filter = filterFor(param);
     gCaptureSoft.store(filter != nullptr);
-    HostFrame f;
-    HostCopy copy;
     int ret;
-    if (filter && in && out && n == 1 && readHostFrame(in, f) && scatterHostFrame(f, *filter, copy)) {
-        HostElement element;
-        std::memcpy(element.bytes, in, kHostElement);
-        element.point(copy);
+    if (filter) {
         StockSoftOff off(param);
-        ret = origHostBuffer(core, effect, element.bytes, n, out, param, flags);
+        ret = origHostBuffer(core, effect, in, n, out, param, flags);
     } else {
         ret = origHostBuffer(core, effect, in, n, out, param, flags);
     }
@@ -1744,15 +2060,10 @@ RenderHdrHostBuffer origHdrHostBuffer;
 int hookHdrHostBuffer(void *core, void *effect, const void *in, unsigned n, const void *out, const void *param, const void *meta, int flags) {
     const SoftFilter *filter = filterFor(param);
     gCaptureSoft.store(filter != nullptr);
-    HostFrame f;
-    HostCopy copy;
     int ret;
-    if (filter && in && out && n == 1 && readHostFrame(in, f) && scatterHostFrame(f, *filter, copy)) {
-        HostElement element;
-        std::memcpy(element.bytes, in, kHostElement);
-        element.point(copy);
+    if (filter) {
         StockSoftOff off(param);
-        ret = origHdrHostBuffer(core, effect, element.bytes, n, out, param, meta, flags);
+        ret = origHdrHostBuffer(core, effect, in, n, out, param, meta, flags);
     } else {
         ret = origHdrHostBuffer(core, effect, in, n, out, param, meta, flags);
     }
@@ -1890,4 +2201,84 @@ extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_softlight_SoftLight_nati
 extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_softlight_SoftLight_nativeSetX100viGrain(
     JNIEnv *, jclass, jboolean masterMode, jboolean enabled, jint strength, jint size, jboolean isAcros) {
     x100vi_grain::setX100viGrainState(masterMode, enabled, strength, size, isAcros);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_softlight_SoftLight_nativeLatchCapture(JNIEnv *, jclass) {
+    const SoftFilter *f = gMasterMode.load() && gStockOn.load() ? gPreviewFilter.load() : nullptr;
+    gCaptureFilter.store(f);
+    __android_log_print(ANDROID_LOG_INFO, TAG, "capture request: %s", !f ? "no replaced soft light" : f == &kHdf ? "HDF" : f == &kBlackMist ? "black mist" : "white mist");
+}
+
+extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_softlight_SoftLight_nativeSetStockOn(JNIEnv *, jclass, jboolean on) {
+    if (gStockOn.exchange(on) != bool(on)) __android_log_print(ANDROID_LOG_INFO, TAG, "camera soft light %s", on ? "on" : "off");
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_local_jiege_hook_softlight_SoftLightPreview_nativeActive(JNIEnv *, jclass) {
+    return previewFilter() != nullptr;
+}
+
+// Before the stage-1 draw: our code frame is bound in place of the target, at the target's size.
+extern "C" JNIEXPORT jboolean JNICALL Java_local_jiege_hook_softlight_SoftLightPreview_nativeBegin(JNIEnv *, jclass, jint locStage) {
+    PreviewFrames *f = previewFrames();
+    if (!f || !previewFilter()) return false;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &f->savedFbo);
+    glGetIntegerv(GL_VIEWPORT, f->savedViewport);
+    const int w = f->savedViewport[0] + f->savedViewport[2], h = f->savedViewport[1] + f->savedViewport[3];
+    if (w < 16 || h < 16) return false;
+    if (f->w != w || f->h != h) {
+        if (f->code.tex) glDeleteTextures(1, &f->code.tex);
+        if (f->scattered.tex) glDeleteTextures(1, &f->scattered.tex);
+        GLint bound;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+        f->code = makeTarget(w, h);
+        f->scattered = makeTarget(w, h);
+        glBindTexture(GL_TEXTURE_2D, bound);
+        f->w = w, f->h = h;
+        __android_log_print(ANDROID_LOG_INFO, TAG, "preview frames %dx%d", w, h);
+    }
+    if (!f->fbo) glGenFramebuffers(1, &f->fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, f->fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, f->code.tex, 0);
+    GLfloat clear[4];
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, clear);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glClearColor(clear[0], clear[1], clear[2], clear[3]);
+    glUniform1i(locStage, 1);
+    return true;
+}
+
+// After the stage-1 draw: scatters the code frame and sets the stock draw to read it.
+extern "C" JNIEXPORT jboolean JNICALL Java_local_jiege_hook_softlight_SoftLightPreview_nativeScatter(JNIEnv *, jclass, jint locStage,
+                                                                                                    jint locTex) {
+    PreviewFrames *f = previewFrames();
+    const SoftFilter *filter = previewFilter();
+    glBindFramebuffer(GL_FRAMEBUFFER, f ? f->savedFbo : 0);
+    if (!f || !filter) {
+        glUniform1i(locStage, 0);
+        return false;
+    }
+    glViewport(f->savedViewport[0], f->savedViewport[1], f->savedViewport[2], f->savedViewport[3]);
+    scatterTexture(f->code.tex, f->scattered.tex, f->w, f->h, *filter, kBuiltin);
+    GLint active;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+    glActiveTexture(GL_TEXTURE0 + kPreviewUnit);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &f->savedUnit15);
+    glBindTexture(GL_TEXTURE_2D, f->scattered.tex);
+    glActiveTexture(active);
+    glUniform1i(locTex, kPreviewUnit);
+    glUniform1i(locStage, 2);
+    return true;
+}
+
+// After the stock draw.
+extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_softlight_SoftLightPreview_nativeEnd(JNIEnv *, jclass, jint locStage) {
+    glUniform1i(locStage, 0);
+    PreviewFrames *f = previewFrames();
+    if (!f) return;
+    GLint active;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+    glActiveTexture(GL_TEXTURE0 + kPreviewUnit);
+    glBindTexture(GL_TEXTURE_2D, f->savedUnit15);
+    glActiveTexture(active);
 }
