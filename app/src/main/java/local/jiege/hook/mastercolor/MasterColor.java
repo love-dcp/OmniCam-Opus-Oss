@@ -145,8 +145,21 @@ public final class MasterColor {
         }
     }
 
+    /** Diagnostic: read a uniform grid of the preview's source texture (persist.omnicam.leicaawbcal=1). */
+    private static boolean leicaAwbCalibrate() {
+        try {
+            Class<?> properties = Class.forName("android.os.SystemProperties");
+            Object value = properties.getMethod("get", String.class, String.class)
+                .invoke(null, "persist.omnicam.leicaawbcal", "0");
+            return "1".equals(String.valueOf(value).trim());
+        } catch (Throwable error) {
+            return false;
+        }
+    }
+
     /** Runs the preview sampler for the model the look asks for; another model's windows are not this model's. */
     private static void syncAwbSampler() {
+        LeicaAwbSampler.setCalibrate(inMaster && enabled && leicaAwbCalibrate());
         if (!inMaster || !enabled || !leicaAwbPreview()) {
             // A load for another mode: stop sampling, but keep the windows already taken. Clearing them here made the
             // model flip 1 -> 0 -> 1 on every preview refresh and the samples never reached the key.

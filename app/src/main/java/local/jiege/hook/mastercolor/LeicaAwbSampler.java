@@ -30,7 +30,10 @@ final class LeicaAwbSampler {
         "vec4 leicaWindow() {\n" +
         "    ivec2 p = ivec2(gl_FragCoord.xy);\n" +
         "    highp vec2 c, d;\n" +
-        "    if (uLeicaSample == 1) {\n" +
+        "    if (uLeicaSample == 9) {\n" +
+        "        c = vec2((float(p.x) + 0.5) / 29.0, (float(p.y) + 0.5) / 19.0);\n" +
+        "        d = vec2(0.0);\n" +
+        "    } else if (uLeicaSample == 1) {\n" +
         "        int i = clamp(p.y, 0, 18);\n" +
         "        bool isB = p.x >= 29;\n" +
         "        int j = clamp(isB ? (p.x - 29) : p.x, 0, 28);\n" +
@@ -51,6 +54,14 @@ final class LeicaAwbSampler {
         "}\n\n";
 
     private static volatile int model;   // 0 off, 1 M9, 2 M240, 3 M10-R
+    /** Calibration: read a uniform grid of the source texture instead of a camera's windows. */
+    private static volatile boolean calibrate;
+    private static long lastGridLog;
+
+    static void setCalibrate(boolean on) {
+        calibrate = on;
+        lastGridLog = 0;
+    }
     /**
      * BasicTone program and its uLeicaSample location, kept until its draw. Shared, not per thread: the hook that
      * sees the program and the draw itself did not always run on the same thread here, and a per-thread value then
@@ -94,7 +105,7 @@ final class LeicaAwbSampler {
     }
 
     static void onShaderUse(int program, boolean basicTone) {
-        if (model == 0 || !basicTone || program <= 0) {
+        if ((model == 0 && !calibrate) || !basicTone || program <= 0) {
             pendingProgram = null;
             return;
         }
@@ -112,7 +123,7 @@ final class LeicaAwbSampler {
     static void installCamera() {
         XC_MethodHook draw = new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                final int m = model;
+                final int m = calibrate ? 9 : model;
                 if (m == 0 || inPass.get() != null) return;
                 int[] p = pendingProgram;
                 if (!loggedDraw) {
@@ -129,6 +140,23 @@ final class LeicaAwbSampler {
                 }
                 pendingProgram = null;
                 float[] samples = nativeDrain(m);
+                final long gridNow = System.currentTimeMillis();
+                if (calibrate && samples != null && samples.length >= 29 * 19 * 3
+                        && gridNow - lastGridLog > 2000) {
+                    lastGridLog = gridNow;
+                    // The grid as the shader read it: row 0 first, one character per window.
+                    final String ramp = " .:-=+*#%@";
+                    for (int row = 0; row < 19; row += 2) {
+                        StringBuilder line = new StringBuilder();
+                        for (int col = 0; col < 29; col += 2) {
+                            int w = row * 29 + col;
+                            float lum = 0.299f * samples[3 * w] + 0.587f * samples[3 * w + 1] + 0.114f * samples[3 * w + 2];
+                            int level = Math.max(0, Math.min(9, (int) (lum * 9.99f)));
+                            line.append(ramp.charAt(level));
+                        }
+                        Log.i(TAG, "grid t=" + gridNow + " " + line);
+                    }
+                }
                 if (samples != null) {
                     if (!logged) {
                         logged = true;

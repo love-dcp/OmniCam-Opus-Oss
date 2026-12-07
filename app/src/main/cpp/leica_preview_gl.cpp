@@ -27,8 +27,11 @@ constexpr int kM10rSide = 64;
 constexpr int kFboW = kM10rSide;     // large enough for M9 (58x19), M240 (30x30) and M10-R (64x64)
 constexpr int kFboH = kM10rSide;
 
-int viewportW(int model) { return model == 1 ? kM9Cols * 2 : model == 2 ? kM240Side : kM10rSide; }
-int viewportH(int model) { return model == 1 ? kM9Rows : model == 2 ? kM240Side : kM10rSide; }
+// model 9 is the calibration grid: a uniform 29 x 19 read of the source texture (LeicaAwbSampler.inject).
+constexpr int kCalibModel = 9;
+
+int viewportW(int model) { return model == 1 ? kM9Cols * 2 : model == 2 ? kM240Side : model == kCalibModel ? kM9Cols : kM10rSide; }
+int viewportH(int model) { return model == 1 ? kM9Rows : model == 2 ? kM240Side : model == kCalibModel ? kM9Rows : kM10rSide; }
 
 struct Target {
     bool initTried = false, ok = false;
@@ -123,7 +126,7 @@ void setEnabled(GLenum cap, GLboolean on) {
 // Before the extra draw: binds the sample target and sets uLeicaSample to the model. False when no target can be used.
 extern "C" JNIEXPORT jboolean JNICALL Java_local_jiege_hook_mastercolor_LeicaAwbSampler_nativeBeginPass(JNIEnv *, jclass, jint loc, jint model) {
     Target *t = currentTarget();
-    if (!t || loc < 0 || model < 1 || model > 3 || t->pending) return JNI_FALSE;
+    if (!t || loc < 0 || model < 1 || (model > 3 && model != kCalibModel) || t->pending) return JNI_FALSE;
     if (!t->initTried) init(*t);
     if (!t->ok) return JNI_FALSE;
     PassState &s = pass;
@@ -196,7 +199,10 @@ extern "C" JNIEXPORT jfloatArray JNICALL Java_local_jiege_hook_mastercolor_Leica
                 else dst[ch] = static_cast<const uint8_t *>(mapped)[px * 4 + ch] / 255.0f;
             }
         };
-        if (model == 1) {
+        if (model == kCalibModel) {
+            out.resize(size_t(kM9Windows) * 3);
+            for (int w = 0; w < kM9Windows; w++) readPx(size_t(w), out.data() + size_t(w) * 3);
+        } else if (model == 1) {
             out.resize(size_t(kM9Windows) * 2 * 3);
             for (int i = 0; i < kM9Rows; i++)
                 for (int j = 0; j < kM9Cols; j++) {
