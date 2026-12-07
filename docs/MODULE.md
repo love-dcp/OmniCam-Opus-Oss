@@ -19,6 +19,27 @@ Find X9 Ultra（PMA110，相机 7.006.103）上各项功能的原理与涉及文
 
 3.4.1 起把上游那套原生大师色彩/柔光/风格退回合并前（见 [X8U.md](X8U.md) 末节）之后，同一个动作的表现变成「**不再黑屏，但画面会定住**」——比黑屏好一档，仍然是同一条 SDK 路径。想让入口在切滤镜后自动收起做不到：可见性走 `ColorPaletteMode.lazy` 的 `getValue` 代理，SDK 每次会话只读一次，`GalleryPaletteScope.foreignFilter` 标记因此只能在会话内起作用（代码保留，等哪天 SDK 改成按帧读）。
 
+### 结论：相册调色盘只能用系统 SDK（2026-12-07 定案）
+
+二分到最后一层的结果（同一张大师照片、同一套滑杆）：
+
+| 形态 | 结果 |
+|---|---|
+| **系统 SDK + 模块只回答特性开关** | **标准滤镜与其它滤镜划动都正常** |
+| 系统 SDK + 旧的六个钩子（Opus 原来的做法） | 切滤镜后画面定住 / 黑屏 |
+| 铺入 SDK（自己建 loader，Muse 的做法）+ 钩子全关 | 仍然偏红 |
+| 铺入 SDK + 钩子全开 | 偏红，模块滤镜上时有时无 |
+
+也就是说：**这台固件的相册调色盘只接受「什么都不改」**。模块能做的只有把 `feature_is_support_color_palette` 打开（这台机器 `first_api_level` 是 36，原厂答 false），以及让模块滤镜出现在列表里 —— 后者本来就已在列表中（`gallery MASTER catalog: … already listed 34`），所以不需要再注入。
+
+现在的默认（`GalleryColorPalette.installGallery`）：
+- 不替换 SDK loader，不装 `p010PathOnly` / `restyleDirectly` / `swapSrcInput` / `rotateSrcImageBlock` / `rotateSidewaysSrcDecode` / `alignPaletteOutputGeometry` / `swapOutputWrite` / `replacePassThrough`；
+- 只回答特性开关，并在系统 SDK 的 loader 上装 `GalleryFilters`（模块滤镜进列表；模块滤镜**不提供调色盘**，因为 SDK 颜色表里没有它们的色标行，硬套 default 行会让 AI 链按错误的色标调色）；
+- 相机侧的调色盘（`MasterPalette` → `Lut3dDataManager`）不受影响，一直是正常的 —— 两条链本来就不同：相机是采集管线里的 LUT tone/sat，相册是 SDK + `com.oplus.aiunit.vision` 的选择性调色。
+
+实验开关都保留，换一版固件时不用重编：
+`persist.omnicam.palettesdk=1`（铺入 SDK）、`palettehooks=1`（那六个钩子）、`paletteegl=0`、`paletteswap=0`、`palettehdr=1`、`palettezero=1`、`modulepalette=1`。
+
 相册进程需要看到 `/odm/lib64` 的叠加（`libAlgoInterface`、`libBasicTonePhoto` 的 X10 路由）。Hybrid Mount 把它创建的叠加登记到 KernelSU 的内核卸载名单，名单对档案里“卸载模块”未关的应用生效；档案只在 SukiSU 里改，`pm uninstall-system-updates` 会让 KernelSU 清除应用的档案（内核日志 `KernelSU: prune uid`）。所以 `post-mount.sh` 和 `service.sh` 用 `ksud umount remove /odm/lib64` 把这一项从名单去掉，相册和相机都不依赖档案；`/odm/etc` 下的配置绑定本来就不在名单里。其余叠加（`/system/etc`、`/product/overlay`、`/my_product/vendor`）和 4 个 ISP 绑定仍按原样卸载。`UnmountedGuard.filesMounted` 同时比对 `/odm/etc` 的配置绑定和 `/odm/lib64` 的库绑定，缺任一项时功能停用，诊断页标红。
 相册的滤镜列表来自同一个 SDK 的 `FilterGroupManager`：`GalleryFilters` 在它初始化后把目录里默认开启的模块滤镜追加到普通组和大师组末尾（名称用目录标题，原厂序号不变）；导入滤镜在相机私有目录、相册读不到，不列出；LUT 不在 `/odm/etc/camera/meishe_lut`、`filters_lut` 的也不列出。
 

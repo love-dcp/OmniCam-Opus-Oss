@@ -63,15 +63,19 @@ final class GalleryFilters {
         int added = 0;
         try {
             List<String> types = (List<String>) XposedHelpers.getObjectField(group, "mBackTypeList");
+            int seen = 0, disabled = 0, noLut = 0, present = 0;
             for (FilterEntry entry : FilterCore.get(scope).entries()) {
-                if (!entry.enabled || entry.masterOnly || entry.source == FilterEntry.Source.IMPORTED) continue;
-                if (!lutExists(entry.id)) continue;
+                seen++;
+                if (!entry.enabled || entry.masterOnly || entry.source == FilterEntry.Source.IMPORTED) { disabled++; continue; }
+                if (!lutExists(entry.id)) { noLut++; continue; }
                 registerPalette(entry.id);
-                if (types.contains(entry.id)) continue;
+                if (types.contains(entry.id)) { present++; continue; }
                 String name = entry.title != null ? entry.title : "R.string." + entry.nameResource;
                 XposedHelpers.callMethod(group, "addBack", entry.id, name);
                 added++;
             }
+            Log.i(TAG, "gallery " + scope + " catalog: seen " + seen + ", disabled " + disabled
+                + ", no LUT " + noLut + ", already listed " + present + ", added " + added);
         } catch (Throwable error) {
             Log.e(TAG, "gallery " + scope + " filters failed", error);
         }
@@ -85,9 +89,14 @@ final class GalleryFilters {
     }
 
     /**
-     * The editor opens the palette panel only for types in the SDK's colour tables (hasPalette, get); the
-     * tables are fixed maps without the module's filters. A module filter is answered with the default row
-     * of the table, which keeps the panel and its seek bar drawable.
+     * The editor opens the palette panel only for types in the SDK's colour tables (hasPalette, get);
+     * the tables are fixed maps without the module's filters, and their rows describe the colour stops
+     * of a stock filter. Answering a module filter with the default row therefore told the SDK to grade
+     * around colours that have nothing to do with the module's LUT: on every module filter the palette
+     * drove the frame red and the render came and went (measured 2026-12-07). A module filter has no row
+     * of its own, so it gets no palette - the stock filters keep theirs.
+     *
+     * <p>{@code persist.omnicam.modulepalette=1} restores the default-row answer for experiments.
      */
     private static void hookPaletteTables(ClassLoader loader) {
         String base = "com.oplus.ocs.camera.ipusdk.processunit.filter.palette.";
@@ -97,19 +106,34 @@ final class GalleryFilters {
                 XposedHelpers.findAndHookMethod(cls, "get", String.class, new XC_MethodHook() {
                     @Override protected void afterHookedMethod(MethodHookParam param) {
                         if (param.getResult() != null || !moduleTypes.contains(param.args[0])) return;
+                        if (!modulePalette()) return;
                         param.setResult(XposedHelpers.callStaticMethod(cls, "get", "default"));
                     }
                 });
                 if ("PaletteColorTable".equals(table)) {
                     XposedHelpers.findAndHookMethod(cls, "hasPalette", String.class, new XC_MethodHook() {
                         @Override protected void afterHookedMethod(MethodHookParam param) {
-                            if (moduleTypes.contains(param.args[0])) param.setResult(Boolean.TRUE);
+                            if (moduleTypes.contains(param.args[0]) && modulePalette()) {
+                                param.setResult(Boolean.TRUE);
+                            }
                         }
                     });
                 }
             } catch (Throwable error) {
                 Log.e(TAG, "palette table hook " + table, error);
             }
+        }
+    }
+
+    /** Whether a module filter is answered with the SDK's default palette row (see hookPaletteTables). */
+    private static boolean modulePalette() {
+        try {
+            Class<?> properties = Class.forName("android.os.SystemProperties");
+            Object value = properties.getMethod("get", String.class, String.class)
+                .invoke(null, "persist.omnicam.modulepalette", "0");
+            return "1".equals(String.valueOf(value).trim());
+        } catch (Throwable error) {
+            return false;
         }
     }
 

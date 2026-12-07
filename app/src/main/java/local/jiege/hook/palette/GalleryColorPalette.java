@@ -81,23 +81,47 @@ public final class GalleryColorPalette {
 
     /** Before anything in the gallery touches the camera unit SDK. */
     public static void installGallery(ClassLoader classLoader) {
-        if (!replaceSdkLoader(classLoader)) return;
+        // What works on this firmware is the gallery's own palette: the system SDK, untouched, with the
+        // module doing nothing but answering the feature flag (measured 2026-12-07: stock and other
+        // filters drag correctly). Both of the module's own pipelines broke it - the hooks on the
+        // system SDK froze the picture after a filter switch, and the staged SDK (the same jar through
+        // our own loader) turned every drag red. So that is the default: feature flag, plus the module
+        // filters in the editor's filter list, which carry no palette of their own.
+        //
+        // persist.omnicam.palettesdk=1 brings the staged SDK back, palettehooks=1 the six editor hooks;
+        // both stay for a firmware where they can be made to work.
+        boolean staged = "1".equals(prop("persist.omnicam.palettesdk", "0"));
+        if (staged && !replaceSdkLoader(classLoader)) return;
         try {
             XposedBridge.hookMethod(Symbols.get().method("Config.getBoolean"), new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
                     if (FEATURE.equals(param.args[0])) param.setResult(Boolean.TRUE);
                 }
             });
+            if (!staged) {
+                ClassLoader sdk = systemSdkLoader(classLoader);
+                if (sdk != null) GalleryFilters.install(sdk);
+                Log.i(TAG, "gallery palette: system SDK, feature flag + module filters only"
+                    + (sdk == null ? " (SDK loader not found, filters not added)" : ""));
+                return;
+            }
             GalleryPaletteScope.install(classLoader);
             // Muse's line does not clear the photo's HDR transform data, and with the staged SDK the
             // palette result comes out red when it is cleared (measured 2026-12-07). Opt-in only.
             if (!"0".equals(prop("persist.omnicam.palettehdr", "0"))) masterWithoutTransformData(classLoader);
-            rotateSrcImageBlock(classLoader);
-            rotateSidewaysSrcDecode();
-            alignPaletteOutputGeometry(classLoader);
-            swapOutputWrite(classLoader);
-            replacePassThrough(classLoader);
-            Log.i(TAG, "gallery palette editor enabled");
+            // Bisect switch: persist.omnicam.palettehooks=0 installs the staged SDK and nothing else.
+            // The palette turned red the moment this implementation replaced the old one (2026-12-07),
+            // so the six hooks below and the four on the staged loader are toggled one at a time to
+            // find which of them the Find X8 Ultra's gallery cannot take.
+            boolean hooks = !"0".equals(prop("persist.omnicam.palettehooks", "1"));
+            if (hooks) {
+                rotateSrcImageBlock(classLoader);
+                rotateSidewaysSrcDecode();
+                alignPaletteOutputGeometry(classLoader);
+                swapOutputWrite(classLoader);
+                replacePassThrough(classLoader);
+            }
+            Log.i(TAG, "gallery palette editor enabled" + (hooks ? "" : " (hooks off)"));
         } catch (Throwable error) {
             Log.e(TAG, "gallery palette switch hook failed", error);
         }
@@ -218,6 +242,23 @@ public final class GalleryColorPalette {
     }
 
     /** Palette mode without the newer SDK fails every filter render, so the switch follows this. */
+    /**
+     * The loader the gallery itself uses for the camera unit SDK, or null. Its classes are the ones
+     * the editor runs, so the filter list hooks go there when the SDK is not replaced.
+     */
+    private static ClassLoader systemSdkLoader(ClassLoader classLoader) {
+        try {
+            ClassLoader[] loaders = (ClassLoader[]) XposedHelpers.getObjectField(classLoader, "sharedLibraryLoaders");
+            if (loaders == null) return null;
+            for (ClassLoader loader : loaders) {
+                if (loader instanceof BaseDexClassLoader && loader.toString().contains(SDK_JAR)) return loader;
+            }
+        } catch (Throwable error) {
+            Log.i(TAG, "system SDK loader lookup failed: " + error);
+        }
+        return null;
+    }
+
     private static boolean replaceSdkLoader(ClassLoader classLoader) {
         if (!new File(STAGED_SDK).canRead()) {
             Log.i(TAG, "staged camera unit SDK missing: " + STAGED_SDK);
@@ -238,6 +279,10 @@ public final class GalleryColorPalette {
                         p010PathOnly(loaders[i]);
                     } else {
                         Log.i(TAG, "EGL palette path disabled by property");
+                    }
+                    if (!"0".equals(prop("persist.omnicam.palettehooks", "1"))) {
+                        Log.i(TAG, "staged SDK loaded, its hooks off");
+                        return true;
                     }
                     restyleDirectly(loaders[i]);
                     swapSrcInput(loaders[i]);
@@ -307,6 +352,7 @@ public final class GalleryColorPalette {
                         param.setResult(value);
                     }
                 });
+            zeroSdkPanelValues(sdkLoader);
             Log.i(TAG, "gallery palette restyle enabled");
         } catch (Throwable error) {
             Log.e(TAG, "gallery palette restyle hook failed", error);
@@ -921,16 +967,74 @@ public final class GalleryColorPalette {
             Object entity = XposedHelpers.getObjectField(unit, "mRequestEntities");
             Class<?> keys = XposedHelpers.findClass(
                 "com.oplus.ocs.camera.ipusdk.processunit.palette.key.PaletteProcessKeySDK", sdkLoader);
-            return new int[] {
-                intValue(XposedHelpers.callMethod(entity, "getProcessValue",
-                    XposedHelpers.getStaticObjectField(keys, "PALETTE_TONE"))),
-                intValue(XposedHelpers.callMethod(entity, "getProcessValue",
-                    XposedHelpers.getStaticObjectField(keys, "PALETTE_SATURATION"))),
-            };
+            readingPanel.set(Boolean.TRUE);  // see zeroSdkPanelValues: the SDK may read 0
+            try {
+                return new int[] {
+                    intValue(XposedHelpers.callMethod(entity, "getProcessValue",
+                        XposedHelpers.getStaticObjectField(keys, "PALETTE_TONE"))),
+                    intValue(XposedHelpers.callMethod(entity, "getProcessValue",
+                        XposedHelpers.getStaticObjectField(keys, "PALETTE_SATURATION"))),
+                };
+            } finally {
+                readingPanel.set(Boolean.FALSE);
+            }
         } catch (Throwable error) {
             return null;  // keys or entity unavailable: keep the identity bypass
         }
     }
+
+    /**
+     * The palette SDK grades tone and saturation itself as well, on top of the pass-through stage
+     * above, and that second pass is what drove the frame red: its saturation runs on display values
+     * and clips the brightest channel first - the lower the tone slider, the more of the frame sits
+     * there (reported 2026-12-07: "影调越小、饱和度越大，就越偏红"). Both sliders are applied once,
+     * in linear light, by toneSaturation(); the SDK is given 0 for them so it leaves the colour alone.
+     * Its palette LUT selection is untouched.
+     */
+    private static void zeroSdkPanelValues(ClassLoader sdkLoader) {
+        try {
+            Class<?> entity = XposedHelpers.findClass(
+                "com.oplus.ocs.camera.ipusdk.processunit.BaseProcessUnitSDK$ParameterEntity", sdkLoader);
+            int hooked = 0;
+            for (java.lang.reflect.Method method : entity.getDeclaredMethods()) {
+                if (!"getProcessValue".equals(method.getName()) || method.getParameterCount() != 1) continue;
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam param) {
+                        if (Boolean.TRUE.equals(readingPanel.get())) return;
+                        try {
+                            Object name = XposedHelpers.getObjectField(param.args[0], "mKeyName");
+                            String key = String.valueOf(name);
+                            // Dump what the palette actually asks for, once per distinct key: this is
+                            // how the tone/saturation the SDK grades with were found (and how the next
+                            // one will be if these two turn out not to be the whole story).
+                            if (DUMPED_KEYS.add(key) && DUMPED_KEYS.size() <= 60) {
+                                Log.i(TAG, "palette key " + key + " = " + param.getResult());
+                            }
+                            // Opt-in (persist.omnicam.palettezero=1). Measured 2026-12-07: zeroing them
+                            // changed nothing on either render path, so the SDK's colour is not driven
+                            // by these two keys on this build - the switch stays for a future look.
+                            if ("1".equals(prop("persist.omnicam.palettezero", "0"))
+                                    && (key.endsWith("palette_tone") || key.endsWith("palette_saturation"))) {
+                                param.setResult(0);
+                            }
+                        } catch (Throwable ignored) {
+                            // an unknown key shape: leave the stock value
+                        }
+                    }
+                });
+                hooked++;
+            }
+            Log.i(TAG, "palette sliders applied once (SDK reads 0): " + hooked + " accessor(s)");
+        } catch (Throwable error) {
+            Log.i(TAG, "panel value hook unavailable: " + error);
+        }
+    }
+
+    /** Key names already logged by zeroSdkPanelValues, so a drag does not spam the log. */
+    private static final java.util.Set<String> DUMPED_KEYS = new java.util.LinkedHashSet<>();
+
+    /** True only while panelValues() itself reads them (see zeroSdkPanelValues). */
+    private static final ThreadLocal<Boolean> readingPanel = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
     private static int intValue(Object value) {
         return value instanceof Integer ? (Integer) value : 0;
