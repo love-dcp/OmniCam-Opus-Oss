@@ -12,7 +12,7 @@ add_library(jiege_native SHARED
     raw_dump.cpp
     ccm_dump.cpp
     hdrt_dump.cpp
-    hdr_master.cpp
+    hncs_hdrt.cpp
     gr_basictone.cpp
     pop_path_remap.cpp
     natural_mode.cpp
@@ -41,12 +41,7 @@ add_library(jiege_native SHARED
     style_m9.cpp
     style_m240.cpp
     style_m10r.cpp
-    leica_wb.cpp
-    leica_frame.cpp
-    leica_capture.cpp
-    leica_preview_gl.cpp
     style_basic.cpp
-    style_log.cpp
     style_adobe.cpp
     style_stock.cpp
     master_dt.cpp

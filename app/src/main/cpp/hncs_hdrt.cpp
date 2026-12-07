@@ -1,4 +1,4 @@
-#include "hdr_master.h"
+#include "hncs_hdrt.h"
 
 #include <android/log.h>
 #include <errno.h>
@@ -12,18 +12,21 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include "master_core.h"
 #include "master_math.h"
-#include "master_style.h"
-#include "native_hooks.h"
 
-namespace hdr_master {
+bool masterColorMasterMode();
+bool masterColorLook(std::string &look, float &toneWeight, float &colourWeight, mastercolor::Params &params);
+
+namespace hncs_hdrt {
 namespace {
 
-constexpr const char *kTag = "HdrMaster";
+constexpr const char *kTag = "HncsHdrt";
+constexpr double kSdrShoulderKnee = 0.35;
 constexpr double kGainMapMax = 5.0;
 
 struct NativeHandle {
@@ -86,6 +89,16 @@ struct MappedDma {
     }
 };
 
+bool isHncsFullActive() {
+    if (!masterColorMasterMode()) return false;
+    std::string look;
+    float tw = 1.0f, cw = 1.0f;
+    mastercolor::Params params;
+    if (!masterColorLook(look, tw, cw, params)) return false;
+    bool isHncs = (look == "hncs" || look.rfind("hncs_", 0) == 0);
+    return isHncs && tw >= 0.999f && cw >= 0.999f;
+}
+
 int detectP010Shift(const uint8_t *yBase, int w, int h, int stride) {
     for (int r = 0; r < h; r += 97) {
         const auto *row = reinterpret_cast<const uint16_t *>(yBase + size_t(r) * stride);
@@ -100,9 +113,7 @@ int detectP010Shift(const uint8_t *yBase, int w, int h, int stride) {
 
 void afterMasterTransform(void *in, void *out, void *param, void *bufs) {
     if (!in || !out || !param || !bufs) return;
-    const std::shared_ptr<const mastercolor::HdrTail> tail = masterColorHdrTail();
-    if (!tail) return;
-    const double peak = tail->peak();
+    if (!isHncsFullActive()) return;
 
     const void *inImg = fieldAt<const void *>(in, 0);
     Geometry gi = geometryAt(inImg);
@@ -178,9 +189,19 @@ void afterMasterTransform(void *in, void *out, void *param, void *bufs) {
                     const double hB = std::clamp(yVal + bOff, 0.0, 1.0);
                     const double hG = std::clamp((yVal - 0.299 * hR - 0.114 * hB) * 1.703578, 0.0, 1.0);
 
-                    Vec3 sdrLin, hdr;
-                    tail->split({hlgInv(hR) * peak, hlgInv(hG) * peak, hlgInv(hB) * peak}, sdrLin, hdr);
+                    const double hdr[3] = {
+                        hlgInv(hR) * kHncsHdrPeak,
+                        hlgInv(hG) * kHncsHdrPeak,
+                        hlgInv(hB) * kHncsHdrPeak,
+                    };
 
+                    const double lum = hdr[0] * kP3Luma[0] + hdr[1] * kP3Luma[1] + hdr[2] * kP3Luma[2];
+                    Vec3 sdrLin{0.0, 0.0, 0.0};
+                    if (lum > 0.0) {
+                        const double lumSdr = shoulderC1(lum, kSdrShoulderKnee);
+                        const double scale = lumSdr / lum;
+                        sdrLin = pullToP3Gamut({hdr[0] * scale, hdr[1] * scale, hdr[2] * scale}, 1.0);
+                    }
 
                     const double enc[3] = {
                         srgbEncodeLin(sdrLin[0]),
@@ -237,4 +258,4 @@ void afterMasterTransform(void *in, void *out, void *param, void *bufs) {
                         gi.w, gi.h, ms, hasGain ? 1 : 0, shift);
 }
 
-}  // namespace hdr_master
+}  // namespace hncs_hdrt

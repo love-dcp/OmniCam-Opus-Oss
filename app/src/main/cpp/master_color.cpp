@@ -1,4 +1,4 @@
-// Master mode: live master-colour look (HNCS, Lumix, film, Canon, Darktable, Leica) in place of the stock master LMT.
+// Master mode: live master-colour look (HNCS, Lumix, film, Canon, Darktable, Leica M9) in place of the stock master LMT.
 //
 // Capture (BasicTone, gr_basictone.cpp): getLmtParams reads the frame's CCT, CCM and luxindex;
 // processCore picks the path from the input size (thumbnail 1280x960 vs full); loadLut points the
@@ -41,7 +41,6 @@
 #include <utility>
 #include <vector>
 
-#include "leica_capture.h"
 #include "master_core.h"
 #include "master_camera_id.h"
 #include "native_hooks.h"
@@ -444,12 +443,6 @@ bool masterColorCaptureInfo(void *frame, int cctFromParams, MasterColorCapture &
         __android_log_print(ANDROID_LOG_ERROR, kTag, "capture: no CCM, stock LMT");
         return false;
     }
-    // The frame's AWB gains (R, Gr, Gb, B) on the sensor RGB, for the styles that render the sensor's own RGB (the Leica cameras).
-    if (m.find(m.metadata, 0x00000002 /* android.colorCorrection.gains */, &e) == 0 && e.count == 4 && e.type == ACAMERA_TYPE_FLOAT && e.data) {
-        const float *g = static_cast<const float *>(e.data);
-        const float green = 0.5f * (g[1] + g[2]);
-        if (green > 0 && g[0] > 0 && g[3] > 0) out.cameraGain = {g[0] / green, 1.0f, g[3] / green};
-    }
     // The frame ID can be the logical camera (0); the result names the sensor used for this frame.
     int32_t frameId;
     std::memcpy(&frameId, static_cast<const char *>(frame) + 0x24, sizeof(frameId));
@@ -469,8 +462,6 @@ bool masterColorCaptureInfo(void *frame, int cctFromParams, MasterColorCapture &
     float lux = -1;
     if (m.get("com.oplus.rawhdr.isp.luxindex", e)) lux = static_cast<const float *>(e.data)[0];
     else if (m.get("com.qti.chi.statsaec.AecLux", e)) lux = static_cast<const float *>(e.data)[0];
-    if (m.find(m.metadata, ACAMERA_SENSOR_TIMESTAMP, &e) == 0 && e.count >= 1) out.timestamp = static_cast<const int64_t *>(e.data)[0];
-    if (m.get(kAecFrameInfoTag, e)) out.bv = aecFrameBv(static_cast<const uint8_t *>(e.data), e.count);
     out.cct = cct;
     out.luxIndex = int(lux);  // fcvtzs, as hybridRawGetMetadataV3
     out.luxBlend = out.luxIndex > 280;
@@ -505,61 +496,6 @@ bool masterColorSceneOfFrame(const float ccm[9], int &cct, std::string &lens) {
     return false;
 }
 
-// The Leica AWB plane point the preview shows now (MasterColor.java, after smoothing); x < 0: none.
-std::atomic<int> previewAwbX{-1}, previewAwbY{-1};
-bool previewAwbPoint(int &x, int &y) {
-    x = previewAwbX.load(), y = previewAwbY.load();
-    return x >= 0 && y >= 0;
-}
-
-extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_mastercolor_MasterColor_nativeSetPreviewAwb(JNIEnv *, jclass, jint x, jint y) {
-    previewAwbX.store(x), previewAwbY.store(y);
-}
-
-namespace {
-// The tail of every capture whose LMT was chosen (null: the stock HDRTransform result stays), newest last, found again by HDRTransform
-// through the frame's sensor timestamp: the settings may have changed since, and a large image is finished in the background.
-struct TailOfFrame {
-    int64_t timestamp;
-    std::shared_ptr<const mastercolor::HdrTail> tail;
-};
-std::mutex tailMutex;
-std::vector<TailOfFrame> tailOfFrames;
-constexpr size_t kTailOfFrames = 48;
-thread_local void *hdrFrame = nullptr;
-std::atomic<void *> quickHdrFrame{nullptr};
-
-void rememberTail(int64_t timestamp, std::shared_ptr<const mastercolor::HdrTail> tail) {
-    std::lock_guard<std::mutex> lock(tailMutex);
-    tailOfFrames.erase(std::remove_if(tailOfFrames.begin(), tailOfFrames.end(), [&](const TailOfFrame &t) { return t.timestamp == timestamp; }),
-                       tailOfFrames.end());
-    if (tailOfFrames.size() >= kTailOfFrames) tailOfFrames.erase(tailOfFrames.begin());
-    tailOfFrames.push_back({timestamp, std::move(tail)});
-}
-}  // namespace
-
-void masterColorSetHdrFrame(void *frame) { hdrFrame = frame; }
-void masterColorSetQuickHdrFrame(void *frame) { quickHdrFrame.store(frame); }
-
-std::shared_ptr<const mastercolor::HdrTail> masterColorHdrTail() {
-    void *frame = hdrFrame ? hdrFrame : quickHdrFrame.load();
-    FrameMeta m;
-    RoEntry e{};
-    if (!frame || !frameMeta(frame, m) || m.find(m.metadata, ACAMERA_SENSOR_TIMESTAMP, &e) != 0 || e.count < 1) {
-        __android_log_print(ANDROID_LOG_ERROR, kTag, "HDRTransform: no frame (%p) or timestamp", frame);
-        return nullptr;
-    }
-    const int64_t timestamp = static_cast<const int64_t *>(e.data)[0];
-    std::lock_guard<std::mutex> lock(tailMutex);
-    for (size_t i = tailOfFrames.size(); i-- > 0;) {
-        if (tailOfFrames[i].timestamp != timestamp) continue;
-        __android_log_print(ANDROID_LOG_INFO, kTag, "HDRTransform: frame %lld, %s", (long long)timestamp, tailOfFrames[i].tail ? "HDR master" : "stock");
-        return tailOfFrames[i].tail;
-    }
-    __android_log_print(ANDROID_LOG_INFO, kTag, "HDRTransform: frame %lld has no master colour LMT", (long long)timestamp);
-    return nullptr;
-}
-
 // Returns the baked directory for this capture, or "" to keep the stock LMT.
 std::string masterColorCaptureDir(const MasterColorCapture &capture, int width, int height) {
     if (inMaster) return {};
@@ -574,36 +510,6 @@ std::string masterColorCaptureDir(const MasterColorCapture &capture, int width, 
     key.look = capture.look;
     key.toneWeight = capture.toneWeight;
     key.colourWeight = capture.colourWeight;
-    // The frame's CCM and AWB gains on the sensor RGB (the Leica styles render the sensor's own RGB) and the Leica auto white balance.
-    // The main image takes them from its ProProc pass (leica_capture.cpp), which made its LMT input from the very source the AWB windows
-    // sample. The thumbnail is baked before the frame's ProProc runs: it takes the frame metadata's and the point the preview showed at
-    // the shutter.
-    const bool firmwareAwb = leicaAwbModel(key.look, key.params) != 0;
-    bool hasPoint = false;
-    int awbX = 0, awbY = 0;
-    key.cameraGain = capture.cameraGain;
-    if (key.path == mastercolor::Path::Main) {
-        LeicaFrame frame;
-        if (leicaCaptureFrame(key, capture.bv, frame)) {
-            key.ccm = frame.ccm;
-            key.cameraGain = frame.gain;
-            hasPoint = frame.hasPoint, awbX = frame.x, awbY = frame.y;
-        } else {
-            __android_log_print(firmwareAwb ? ANDROID_LOG_ERROR : ANDROID_LOG_WARN, kTag, "capture: no ProProc pass for this frame's CCM");
-        }
-    } else {
-        hasPoint = previewAwbPoint(awbX, awbY);
-    }
-    // The firmware AWB has no point for this frame: no table, rather than one under another white.
-    if (firmwareAwb && !hasPoint) {
-        __android_log_print(ANDROID_LOG_ERROR, kTag, "capture: %s has no firmware AWB point, stock LMT", key.look.c_str());
-        inMaster = false;
-        return {};
-    }
-    if (firmwareAwb) {
-        key.params["awb_x"] = float(awbX);
-        key.params["awb_y"] = float(awbY);
-    }
     {
         std::lock_guard<std::mutex> lock(sceneMutex);
         if (sceneOfFrames.size() >= kSceneOfFrames) sceneOfFrames.erase(sceneOfFrames.begin());
@@ -611,7 +517,6 @@ std::string masterColorCaptureDir(const MasterColorCapture &capture, int width, 
     }
     std::string dir = std::string(kLive) + key.name();
     bool ok = ensure(dir, key);
-    rememberTail(capture.timestamp, ok ? mastercolor::hdrTailOf(key) : nullptr);
     __android_log_print(ANDROID_LOG_INFO, kTag,
                         "capture camera=%s lens=%s %dx%d look=%s tone=%.2f colour=%.2f path=%s cct=%d lux=%d blend=%d ccm=[%.4f %.4f %.4f|%.4f %.4f %.4f|%.4f %.4f %.4f] -> %s",
                         capture.cameraId.c_str(), key.lens.c_str(), width, height, key.look.c_str(), key.toneWeight, key.colourWeight, key.path == mastercolor::Path::Main ? "main" : "thumbnail", key.cct, capture.luxIndex,
@@ -720,35 +625,4 @@ extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_mastercolor_MasterColor_
     const bool ok = bytes && mastercolor::readKeyBytes(reinterpret_cast<const uint8_t *>(bytes), size_t(size), key);
     if (bytes) env->ReleaseByteArrayElements(array, bytes, JNI_ABORT);
     if (engine() && ok) mastercolor::warmLook(key, background != JNI_FALSE);
-}
-
-extern "C" JNIEXPORT jintArray JNICALL Java_local_jiege_hook_mastercolor_MasterColor_nativeSolveAwbPreview(
-    JNIEnv *env, jclass, jbyteArray keyBytes, jfloatArray samples, jbyteArray aecFrameInfo) {
-    if (!engine() || !keyBytes || !samples) return nullptr;
-    jsize kSize = env->GetArrayLength(keyBytes);
-    jbyte *kData = env->GetByteArrayElements(keyBytes, nullptr);
-    mastercolor::Key key;
-    bool ok = kData && mastercolor::readKeyBytes(reinterpret_cast<const uint8_t *>(kData), size_t(kSize), key);
-    if (kData) env->ReleaseByteArrayElements(keyBytes, kData, JNI_ABORT);
-    if (!ok) return nullptr;
-    const jsize count = env->GetArrayLength(samples);
-    double bv = NAN;
-    if (aecFrameInfo) {
-        const jsize iSize = env->GetArrayLength(aecFrameInfo);
-        if (jbyte *iData = env->GetByteArrayElements(aecFrameInfo, nullptr)) {
-            bv = aecFrameBv(reinterpret_cast<const uint8_t *>(iData), size_t(iSize));
-            env->ReleaseByteArrayElements(aecFrameInfo, iData, JNI_ABORT);
-        }
-    }
-
-    jfloat *sData = env->GetFloatArrayElements(samples, nullptr);
-    if (!sData) return nullptr;
-    int outX = 0, outY = 0;
-    const bool solved = leicaPreviewAwb(key, sData, size_t(count), bv, outX, outY);
-    env->ReleaseFloatArrayElements(samples, sData, JNI_ABORT);
-    if (!solved) return nullptr;
-    jint out[2] = {outX, outY};
-    jintArray res = env->NewIntArray(2);
-    if (res) env->SetIntArrayRegion(res, 0, 2, out);
-    return res;
 }

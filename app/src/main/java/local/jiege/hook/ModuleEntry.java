@@ -52,7 +52,6 @@ import local.jiege.hook.shutter.CameraSoundForced;
 import local.jiege.hook.shutter.ShutterSound;
 import local.jiege.hook.shutter.ShutterSoundChoice;
 import local.jiege.hook.softlight.SoftLight;
-import local.jiege.hook.softlight.SoftLightPreview;
 import local.jiege.hook.tilt.TiltShiftCapture;
 import local.jiege.hook.tilt.TiltShiftSave;
 import local.jiege.hook.unlock25mp.Unlock25mp;
@@ -244,9 +243,6 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
             Log.guard("XpanViewfinderClean", "xpan viewfinder clean", () -> XpanViewfinderClean.installCamera(classLoader));
             Log.guard("VideoWatermarkGuard", "video watermark guard", () -> VideoWatermarkGuard.installCamera(classLoader));
             Log.guard("SoftLight", "physical soft light", () -> SoftLight.installCamera(classLoader));
-            // 3.4.0: the preview-side soft light pass ships its own install (no class loader:
-            // it only wires the GL preview).
-            Log.guard("SoftLightPreview", "soft light preview", () -> SoftLightPreview.installCamera());
             // The module's own effect values (grain amount / size, contrast) are plain preferences
             // kept per preset, and the preset lifecycle they sit in is stock Java: neither depends on
             // the backend, so this installs on X8U as well. It supplies the ClassLoader the store

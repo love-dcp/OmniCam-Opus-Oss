@@ -32,7 +32,7 @@
 #include <vector>
 
 #include "capture_dump.h"
-#include "hdr_master.h"
+#include "hncs_hdrt.h"
 
 namespace {
 
@@ -132,7 +132,7 @@ struct MasterHook {
     static int call(void *self, void *in, void *out, void *param, void *bufs) {
         int ret = orig(self, in, out, param, bufs);
         if (ret == 0) {
-            hdr_master::afterMasterTransform(in, out, param, bufs);
+            hncs_hdrt::afterMasterTransform(in, out, param, bufs);
             if (captureDumpHdrt()) dump(path, in, out, param, bufs);
         }
         return ret;

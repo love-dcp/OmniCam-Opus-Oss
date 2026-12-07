@@ -1018,3 +1018,25 @@ l0.h0(capMode) = CameraConfig.d("com.oplus.feature.color.palette.support")
 
 实测（3.1.7/533）：切到大师 → 0.5s 内三颗图标已就位且此后不动；切到 POP → 灵感构图 位置不变；
 点入口开盘点 / 点画面收起都正常；成片带调色盘影调（`convertBundleToBasicToneParams tone=…`）。
+
+## 上游 3.3.0 / 3.4.0 的合并范围（2026-12-07）
+
+上游 `benbaobaoshigemi/OmniCam-Opus-Oss` 的 `v3.3.0` / `v3.4.0`（共同祖先 `6a31538`，本地 77 个提交对上游 2 个，
+重叠文件 21 个）已经合进本地线，但**原生的大师色彩 / 柔光 / 风格这一簇整体退回合并前**——它在 X8U 上会坏：
+
+| 症状 | 合并后 | 合并前（本地 3.2.02） |
+|---|---|---|
+| 大师模式**预览发灰** | 出现 | 正常 |
+| 大师模式**调色盘调色不生效**（`MasterPalette: tone env … O=false X=false Y=false m5=null`，重建返回 false） | 出现 | 正常，`O=true` 且 `m5` 有值 |
+
+A/B 做法：把合并前的提交（`local-before-merge`）版本号抬到 630 编一版装上 —— 两样都正常；换回合并版即复现。
+先单独回退 `soft_light.cpp` 不行（上游新加的 `softLightCaptureProProc` 被其它文件引用，链接失败），
+所以按整簇回退：
+
+- 原生：`app/src/main/cpp/{master_color,master_core,master_math,master_style,master_engine,master_styles,style_hncs,style_m9,style_m240,style_m10r,soft_light,film_proproc,gr_basictone,native_hooks,CMakeLists}` 及 `hncs_hdrt.*` 恢复为合并前
+- 上游新增的原生文件删除：`hdr_master.*`（由 `hncs_hdrt.*` 改名而来）、`leica_wb/leica_frame/leica_capture/leica_preview_gl/leica_shoulder`、`style_log.cpp`
+- Java：`hook/mastercolor/**`、`hook/softlight/**`、`hook/master/**`、`hook/gr/**` 恢复为合并前；删除 `LeicaAwbSampler`、`LeicaAwbSmoother`、`SoftLightPreview` 及其在 `ModuleEntry` 的安装
+
+**仍然保留的合并内容**：相册侧（`GalleryColorPalette` 的 `hdr_transform_data` 只对调色盘/滤镜单元清空、`GalleryMoreSeries` 的 Leica 水印背景色逻辑）、`payload` 里新增的 23 个 `log_*` LUT、`module/*.sh` 的上游改动、`docs/MODULE.md` 的上游重写文本、符号表新增的 6 个条目。
+
+结论：上游这条线的原生大师色彩重写面向 PMA110，X8U 上跑不通；要再合，得先让它能在 X8U 上跑，否则只合 Java/payload 部分。

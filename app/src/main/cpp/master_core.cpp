@@ -4,7 +4,6 @@
 // Per lattice node: decode the LMT input code to scene light, the scene front stage (lens profile, master_core.cpp),
 // the look's style plugin (master_style.h), then the output stage inverting display colour into LMT codes.
 #include "master_core.h"
-#include "leica_wb.h"
 #include "master_engine.h"
 #include "master_style.h"
 #include "native_hooks.h"
@@ -256,7 +255,7 @@ uint64_t fnv(const void *data, size_t n, uint64_t h = 1469598103934665603ull) {
 struct SceneLens {
     std::string name;
     float focal = 0, t1 = 0, t2 = 0;
-    Mat3 fm1{}, fm2{}, cm1{}, cm2{};
+    Mat3 fm1{}, fm2{};
     int hue = 0, sat = 0;                 // one value division
     std::vector<float> hs1, hs2;          // HueSatMap 1 / 2, [hue][sat][3]
 };
@@ -275,8 +274,8 @@ bool loadScene(const std::string &path, std::string *error) {
     std::fclose(file);
     size_t at = 8;
     uint32_t version = 0, count = 0;
-    bool ok = blob.size() > 16 && std::memcmp(blob.data(), "MCSCENE2", 8) == 0 && readValue(blob, at, version) &&
-              version == 2 && readValue(blob, at, count) && count >= 1 && count <= 16;
+    bool ok = blob.size() > 16 && std::memcmp(blob.data(), "MCSCENE1", 8) == 0 && readValue(blob, at, version) &&
+              version == 1 && readValue(blob, at, count) && count >= 1 && count <= 16;
     std::vector<SceneLens> lenses;
     for (uint32_t i = 0; ok && i < count; i++) {
         SceneLens l;
@@ -287,8 +286,7 @@ bool loadScene(const std::string &path, std::string *error) {
             at += length;
         }
         ok = ok && readValue(blob, at, l.focal) && readValue(blob, at, l.t1) && readValue(blob, at, l.t2) &&
-             readMat(blob, at, l.fm1) && readMat(blob, at, l.fm2) && readMat(blob, at, l.cm1) && readMat(blob, at, l.cm2) &&
-             readValue(blob, at, hue) && readValue(blob, at, sat) &&
+             readMat(blob, at, l.fm1) && readMat(blob, at, l.fm2) && readValue(blob, at, hue) && readValue(blob, at, sat) &&
              readValue(blob, at, val) && val == 1 && hue >= 2 && hue <= 360 && sat >= 2 && sat <= 64 && l.focal > 0 &&
              l.t1 > 0 && l.t2 > 0 && l.t1 != l.t2;
         l.hue = int(hue);
@@ -364,21 +362,7 @@ Mat3 bradfordWhiteAdapt(double wbTemp, double wbTint) {
     return mul(mul(inv(kBradford), diag), kBradford);
 }
 
-}  // namespace
-
-bool sceneLensProfile(const std::string &lens, leicawb::Profile &p) {
-    for (const SceneLens &l : sceneLenses) {
-        if (l.name != lens) continue;
-        p.cm1 = l.cm1, p.cm2 = l.cm2, p.fm1 = l.fm1, p.fm2 = l.fm2, p.hasFm = true;
-        p.t1 = l.t1, p.t2 = l.t2, p.hd = l.hue, p.sd = l.sat, p.hs1 = l.hs1, p.hs2 = l.hs2, p.hsmSrgb = false;
-        return true;
-    }
-    return false;
-}
-
-namespace {
-
-bool makeFrontStage(const Key &key, FrontStage &fs, bool applyWbAdapt = true) {
+bool makeFrontStage(const Key &key, FrontStage &fs) {
     const std::string &lens = key.lens;
     const std::array<float, 9> &ccmF = key.ccm;
     int cct = key.cct;
@@ -396,7 +380,7 @@ bool makeFrontStage(const Key &key, FrontStage &fs, bool applyWbAdapt = true) {
     for (int i = 0; i < 9; i++) fm[i] = l->fm1[i] * (1 - w) + l->fm2[i] * w;
     double wbTemp = style::param(key, "wb_temp", 0.0f, -800.0f, 800.0f);
     double wbTint = style::param(key, "wb_tint", 0.0f, -50.0f, 50.0f);
-    if (applyWbAdapt && (std::abs(wbTemp) > 0.5 || std::abs(wbTint) > 0.05)) {
+    if (std::abs(wbTemp) > 0.5 || std::abs(wbTint) > 0.05) {
         fm = mul(bradfordWhiteAdapt(wbTemp, wbTint), fm);
     }
     fs.toProPhoto = mul(mul(inv(kProPhotoToXyz), fm), inv(ccm));
@@ -463,7 +447,6 @@ bool sceneLensFor(double equivalentFocal, std::string &lens) {
 
 std::string Key::name() const {
     uint64_t h = fnv(ccm.data(), sizeof(float) * 9);
-    if (cameraGain[1] > 0) h = fnv(cameraGain.data(), sizeof(float) * 3, h);
     h = fnv(lens.data(), lens.size(), h);
     if (look != "hncs") h = fnv(look.data(), look.size(), h);
     for (const auto &[name, value] : params) {
@@ -498,7 +481,7 @@ bool loadEngine(const std::string &path, std::string *error) {
     size_t at = 8;
     uint32_t version = 0, count = 0;
     bool ok = blob.size() > 8 && std::memcmp(blob.data(), "HNCSENG1", 8) == 0 && readValue(blob, at, version) &&
-              version == 6 && readValue(blob, at, d.k) && readValue(blob, at, d.greyScene) &&
+              version == 4 && readValue(blob, at, d.k) && readValue(blob, at, d.greyScene) &&
               readValue(blob, at, d.gw) && readValue(blob, at, d.gh) && readValue(blob, at, d.cbStart) &&
               readValue(blob, at, d.crStart) && readValue(blob, at, d.divFactor) &&
               readValue(blob, at, d.matrixMax) && readValue(blob, at, d.tableMax) && readValue(blob, at, count);
@@ -522,24 +505,11 @@ bool loadEngine(const std::string &path, std::string *error) {
             d.film[i] = v / 65535.0f;
         }
         at += 65536 * 2;
-        uint32_t x2dHue = 0, x2dSat = 0;
         ok = readFloats(blob, at, 1024, d.toneCurve) && readFloats(blob, at, 65536, d.builtin) &&
              readFloats(blob, at, 65536, d.proproc) &&
              readValue(blob, at, d.greyCode) && readValue(blob, at, d.cap) &&
-             readFloats(blob, at, size_t(kLutSize) * kLutSize * kLutSize * 3, d.luxInverse) &&
-             readValue(blob, at, d.x2dT1) && readValue(blob, at, d.x2dT2) &&
-             readMat(blob, at, d.x2dFm1) && readMat(blob, at, d.x2dFm2) &&
-             readValue(blob, at, x2dHue) && readValue(blob, at, x2dSat) &&
-             x2dHue >= 2 && x2dHue <= 360 && x2dSat >= 2 && x2dSat <= 64 &&
-             d.x2dT1 > 0 && d.x2dT2 > 0 && d.x2dT1 != d.x2dT2 &&
-             readFloats(blob, at, size_t(x2dHue) * x2dSat * 3, d.x2dHs1) &&
-             readFloats(blob, at, size_t(x2dHue) * x2dSat * 3, d.x2dHs2) &&
-             readMat(blob, at, d.x2dCm1) && readMat(blob, at, d.x2dCm2) &&
-             readMat(blob, at, d.phocusCamToXyz) &&
-             at == blob.size() && d.k > 0 &&
+             readFloats(blob, at, size_t(kLutSize) * kLutSize * kLutSize * 3, d.luxInverse) && at == blob.size() && d.k > 0 &&
              d.matrices.size() >= 2 && !d.tables.empty() && d.gw >= 2 && d.gh >= 2;
-        d.x2dHue = int(x2dHue);
-        d.x2dSat = int(x2dSat);
     }
     if (!ok) {
         if (error) *error = "malformed engine data (" + std::to_string(blob.size()) + " bytes)";
@@ -572,43 +542,6 @@ bool lookTables(const Key &key, std::vector<std::vector<float>> &tables, int thr
 }
 
 double lmtInputCap() { return engineStore.cap; }
-
-double sensorHeadroom() {
-    const EngineData &d = engineStore;
-    return invertTable(d.builtin.data(), int(d.builtin.size()), d.cap) / invertTable(d.builtin.data(), int(d.builtin.size()), d.greyCode);
-}
-
-std::shared_ptr<const HdrTail> hdrTailOf(const Key &key) {
-    if (key.blended() || !engineReady()) return nullptr;
-    if (const Style *style = styleForId(key.look)) return style->hdrTail(nullptr, key);
-    LoadedLook loaded;
-    return loadLook(key.look, loaded) ? loaded.style->hdrTail(loaded.look, key) : nullptr;
-}
-
-bool decodePreviewCode(const double code[3], double lin[3]) {
-    if (!engineReady() || engineStore.builtin.size() < 2) return false;
-    const EngineData &d = engineStore;
-    for (int c = 0; c < 3; c++)
-        lin[c] = invertTable(d.builtin.data(), int(d.builtin.size()), std::min(std::max(code[c], 0.0), double(d.cap)));
-    return true;
-}
-
-bool builtinSoftCurves(int n, float *decode, float *encode) {
-    if (!engineReady() || n < 2) return false;
-    std::lock_guard<std::mutex> lock(engineMutex);
-    if (!engineOk || engineStore.builtin.size() < 2 || !(engineStore.cap > 0.0f)) return false;
-    const float *tbl = engineStore.builtin.data();
-    const int m = int(engineStore.builtin.size());
-    for (int i = 0; i < n; i++) {
-        const double t = double(i) / double(n - 1);
-        decode[i] = float(invertTable(tbl, m, std::min(t, double(engineStore.cap))));
-        const double pos = t * t * (m - 1);
-        const int k0 = std::min(int(std::floor(pos)), m - 2);
-        const double f = pos - k0;
-        encode[i] = float(tbl[k0] * (1.0 - f) + tbl[k0 + 1] * f);
-    }
-    return true;
-}
 
 bool builtinVignetteLut(float *outCode, int w, int h) {
     if (!engineReady()) return false;
@@ -646,16 +579,6 @@ bool builtinVignetteLut(float *outCode, int w, int h) {
         }
     }
     return true;
-}
-
-bool sceneGreyLuminance(const Key &key, double &y) {
-    if (!engineReady()) return false;
-    const EngineData &d = engineStore;
-    FrontStage front;
-    if (!makeFrontStage(key, front)) return false;
-    const Vec3 grey = frontStage(front, decode(d, key, nullptr, {d.greyCode, d.greyCode, d.greyCode}));
-    y = kProPhotoToXyz[3] * grey[0] + kProPhotoToXyz[4] * grey[1] + kProPhotoToXyz[5] * grey[2];
-    return y > 0;
 }
 
 bool codeLatticeScene(const Key &key, int n, double axisMax, std::vector<double> &scene, std::array<double, 3> &grey) {
@@ -743,21 +666,11 @@ bool bake(const Key &key, std::vector<float> &lut, int threads, const std::vecto
         if (!loadLook(key.look, loaded)) return false;
         style = loaded.style;
     }
-    // A sensor-RGB style handles white balance directly on the sensor, so skip makeFrontStage WB adaptation on greyScene.
-    const bool sensor = style->sensorInput();
+    // The scene front stage hands the style ProPhoto D50 scene light; the style puts the grey where its model wants it.
     FrontStage front;
-    if (!makeFrontStage(key, front, !sensor)) return false;
+    if (!makeFrontStage(key, front)) return false;
     Vec3 greyLin = decode(d, key, nullptr, {d.greyCode, d.greyCode, d.greyCode});
     Vec3 greyScene = frontStage(front, greyLin);
-    // A sensor-RGB style: the inverse CCM, then the frame's AWB gains undone.
-    Mat3 toSensor{};
-    if (sensor) {
-        const Vec3 g = {key.cameraGain[0], key.cameraGain[1], key.cameraGain[2]};
-        if (!(g[0] > 0 && g[1] > 0 && g[2] > 0)) return false;
-        Mat3 ccm;
-        std::copy(key.ccm.begin(), key.ccm.end(), ccm.begin());
-        toSensor = mul(diag(1.0 / g[0], 1.0 / g[1], 1.0 / g[2]), inv(ccm));
-    }
     std::unique_ptr<Renderer> renderer = style->prepare(loaded.look, key, greyScene);
     if (!renderer) return false;
     constexpr int n = kLutSize;
@@ -772,10 +685,9 @@ bool bake(const Key &key, std::vector<float> &lut, int threads, const std::vecto
         if (coupled) return decode(d, key, nullptr, {r / double(n - 1), g / double(n - 1), b / double(n - 1)});
         return {axis[r][0], axis[g][1], axis[b][2]};
     };
-    const bool directHdr = (key.path == Path::Main || key.path == Path::Thumbnail) && !key.blended() && style->hdrTail(loaded.look, key);
+    const bool directHdr = (key.path == Path::Main || key.path == Path::Thumbnail) && !key.blended();
     auto nodeOutput = [&](int r, int g, int b, int &hint, float out[3]) {
-        const Vec3 lin = lattice(r, g, b);
-        const Vec3 scene = sensor ? xform(toSensor, lin) : frontStage(front, lin);
+        Vec3 scene = frontStage(front, lattice(r, g, b));
         if (directHdr && renderer->renderHdr(scene, out)) return;
         float display[3];
         renderer->render(scene, display);
@@ -1003,8 +915,8 @@ double previewDistance(const Key &a, const Key &b) {
 }
 
 
-// MCOLKEYA: magic, path, CCT, CCM, the frame's AWB gains (R, G, B; all 0 when unknown), lux flag, look name, tone and colour
-// weights, lens name, then the style settings: count, and for each a name (length-prefixed) and a float. Written by MasterColor.java.
+// MCOLKEY9: magic, path, CCT, CCM, lux flag, a reserved count (0), look name, tone and colour weights, lens name,
+// then the style settings: count, and for each a name (length-prefixed) and a float. Written by MasterColor.java.
 namespace {
 
 struct Reader {
@@ -1031,9 +943,9 @@ bool readKeyBytes(const uint8_t *data, size_t size, Key &key) {
     Reader in{data, size};
     char magic[8];
     int32_t p = 0, cct = 0, lux = 0;
-    uint32_t settings = 0;
-    bool ok = in.take(magic, 8) && std::memcmp(magic, "MCOLKEYA", 8) == 0 && in.take(&p, 4) && in.take(&cct, 4) &&
-              in.take(key.ccm.data(), 36) && in.take(key.cameraGain.data(), 12) && in.take(&lux, 4) &&
+    uint32_t count = 0, settings = 0;
+    bool ok = in.take(magic, 8) && std::memcmp(magic, "MCOLKEY9", 8) == 0 && in.take(&p, 4) && in.take(&cct, 4) &&
+              in.take(key.ccm.data(), 36) && in.take(&lux, 4) && in.take(&count, 4) && count == 0 &&
               in.string(key.look, 64) && in.take(&key.toneWeight, 4) && in.take(&key.colourWeight, 4) &&
               key.toneWeight >= 0 && key.toneWeight <= 1 && key.colourWeight >= 0 && key.colourWeight <= 1 &&
               in.string(key.lens, 32) && in.take(&settings, 4) && settings <= 32;
@@ -1044,7 +956,6 @@ bool readKeyBytes(const uint8_t *data, size_t size, Key &key) {
         ok = in.string(name, 32) && in.take(&value, 4) && !std::isinf(value);
         if (ok) key.params[name] = value;
     }
-    for (float g : key.cameraGain) ok = ok && std::isfinite(g) && g >= 0;
     if (!ok || in.at != size || p < 0 || p > 2) return false;
     key.path = static_cast<Path>(p);
     key.cct = cct;
