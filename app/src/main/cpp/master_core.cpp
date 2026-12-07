@@ -312,16 +312,6 @@ bool loadScene(const std::string &path, std::string *error) {
 // The lens' whole Adobe Standard profile (ColorMatrix, ForwardMatrix, HueSatMap at both illuminants) for a style
 // that needs the source camera itself (a white balance other than the frame's); false if the lens is unknown or the
 // staged scene.bin is v1, which carries no ColorMatrix.
-bool sceneLensProfile(const std::string &lens, leicawb::Profile &p) {
-    for (const SceneLens &l : sceneLenses) {
-        if (l.name != lens) continue;
-        p.cm1 = l.cm1, p.cm2 = l.cm2, p.fm1 = l.fm1, p.fm2 = l.fm2, p.hasFm = true;
-        p.t1 = l.t1, p.t2 = l.t2, p.hd = l.hue, p.sd = l.sat, p.hs1 = l.hs1, p.hs2 = l.hs2, p.hsmSrgb = false;
-        return true;
-    }
-    return false;
-}
-
 // Post-CCM linear RGB -> scene-linear ProPhoto D50 for one frame: inverse CCM, the lens' ForwardMatrix and
 // HueSatMap, both interpolated at the frame CCT (Adobe Standard profile; tools/mastercolor/scene_front.py).
 struct FrontStage {
@@ -382,7 +372,7 @@ Mat3 bradfordWhiteAdapt(double wbTemp, double wbTint) {
     return mul(mul(inv(kBradford), diag), kBradford);
 }
 
-bool makeFrontStage(const Key &key, FrontStage &fs) {
+bool makeFrontStage(const Key &key, FrontStage &fs, bool applyWbAdapt = true) {
     const std::string &lens = key.lens;
     const std::array<float, 9> &ccmF = key.ccm;
     int cct = key.cct;
@@ -400,7 +390,7 @@ bool makeFrontStage(const Key &key, FrontStage &fs) {
     for (int i = 0; i < 9; i++) fm[i] = l->fm1[i] * (1 - w) + l->fm2[i] * w;
     double wbTemp = style::param(key, "wb_temp", 0.0f, -800.0f, 800.0f);
     double wbTint = style::param(key, "wb_tint", 0.0f, -50.0f, 50.0f);
-    if (std::abs(wbTemp) > 0.5 || std::abs(wbTint) > 0.05) {
+    if (applyWbAdapt && (std::abs(wbTemp) > 0.5 || std::abs(wbTint) > 0.05)) {
         fm = mul(bradfordWhiteAdapt(wbTemp, wbTint), fm);
     }
     fs.toProPhoto = mul(mul(inv(kProPhotoToXyz), fm), inv(ccm));
@@ -452,6 +442,31 @@ bool loadLook(const std::string &name, LoadedLook &out) {
 
 
 }  // namespace
+
+// Linear light of the sensor clip over the frame's 18 % grey.
+double sensorHeadroom() {
+    const EngineData &d = engineStore;
+    return invertTable(d.builtin.data(), int(d.builtin.size()), d.cap) / invertTable(d.builtin.data(), int(d.builtin.size()), d.greyCode);
+}
+
+// The tail of the key's look (Style::hdrTail); null for a blended key and for a look without an HDR master.
+std::shared_ptr<const HdrTail> hdrTailOf(const Key &key) {
+    if (key.blended() || !engineReady()) return nullptr;
+    if (const Style *style = styleForId(key.look)) return style->hdrTail(nullptr, key);
+    LoadedLook loaded;
+    return loadLook(key.look, loaded) ? loaded.style->hdrTail(loaded.look, key) : nullptr;
+}
+
+bool sceneLensProfile(const std::string &lens, leicawb::Profile &p) {
+    for (const SceneLens &l : sceneLenses) {
+        if (l.name != lens) continue;
+        p.cm1 = l.cm1, p.cm2 = l.cm2, p.fm1 = l.fm1, p.fm2 = l.fm2, p.hasFm = true;
+        p.t1 = l.t1, p.t2 = l.t2, p.hd = l.hue, p.sd = l.sat, p.hs1 = l.hs1, p.hs2 = l.hs2, p.hsmSrgb = false;
+        return true;
+    }
+    return false;
+}
+
 
 bool sceneLensFor(double equivalentFocal, std::string &lens) {
     const SceneLens *best = nullptr;
@@ -687,10 +702,21 @@ bool bake(const Key &key, std::vector<float> &lut, int threads, const std::vecto
         style = loaded.style;
     }
     // The scene front stage hands the style ProPhoto D50 scene light; the style puts the grey where its model wants it.
+    // A sensor-RGB style handles white balance directly on the sensor, so skip makeFrontStage WB adaptation on greyScene.
+    const bool sensor = style->sensorInput();
     FrontStage front;
-    if (!makeFrontStage(key, front)) return false;
+    if (!makeFrontStage(key, front, !sensor)) return false;
     Vec3 greyLin = decode(d, key, nullptr, {d.greyCode, d.greyCode, d.greyCode});
     Vec3 greyScene = frontStage(front, greyLin);
+    // A sensor-RGB style: the inverse CCM, then the frame's AWB gains undone.
+    Mat3 toSensor{};
+    if (sensor) {
+        const Vec3 g = {key.cameraGain[0], key.cameraGain[1], key.cameraGain[2]};
+        if (!(g[0] > 0 && g[1] > 0 && g[2] > 0)) return false;
+        Mat3 ccm;
+        std::copy(key.ccm.begin(), key.ccm.end(), ccm.begin());
+        toSensor = mul(diag(1.0 / g[0], 1.0 / g[1], 1.0 / g[2]), inv(ccm));
+    }
     std::unique_ptr<Renderer> renderer = style->prepare(loaded.look, key, greyScene);
     if (!renderer) return false;
     constexpr int n = kLutSize;
@@ -705,9 +731,10 @@ bool bake(const Key &key, std::vector<float> &lut, int threads, const std::vecto
         if (coupled) return decode(d, key, nullptr, {r / double(n - 1), g / double(n - 1), b / double(n - 1)});
         return {axis[r][0], axis[g][1], axis[b][2]};
     };
-    const bool directHdr = (key.path == Path::Main || key.path == Path::Thumbnail) && !key.blended();
+    const bool directHdr = (key.path == Path::Main || key.path == Path::Thumbnail) && !key.blended() && style->hdrTail(loaded.look, key);
     auto nodeOutput = [&](int r, int g, int b, int &hint, float out[3]) {
-        Vec3 scene = frontStage(front, lattice(r, g, b));
+        const Vec3 lin = lattice(r, g, b);
+        const Vec3 scene = sensor ? xform(toSensor, lin) : frontStage(front, lin);
         if (directHdr && renderer->renderHdr(scene, out)) return;
         float display[3];
         renderer->render(scene, display);

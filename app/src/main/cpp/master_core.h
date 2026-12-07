@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,8 @@ struct Profile;
 }
 
 namespace mastercolor {
+
+class HdrTail;   // master_style.h
 
 enum class Path : int { Main = 0, Thumbnail = 1, Preview = 2 };
 
@@ -63,6 +66,10 @@ bool codeLatticeScene(const Key &key, int n, double axisMax, std::vector<double>
 bool linearLatticeScene(const Key &key, int n, double exponent, std::vector<double> &scene, std::array<double, 3> &grey);
 // The largest input code the stock encoding reaches (the sensor clip).
 double lmtInputCap();
+// Linear light of that clip over the frame's 18 % grey.
+double sensorHeadroom();
+// The tail of the key's look (Style::hdrTail); null for a blended key and for a look without an HDR master.
+std::shared_ptr<const HdrTail> hdrTailOf(const Key &key);
 // Precomputes a 2D vignette transfer LUT [cos4 row j in 0..h-1][code col i in 0..w-1] in [0, 1] using the full builtin curve.
 bool builtinVignetteLut(float *outCode, int w, int h);
 // Planes R, G, B, each [B][G][R] with R fastest (BasicTone / CombineLut LMTLut layout).
