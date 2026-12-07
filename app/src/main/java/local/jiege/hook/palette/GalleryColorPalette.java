@@ -59,9 +59,29 @@ public final class GalleryColorPalette {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
                 if (!GalleryPaletteScope.masterPhoto()) return;
                 Object name = XposedHelpers.getObjectField(param.args[0], "mKeyName");
-                if ("hdr_transform_data".equals(name) && withholdsTransformData(param.thisObject)) param.args[1] = new byte[0];
+                if (!"hdr_transform_data".equals(name)) return;
+                if (withholdsTransformData(param.thisObject)) param.args[1] = new byte[0];
             }
         });
+    }
+
+    /**
+     * Diagnosis switch: {@code persist.omnicam.palettestock=1} makes every palette hook behave as if the
+     * module were absent, so a filter-then-drag session can be compared against the stock pipeline.
+     */
+    private static boolean stockPalette() {
+        return "1".equals(prop("persist.omnicam.palettestock", "0"));
+    }
+
+    /** System property read with a fallback, for the diagnosis switches on this path. */
+    private static String prop(String key, String fallback) {
+        try {
+            Class<?> properties = Class.forName("android.os.SystemProperties");
+            Object value = properties.getMethod("get", String.class, String.class).invoke(null, key, fallback);
+            return String.valueOf(value).trim();
+        } catch (Throwable error) {
+            return fallback;
+        }
     }
 
     /**
@@ -197,6 +217,7 @@ public final class GalleryColorPalette {
             XposedHelpers.findAndHookMethod(unit, sdkLoader, "resolveProcessInputBitmap",
                 int.class, boolean.class, new XC_MethodHook() {
                     @Override protected void afterHookedMethod(MethodHookParam param) {
+                        if (stockPalette()) return;
                         android.graphics.Bitmap input = (android.graphics.Bitmap) param.getResult();
                         if (input == null || input.isRecycled()) return;
                         try {
@@ -364,6 +385,13 @@ public final class GalleryColorPalette {
                 String.class, android.graphics.Bitmap.class, android.graphics.Bitmap.class,
                 String.class, boolean.class, new XC_MethodReplacement() {
                     @Override protected Object replaceHookedMethod(MethodHookParam param) {
+                        if (stockPalette()) {
+                            try {
+                                return XposedBridge.invokeOriginalMethod(param.method, param.thisObject, param.args);
+                            } catch (Throwable error) {
+                                return null;
+                            }
+                        }
                         android.graphics.Bitmap input = (android.graphics.Bitmap) param.args[1];
                         if (input == null) return null;  // the caller turns this into failProcess
                         // Photos without a src.image block have no broken capture-side meta for
@@ -397,11 +425,14 @@ public final class GalleryColorPalette {
                             }
                         }
                         if (restyled != null) return restyled;
-                        try {
-                            return input.copy(input.getConfig(), false);
-                        } catch (Throwable error) {
-                            return input;  // e.g. a HARDWARE bitmap: better aliasing than failing
-                        }
+                        // Nothing to apply this frame: hand back the reusable stage buffer holding the
+                        // input. Not the input itself - the SDK writes into whatever it is given, and
+                        // aliasing the input made the following frame render garbage or black - and not
+                        // a fresh copy either: after a filter switch this stage runs once per drag
+                        // frame, and each new bitmap became a GPU upload the native side never frees
+                        // (reported 2026-12-07: dragging is fine on the stock filter, black only after
+                        // switching to one). A reusable buffer is what the stock stage keeps too.
+                        return stageCopy(input);
                     }
                 });
             final Class<?> entity = XposedHelpers.findClass(
@@ -421,8 +452,7 @@ public final class GalleryColorPalette {
     }
 
     /** needsFilterStage(entity), plus a runFilterStage override: false for the captured style. */
-    private static Boolean needsFilterStage(ClassLoader sdkLoader, String stage, Object entity) {
-        if (entity == null) return Boolean.FALSE;
+    private static Boolean needsFilterStage(ClassLoader sdkLoader, String stage, Object entity) {        if (entity == null) return Boolean.FALSE;
         try {
             boolean needs = (Boolean) XposedHelpers.callStaticMethod(XposedHelpers.findClass(stage, sdkLoader),
                 "needsFilterStage", entity);
@@ -465,6 +495,29 @@ public final class GalleryColorPalette {
     /** Last tone/sat fallback diagnostic, so a drag does not spam one log line per frame. */
     private static String lastRestyleDiag;
 
+    /** Reusable stage output for the tone/saturation fallback (see toneSaturation). */
+    private static android.graphics.Bitmap restyleBuffer;
+
+    /**
+     * The input drawn into the reusable stage buffer, which is handed back as the stage's result
+     * whenever nothing has to be applied. See the caller for why it is neither the input nor a copy.
+     */
+    private static android.graphics.Bitmap stageCopy(android.graphics.Bitmap input) {
+        int w = input.getWidth(), h = input.getHeight();
+        if (w <= 0 || h <= 0) return input;
+        try {
+            if (restyleBuffer == null || restyleBuffer.getWidth() != w || restyleBuffer.getHeight() != h) {
+                restyleBuffer = android.graphics.Bitmap.createBitmap(
+                    w, h, android.graphics.Bitmap.Config.ARGB_8888);
+            }
+            new android.graphics.Canvas(restyleBuffer).drawBitmap(input, 0f, 0f, null);
+            return restyleBuffer;
+        } catch (Throwable error) {
+            Log.i(TAG, "stage copy failed: " + error);
+            return input;  // e.g. a HARDWARE bitmap: better than failing the whole stage
+        }
+    }
+
     private static final java.util.concurrent.atomic.AtomicBoolean SWAP_LOGGED =
         new java.util.concurrent.atomic.AtomicBoolean();
     private static final java.util.concurrent.atomic.AtomicBoolean SWAP_FAILED =
@@ -490,7 +543,15 @@ public final class GalleryColorPalette {
         android.graphics.Bitmap flat;
         try {
             if (config == android.graphics.Bitmap.Config.ARGB_8888) {
-                flat = input.copy(android.graphics.Bitmap.Config.ARGB_8888, true);
+                // One reusable stage buffer, not a fresh copy per frame: the same reason as the
+                // identity return in runBasicToneStage - a new bitmap per drag frame is a new GPU
+                // upload the native side never releases.
+                if (restyleBuffer == null || restyleBuffer.getWidth() != w || restyleBuffer.getHeight() != h) {
+                    restyleBuffer = android.graphics.Bitmap.createBitmap(
+                        w, h, android.graphics.Bitmap.Config.ARGB_8888);
+                }
+                flat = restyleBuffer;
+                new android.graphics.Canvas(flat).drawBitmap(input, 0f, 0f, null);
             } else {
                 flat = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888);
                 new android.graphics.Canvas(flat).drawBitmap(input, 0f, 0f,
@@ -710,6 +771,8 @@ public final class GalleryColorPalette {
 
     private static final java.util.concurrent.atomic.AtomicBoolean OUT_LOGGED =
         new java.util.concurrent.atomic.AtomicBoolean();
+    /** The upright output reroute stays on; the black frames below were the stock pipeline's own. */
+    private static final boolean REROUTE_OUTPUT = true;
     private static final java.util.concurrent.atomic.AtomicBoolean OUT_FAILED =
         new java.util.concurrent.atomic.AtomicBoolean();
     private static final java.util.concurrent.atomic.AtomicBoolean PASS_LOGGED =
@@ -743,6 +806,7 @@ public final class GalleryColorPalette {
                 "writeResultToOutput", accessorType, android.graphics.Bitmap.class, textureType,
                 new XC_MethodHook() {
                     @Override protected void beforeHookedMethod(MethodHookParam param) {
+                        if (stockPalette()) return;
                         android.graphics.Bitmap result = (android.graphics.Bitmap) param.args[1];
                         Object outputTexture = param.args[2];
                         if (result == null || result.isRecycled() || outputTexture == null) return;
@@ -765,7 +829,7 @@ public final class GalleryColorPalette {
                                     + tw + "x" + th + " for result " + bw + "x" + bh);
                             }
                             Object accessor = param.args[0];
-                            boolean rerouted = rerouteOutputTexture(param, accessor, result);
+                            boolean rerouted = REROUTE_OUTPUT && rerouteOutputTexture(param, accessor, result);
                             android.graphics.Bitmap shaped = letterbox(result, tw, th);
                             if (shaped == null && !rerouted) return;  // fall through to the stock stretched write
                             if (shaped != null) {
@@ -812,12 +876,15 @@ public final class GalleryColorPalette {
             int w = result.getWidth(), h = result.getHeight();
             // staleness first: the editor re-seeding the output map (GL context loss makes it
             // rebuild its pool) means the held texture is dead — writing into it every frame
-            // would render nothing (a black photo forever). Drop it and rebuild below.
+            // would render nothing (a black photo forever). Drop it and rebuild below. A map that
+            // no longer holds our texture at all counts too: the editor clearing it (empty array)
+            // left the same black photo behind, because the old check only looked at arrays.
             if (heldOutputTexture != null) {
                 Object current = XposedHelpers.callMethod(accessor, "getArg",
                     "global_key_output_source_map", "");
-                if (current instanceof Object[] && ((Object[]) current).length > 0
-                        && ((Object[]) current)[0] != heldOutputTexture) {
+                boolean stillOurs = current instanceof Object[] && ((Object[]) current).length > 0
+                    && ((Object[]) current)[0] == heldOutputTexture;
+                if (!stillOurs) {
                     try {
                         XposedHelpers.callMethod(accessor, "reuse", heldOutputTexture);
                     } catch (Throwable ignored) {
@@ -996,6 +1063,7 @@ public final class GalleryColorPalette {
                 "com.oplus.tbluniformeditor.plugins.colorpalette.ColorPaletteAlgoImpl", galleryLoader,
                 "getOutputInfo", accessorType, new XC_MethodHook() {
                     @Override protected void afterHookedMethod(MethodHookParam param) {
+                        if (stockPalette()) return;
                         if (!GalleryPaletteScope.srcImagePresent) return;  // no src.image: stock geometry is already correct
                         if (!Boolean.TRUE.equals(param.getResult())) return;
                         Object accessor = param.args[0];

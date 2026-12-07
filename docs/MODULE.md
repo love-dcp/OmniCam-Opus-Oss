@@ -13,6 +13,10 @@ Find X9 Ultra（PMA110，相机 7.006.103）上各项功能的原理与涉及文
 5. 滤镜识别：相机在大师成片的 `filter.info`（偏移 28，最长 100 字节）里记应用侧的类型（`800t.bin`、`positive_normal.bin`），相册大师组里列的是大师文件（`800t_master.bin`、`positive_master.bin`），按名字找不到就丢滤镜。`GalleryPaletteScope` 钩 `FileExtendedContainer.getExtensionData("filter.info")`，对 `capture.mode` 为 master 的照片，把去掉 `_normal`／`_sdr`／`_hdr` 变体后加 `_master.bin` 的名字回给相册，只在大师组里确有同名项时才改（组内容由 `GalleryFilters` 在 SDK 初始化后记下）。
 6. 模块滤镜的调色盘：相册只对 SDK 颜色表（`PaletteColorTable.hasPalette`／`get`、`PaletteSeekbarColorTable.get`）里有的类型显示调色盘入口，这两张表是固定 Map，不含模块滤镜。`GalleryFilters` 钩这三个方法，对目录里的模块滤镜类型答“有”，并给表里 `default` 的行，面板和强度条可以绘制。
 
+7. **GR 成片不进调色盘**（2026-12-07）：GR 走的是大师管线，`capture.mode` 也报 master，所以上面第 4 条把它一起收进了调色盘模式 —— 但 GR 模式本身没有调色盘，成片里也没有可还原的滑杆记录。GR 会把 `gr.effect.info` 写进照片（`post-fs-data.sh` 就是靠它装 GR 水印），`GalleryPaletteScope` 现在先读这个块，读到就只给滤镜模式，不再提供调色盘。
+
+已知限制（**固件自带的，模块改不了**）：**在“风格”里切过任意滤镜之后再划动调色盘，画面会先彩屏（整块颜色错位）再黑屏**。2026-12-07 用 `persist.omnicam.palettestock=1` 把模块在这条链上的四个钩子（输入替换、BasicTone 阶段、输出写入、几何对齐）全部退化成「模块不存在」后仍复现；把整个模块关掉时调色盘根本不出现（特性开关是模块打开的），所以那条对照无法用「关模块」来做。同一个属性下“只切滤镜、不划调色盘”一直正常。结论：问题在相册 SDK 的滤镜阶段与调色盘阶段叠加，不在模块这四条钩子里。
+
 相册进程需要看到 `/odm/lib64` 的叠加（`libAlgoInterface`、`libBasicTonePhoto` 的 X10 路由）。Hybrid Mount 把它创建的叠加登记到 KernelSU 的内核卸载名单，名单对档案里“卸载模块”未关的应用生效；档案只在 SukiSU 里改，`pm uninstall-system-updates` 会让 KernelSU 清除应用的档案（内核日志 `KernelSU: prune uid`）。所以 `post-mount.sh` 和 `service.sh` 用 `ksud umount remove /odm/lib64` 把这一项从名单去掉，相册和相机都不依赖档案；`/odm/etc` 下的配置绑定本来就不在名单里。其余叠加（`/system/etc`、`/product/overlay`、`/my_product/vendor`）和 4 个 ISP 绑定仍按原样卸载。`UnmountedGuard.filesMounted` 同时比对 `/odm/etc` 的配置绑定和 `/odm/lib64` 的库绑定，缺任一项时功能停用，诊断页标红。
 相册的滤镜列表来自同一个 SDK 的 `FilterGroupManager`：`GalleryFilters` 在它初始化后把目录里默认开启的模块滤镜追加到普通组和大师组末尾（名称用目录标题，原厂序号不变）；导入滤镜在相机私有目录、相册读不到，不列出；LUT 不在 `/odm/etc/camera/meishe_lut`、`filters_lut` 的也不列出。
 

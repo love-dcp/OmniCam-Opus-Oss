@@ -215,6 +215,16 @@ final class GalleryPaletteScope {
     private static android.graphics.Bitmap intoTemplate(android.graphics.Bitmap decoded, android.graphics.Bitmap template) {
         try {
             android.graphics.Bitmap.Config config = template.getConfig();
+            // The palette unit is handed no HDR transform data (GalleryColorPalette
+            // .masterWithoutTransformData), so its result is an SDR rendition either way: a 10-bit
+            // input buys nothing and costs a lot. The SDK uploads the swap-in bitmap through paths
+            // that do not all take GL_RGB10_A2 - the same lesson the output texture already carries
+            // ("the earlier 1010102 upload never made it to the screen") - and the editor then drew
+            // the photo black on every other palette switch (reported 2026-12-07). Keep it 8-bit.
+            if (config == android.graphics.Bitmap.Config.RGBA_1010102
+                    || config == android.graphics.Bitmap.Config.RGBA_F16) {
+                config = android.graphics.Bitmap.Config.ARGB_8888;
+            }
             if (config != android.graphics.Bitmap.Config.ARGB_8888
                     && config != android.graphics.Bitmap.Config.RGBA_F16
                     && config != android.graphics.Bitmap.Config.RGBA_1010102) {
@@ -324,10 +334,21 @@ final class GalleryPaletteScope {
             }
             byte[] info = (byte[]) XposedHelpers.callMethod(container, "getExtensionData", FILTER_INFO);
             byte[] mode = (byte[]) XposedHelpers.callMethod(container, "getExtensionData", "capture.mode");
+            // A GR capture runs the same master pipeline, so capture.mode alone says "master" and the
+            // palette was offered on GR photos - which have no palette of their own and no sliders to
+            // restore (reported 2026-12-07). GR writes gr.effect.info into the photo (module/post-fs-data
+            // .sh installs the GR watermark from it), so that block is the marker.
+            byte[] grInfo = null;
+            try {
+                grInfo = (byte[]) XposedHelpers.callMethod(container, "getExtensionData", "gr.effect.info");
+            } catch (Throwable ignored) {
+                // no GR block: not a GR capture
+            }
+            boolean grCapture = grInfo != null && grInfo.length > 0;
             readSrcBlock(container, uri);
             masterPhoto = masterCapture(mode);
             SoftLight.galleryPhoto(activity, uri, masterPhoto);
-            boolean palette = info == null || paletteSemantics(info) || masterPhoto;
+            boolean palette = (info == null || paletteSemantics(info) || masterPhoto) && !grCapture;
             if (!srcImagePresent) {
                 // Without src.image there is nothing for the takeover to fix, and the SDK
                 // pipeline's own path black-screens huge captures (56MP at 原尺寸: the
@@ -349,6 +370,7 @@ final class GalleryPaletteScope {
             capturedFilter = palette ? capturedFilterId(info) : null;
             readMainShape(uri);
             Log.i(TAG, "editing " + uri + ": " + (palette ? "palette" : "filter") + " mode"
+                + (grCapture ? " (GR capture, palette not offered)" : "")
                 + (srcImagePresent ? ", src " + srcShapeW + "x" + srcShapeH + " exif=" + srcExifDegrees : ", no src.image")
                 + " mainPortrait=" + mainPortrait);
             try {
