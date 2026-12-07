@@ -34,10 +34,10 @@ Find X9 Ultra（PMA110，相机 7.006.103）上各项功能的原理与涉及文
 
 现在的默认（`GalleryColorPalette.installGallery`）：
 - 不替换 SDK loader，不装 `p010PathOnly` / `restyleDirectly` / `swapSrcInput` / `rotateSrcImageBlock` / `rotateSidewaysSrcDecode` / `alignPaletteOutputGeometry` / `swapOutputWrite` / `replacePassThrough`；
-- 只回答特性开关，并在系统 SDK 的 loader 上装 `GalleryFilters`（模块滤镜进列表；模块滤镜**不提供调色盘**，因为 SDK 颜色表里没有它们的色标行，硬套 default 行会让 AI 链按错误的色标调色）；
+- 只回答特性开关，并在系统 SDK 的 loader 上装 `GalleryFilters`：模块滤镜进列表，并且**用 SDK 颜色表的 default 行提供调色盘** —— 在系统 SDK 上这一行就够用，模块滤镜的调色盘与原厂滤镜表现一致（2026-12-07 实测：入口有、颜色正常、来回切滤镜不黑不花）；
 - 相机侧的调色盘（`MasterPalette` → `Lut3dDataManager`）不受影响，一直是正常的 —— 两条链本来就不同：相机是采集管线里的 LUT tone/sat，相册是 SDK + `com.oplus.aiunit.vision` 的选择性调色。
 
-实验开关都保留，换一版固件时不用重编：
+模块滤镜的调色盘可用 `persist.omnicam.modulepalette=0` 关掉（回到「只有原厂滤镜有调色盘」）。其余实验开关都保留，换一版固件时不用重编：
 `persist.omnicam.palettesdk=1`（铺入 SDK）、`palettehooks=1`（那六个钩子）、`paletteegl=0`、`paletteswap=0`、`palettehdr=1`、`palettezero=1`、`modulepalette=1`。
 
 相册进程需要看到 `/odm/lib64` 的叠加（`libAlgoInterface`、`libBasicTonePhoto` 的 X10 路由）。Hybrid Mount 把它创建的叠加登记到 KernelSU 的内核卸载名单，名单对档案里“卸载模块”未关的应用生效；档案只在 SukiSU 里改，`pm uninstall-system-updates` 会让 KernelSU 清除应用的档案（内核日志 `KernelSU: prune uid`）。所以 `post-mount.sh` 和 `service.sh` 用 `ksud umount remove /odm/lib64` 把这一项从名单去掉，相册和相机都不依赖档案；`/odm/etc` 下的配置绑定本来就不在名单里。其余叠加（`/system/etc`、`/product/overlay`、`/my_product/vendor`）和 4 个 ISP 绑定仍按原样卸载。`UnmountedGuard.filesMounted` 同时比对 `/odm/etc` 的配置绑定和 `/odm/lib64` 的库绑定，缺任一项时功能停用，诊断页标红。
