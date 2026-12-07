@@ -93,6 +93,7 @@ extern void *gAlgoInterfaceHandle;  // libAlgoInterface handle (its deps include
 struct MasterColorCapture {
     int cct = 0;
     std::array<float, 9> ccm{};
+    std::array<float, 3> cameraGain{};   // the frame's AWB gains on the sensor RGB (R, G, B; G = 1), all 0 when unknown
     std::string cameraId;    // physical camera of the frame
     std::string lens;        // its scene front stage profile
     int luxIndex = -1;

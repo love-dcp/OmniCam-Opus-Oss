@@ -964,6 +964,8 @@ double previewDistance(const Key &a, const Key &b) {
 
 // MCOLKEY9: magic, path, CCT, CCM, lux flag, a reserved count (0), look name, tone and colour weights, lens name,
 // then the style settings: count, and for each a name (length-prefixed) and a float. Written by MasterColor.java.
+// MCOLKEYA is the same with the frame's AWB gains (R, G, B; all 0 when unknown) between the CCM and the lux flag;
+// both are read, so a key written by an older settings app still works.
 namespace {
 
 struct Reader {
@@ -988,11 +990,14 @@ struct Reader {
 
 bool readKeyBytes(const uint8_t *data, size_t size, Key &key) {
     Reader in{data, size};
-    char magic[8];
+    char magic[8] = {0};
     int32_t p = 0, cct = 0, lux = 0;
     uint32_t count = 0, settings = 0;
-    bool ok = in.take(magic, 8) && std::memcmp(magic, "MCOLKEY9", 8) == 0 && in.take(&p, 4) && in.take(&cct, 4) &&
-              in.take(key.ccm.data(), 36) && in.take(&lux, 4) && in.take(&count, 4) && count == 0 &&
+    const bool gains = in.take(magic, 8) && std::memcmp(magic, "MCOLKEYA", 8) == 0;
+    bool ok = gains || (std::memcmp(magic, "MCOLKEY9", 8) == 0 && in.at == 8);
+    ok = ok && in.take(&p, 4) && in.take(&cct, 4) &&
+         in.take(key.ccm.data(), 36) && (!gains || in.take(key.cameraGain.data(), 12)) &&
+         in.take(&lux, 4) && in.take(&count, 4) && count == 0 &&
               in.string(key.look, 64) && in.take(&key.toneWeight, 4) && in.take(&key.colourWeight, 4) &&
               key.toneWeight >= 0 && key.toneWeight <= 1 && key.colourWeight >= 0 && key.colourWeight <= 1 &&
               in.string(key.lens, 32) && in.take(&settings, 4) && settings <= 32;

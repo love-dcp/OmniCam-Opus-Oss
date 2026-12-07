@@ -443,6 +443,15 @@ bool masterColorCaptureInfo(void *frame, int cctFromParams, MasterColorCapture &
         __android_log_print(ANDROID_LOG_ERROR, kTag, "capture: no CCM, stock LMT");
         return false;
     }
+    // The frame's AWB gains (R, Gr, Gb, B) on the sensor RGB, for the styles that render the sensor's own RGB (the Leica
+    // cameras). Missing or unusable: all 0, and those styles simply do not bake for this frame.
+    if (m.find(m.metadata, 0x00000002 /* android.colorCorrection.gains */, &e) == 0 && e.count == 4 &&
+        e.type == ACAMERA_TYPE_FLOAT && e.data) {
+        const float *g = static_cast<const float *>(e.data);
+        const float green = (g[1] + g[2]) / 2;
+        if (green > 0 && g[0] > 0 && g[3] > 0) out.cameraGain = {g[0] / green, 1.0f, g[3] / green};
+    }
+
     // The frame ID can be the logical camera (0); the result names the sensor used for this frame.
     int32_t frameId;
     std::memcpy(&frameId, static_cast<const char *>(frame) + 0x24, sizeof(frameId));
@@ -504,6 +513,7 @@ std::string masterColorCaptureDir(const MasterColorCapture &capture, int width, 
     key.path = (long(width) * height < 4000000) ? mastercolor::Path::Thumbnail : mastercolor::Path::Main;
     key.cct = capture.cct;
     key.ccm = capture.ccm;
+    key.cameraGain = capture.cameraGain;
     key.lens = capture.lens;
     key.params = capture.params;
     key.luxBlend = key.path == mastercolor::Path::Main && capture.luxBlend;
