@@ -1040,3 +1040,27 @@ A/B 做法：把合并前的提交（`local-before-merge`）版本号抬到 630 
 **仍然保留的合并内容**：相册侧（`GalleryColorPalette` 的 `hdr_transform_data` 只对调色盘/滤镜单元清空、`GalleryMoreSeries` 的 Leica 水印背景色逻辑）、`payload` 里新增的 23 个 `log_*` LUT、`module/*.sh` 的上游改动、`docs/MODULE.md` 的上游重写文本、符号表新增的 6 个条目。
 
 结论：上游这条线的原生大师色彩重写面向 PMA110，X8U 上跑不通；要再合，得先让它能在 X8U 上跑，否则只合 Java/payload 部分。
+
+### 复审：上游原生簇到底坏在哪（2026-12-07 晚，二分实测）
+
+用机器可读的判据做二分（`MasterPalette: tone env f <a1>_<a2> cap=<mode> -> <result> … O=… m5=…`：
+好版本 `-> true` / `O=true`；坏版本 `-> false` / `O=false m5=null`），基线是合并提交 `073bb9a`：
+
+| 变体 | 内容 | 结果 |
+|---|---|---|
+| B | 只把 `soft_light.cpp` + `film_proproc.cpp` 换回本地，其余全上游 | 仍坏（`f -> false`、`O=false`）→ 柔光不是原因 |
+| C | 只把 Java `mastercolor` 组换回本地（`MasterColor.java`、`MasterPhysicalVignette.java`，删 `LeicaAwbSampler`/`Smoother`），原生全上游 | 刚进模式不灰、**调色盘不生效**；**重启相机后变灰**；随后相机 ANR |
+
+结论：**上游那套原生实现（大师色彩 / HDR 尾 / Leica AWB / 柔光）在 X8U 上不能整体合并** —— 它让 tone env 无法 arm（调色盘失效），重启后预览变灰，并且能把相机挂死（ANR）。这与 Muse 记录的变灰机理一致（`docs/LIVE_PHOTO_GR_MISMATCH.md` §19：预览 render LUT 的 `lutTask` 需要约 1 秒窗口，env 被过早抢走就不再重试 → 预览灰），只是这次抢 env 的是上游那套自己的预览/采样路径。
+
+静态审查里能直接看到的 X9 专属写法（合并时必须挡住）：
+
+- `gr_basictone.cpp`（上游）把 cache key 写成 `object + 0xeb0` —— 那是 **X9** 的偏移；X10 后端上 `+0xeb0` 紧挨 SC 节点计数，写 `-1` 会让一次分配变成约 16 GB（本仓库注释里已写明）。
+- `master_lut_slots.cpp`（上游）用 X9 的槽偏移 `0xd48 / 0xd50 / 0xd58`。
+- `LeicaAwbSampler` 三个 JNI（`nativeBeginPass` / `nativeEndPass` / `nativeDrain`）+ `leica_wb.cpp` / `leica_capture.cpp`，并且 `MasterColor.syncAwbSampler()` 在**每次 `Lut3d.load`** 上跑。
+- `master_core.cpp` 的 HDR 尾 + `hdr_master.cpp`（由 `hncs_hdrt.cpp` 改名）+ `gr_basictone.cpp` 里新增的 `hdrTransformProcess` / `hdrTransformRefProcess` 包装（按线程发布帧指针）。
+- `soft_light.cpp`（上游）新增成片 ProProc 钩子 `softLightCaptureProProc`（由 `film_proproc.cpp` 调用）。
+
+因此维持现状的合并范围：**保留**上游的相册侧（`GalleryColorPalette` 的 `hdr_transform_data` 范围、`GalleryMoreSeries` 的 Leica 水印背景色）、payload 新增的 23 个 `log_*` LUT、`module/*.sh` 的上游改动、`docs/MODULE.md` 的上游文本、符号表新增的 6 个条目；**不合并**原生簇与 `mastercolor` / `softlight` / `master` / `gr` 这四个 Java 目录的上游版本。
+
+要拿上游的新功能（Leica AWB 采样、`style_log` 风格、HDR 尾），只能**逐个移植到本地的 X8U 感知实现上**，每个都过一遍上面的判据（`f -> true` / `O=true`）并确认无 ANR。
