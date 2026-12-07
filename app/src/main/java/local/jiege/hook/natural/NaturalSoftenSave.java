@@ -61,6 +61,8 @@ public final class NaturalSoftenSave {
     private static final long WATCH_MS = 120_000L;
     /** Rewrites allowed per photo: the draft, the full one, and one for an hdr merge after it. */
     private static final int WATCH_REPAIRS = 2;
+    /** bake() answer: the file changed under us, bake the settled one (see {@link #rewrite}). */
+    private static final long RETRY = -2L;
 
     /**
      * Local contrast the LCE switch takes out of every plain photo, and the tele one from 10x on.
@@ -157,6 +159,15 @@ public final class NaturalSoftenSave {
             return;
         }
         long written = bake(photo, original, plan);
+        if (written == RETRY) {
+            // The camera posted its draft under the final name and replaced it with the full-size still
+            // while we were working on the draft: wait for that file to settle and soften it instead.
+            // Before, this path returned without writing and without starting the watch, so the
+            // flattening (LCE / long-exposure contrast) was silently dropped - measured on a 30x still,
+            // 2026-12-07: "changed while softening (2413444 -> 3313031 B), leaving it to the watch".
+            byte[] settled = await(photo);
+            if (settled != null) written = bake(photo, settled, plan);
+        }
         if (written > 0) watch(photo, written, plan);
     }
 
@@ -262,8 +273,8 @@ public final class NaturalSoftenSave {
             }
             if (photo.length() != original.length) {
                 Log.i(TAG, photo.getName() + " changed while softening (" + original.length + " -> "
-                    + photo.length() + " B), leaving it to the watch");
-                return -1;
+                    + photo.length() + " B), re-baking the settled file");
+                return RETRY;
             }
             try (OutputStream stream = new FileOutputStream(photo)) {
                 stream.write(result);
@@ -311,9 +322,13 @@ public final class NaturalSoftenSave {
                     + now + " B), softening again");
                 byte[] fresh = JpegFile.readAll(photo);
                 if (fresh == null || !JpegFile.complete(fresh)) continue;
-                repairs++;
                 long result = bake(photo, fresh, plan);
-                if (result > 0) expected = result;
+                // Only a write counts against the repair budget: a bake that found the file changing
+                // again (RETRY) or failed leaves the next pass of this loop to try once more.
+                if (result > 0) {
+                    repairs++;
+                    expected = result;
+                }
             }
         }, "omnicam-natural-watch");
         thread.setDaemon(true);
