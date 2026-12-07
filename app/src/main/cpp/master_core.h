@@ -68,6 +68,10 @@ bool linearLatticeScene(const Key &key, int n, double exponent, std::vector<doub
 double lmtInputCap();
 // Linear light of that clip over the frame's 18 % grey.
 double sensorHeadroom();
+// Luminance (ProPhoto Y) of the frame's 18 % grey after the scene front stage: the scale a style puts at 0.18.
+bool sceneGreyLuminance(const Key &key, double &y);
+// Decodes one preview LMT input code (RGB in [0, 1]) to post-CCM linear light using the builtin curve.
+bool decodePreviewCode(const double code[3], double lin[3]);
 // The tail of the key's look (Style::hdrTail); null for a blended key and for a look without an HDR master.
 std::shared_ptr<const HdrTail> hdrTailOf(const Key &key);
 // Precomputes a 2D vignette transfer LUT [cos4 row j in 0..h-1][code col i in 0..w-1] in [0, 1] using the full builtin curve.

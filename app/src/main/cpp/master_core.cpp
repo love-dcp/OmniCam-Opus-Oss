@@ -443,6 +443,26 @@ bool loadLook(const std::string &name, LoadedLook &out) {
 
 }  // namespace
 
+// Decodes one preview LMT input code (RGB in [0, 1]) to post-CCM linear light using the builtin curve.
+bool decodePreviewCode(const double code[3], double lin[3]) {
+    if (!engineReady() || engineStore.builtin.size() < 2) return false;
+    const EngineData &d = engineStore;
+    for (int c = 0; c < 3; c++)
+        lin[c] = invertTable(d.builtin.data(), int(d.builtin.size()), std::min(std::max(code[c], 0.0), double(d.cap)));
+    return true;
+}
+
+// Luminance (ProPhoto Y) of the frame's 18 % grey after the scene front stage: the scale a style puts at 0.18.
+bool sceneGreyLuminance(const Key &key, double &y) {
+    if (!engineReady()) return false;
+    const EngineData &d = engineStore;
+    FrontStage front;
+    if (!makeFrontStage(key, front)) return false;
+    const Vec3 grey = frontStage(front, decode(d, key, nullptr, {d.greyCode, d.greyCode, d.greyCode}));
+    y = kProPhotoToXyz[3] * grey[0] + kProPhotoToXyz[4] * grey[1] + kProPhotoToXyz[5] * grey[2];
+    return y > 0;
+}
+
 // Linear light of the sensor clip over the frame's 18 % grey.
 double sensorHeadroom() {
     const EngineData &d = engineStore;

@@ -44,6 +44,8 @@ add_library(jiege_native SHARED
     style_log.cpp
     leica_wb.cpp
     leica_frame.cpp
+    leica_capture.cpp
+    leica_preview_gl.cpp
     style_basic.cpp
     style_adobe.cpp
     style_stock.cpp
