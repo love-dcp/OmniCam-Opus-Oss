@@ -43,6 +43,7 @@
 
 #include "master_core.h"
 #include "master_camera_id.h"
+#include "leica_capture.h"
 #include "native_hooks.h"
 
 void *gAlgoInterfaceHandle = nullptr;
@@ -506,6 +507,49 @@ bool masterColorSceneOfFrame(const float ccm[9], int &cct, std::string &lens) {
 }
 
 // Returns the baked directory for this capture, or "" to keep the stock LMT.
+// The Leica AWB plane point the preview shows now (MasterColor.java, after solving it); x < 0: none.
+std::atomic<int> previewAwbX{-1}, previewAwbY{-1};
+
+bool previewAwbPoint(int &x, int &y) {
+    x = previewAwbX.load(), y = previewAwbY.load();
+    return x >= 0 && y >= 0;
+}
+
+extern "C" JNIEXPORT void JNICALL Java_local_jiege_hook_mastercolor_MasterColor_nativeSetPreviewAwb(JNIEnv *, jclass, jint x, jint y) {
+    previewAwbX.store(x), previewAwbY.store(y);
+}
+
+// Solves the key's look's firmware AWB from the preview sampler's windows; null when it cannot be solved.
+extern "C" JNIEXPORT jintArray JNICALL Java_local_jiege_hook_mastercolor_MasterColor_nativeSolveAwbPreview(
+    JNIEnv *env, jclass, jbyteArray keyBytes, jfloatArray samples, jbyteArray aecFrameInfo) {
+    if (!engine() || !keyBytes || !samples) return nullptr;
+    jsize kSize = env->GetArrayLength(keyBytes);
+    jbyte *kData = env->GetByteArrayElements(keyBytes, nullptr);
+    mastercolor::Key key;
+    bool ok = kData && mastercolor::readKeyBytes(reinterpret_cast<const uint8_t *>(kData), size_t(kSize), key);
+    if (kData) env->ReleaseByteArrayElements(keyBytes, kData, JNI_ABORT);
+    if (!ok) return nullptr;
+    const jsize count = env->GetArrayLength(samples);
+    double bv = NAN;
+    if (aecFrameInfo) {
+        const jsize iSize = env->GetArrayLength(aecFrameInfo);
+        if (jbyte *iData = env->GetByteArrayElements(aecFrameInfo, nullptr)) {
+            bv = aecFrameBv(reinterpret_cast<const uint8_t *>(iData), size_t(iSize));
+            env->ReleaseByteArrayElements(aecFrameInfo, iData, JNI_ABORT);
+        }
+    }
+    jfloat *sData = env->GetFloatArrayElements(samples, nullptr);
+    if (!sData) return nullptr;
+    int outX = 0, outY = 0;
+    const bool solved = leicaPreviewAwb(key, sData, size_t(count), bv, outX, outY);
+    env->ReleaseFloatArrayElements(samples, sData, JNI_ABORT);
+    if (!solved) return nullptr;
+    jint out[2] = {outX, outY};
+    jintArray res = env->NewIntArray(2);
+    if (res) env->SetIntArrayRegion(res, 0, 2, out);
+    return res;
+}
+
 std::string masterColorCaptureDir(const MasterColorCapture &capture, int width, int height) {
     if (inMaster) return {};
     inMaster = true;

@@ -16,7 +16,6 @@ import local.jiege.hook.common.Log;
 final class LeicaAwbSampler {
     private static final String TAG = "LeicaAwbSampler";
     private static final long SAMPLE_INTERVAL_MS = 200;
-    private static final String SOURCE_DECL = "uniform __samplerExternal2DY2YEXT uTextureSampler;";
     private static final String MAIN = "void main() {";
 
     // Source texture coordinates of the cameras' windows: the M9 lattice of the 2608 x 1736 firmware frame (R/G windows in target
@@ -52,11 +51,16 @@ final class LeicaAwbSampler {
         "}\n\n";
 
     private static volatile int model;   // 0 off, 1 M9, 2 M240, 3 M10-R
-    /** BasicTone program and its uLeicaSample location, used on this thread until its draw. */
-    private static final ThreadLocal<int[]> pendingProgram = new ThreadLocal<>();
+    /**
+     * BasicTone program and its uLeicaSample location, kept until its draw. Shared, not per thread: the hook that
+     * sees the program and the draw itself did not always run on the same thread here, and a per-thread value then
+     * never reached the draw.
+     */
+    private static volatile int[] pendingProgram;
     private static final ThreadLocal<Boolean> inPass = new ThreadLocal<>();
     private static long lastSampleMs;
     private static boolean logged;
+    private static boolean loggedInject, loggedNoUniform, loggedPending, loggedMismatch, loggedPass, loggedDraw;
 
     private LeicaAwbSampler() {}
 
@@ -68,24 +72,40 @@ final class LeicaAwbSampler {
 
     /** The Leica branch for a BasicTone shader source with a Y2Y source sampler; null for any other shader. */
     static String inject(String src) {
-        if (src.contains("uLeicaSample") || !src.contains(SOURCE_DECL) || !src.contains("bt601Ycc2Rgb")) return null;
+        if (src.contains("uLeicaSample") || !src.contains("bt601Ycc2Rgb")) {
+            if (!loggedInject) { loggedInject = true; Log.i(TAG, "inject skipped: no bt601Ycc2Rgb or already injected"); }
+            return null;
+        }
+        // The external Y2Y source sampler is not always called uTextureSampler: this build declares it as
+        // uTextureOES, so the declaration is found by pattern and the injected taps use the name it has.
+        java.util.regex.Matcher decl = java.util.regex.Pattern
+            .compile("uniform\\s+__samplerExternal2DY2YEXT\\s+(\\w+)\\s*;").matcher(src);
+        if (!decl.find()) {
+            if (!loggedInject) { loggedInject = true; Log.i(TAG, "inject skipped: no Y2Y source sampler declaration"); }
+            return null;
+        }
+        String sampler = decl.group(1);
+        if (!loggedInject) { loggedInject = true; Log.i(TAG, "inject applied for sampler " + sampler); }
         int main = src.indexOf(MAIN);
         if (main < 0 || src.indexOf(MAIN, main + 1) >= 0) return null;
-        return src.substring(0, main) + GLSL + MAIN + "\n    if (uLeicaSample > 0) { vFragColor = leicaWindow(); return; }"
+        String glsl = GLSL.replace("uTextureSampler", sampler);
+        return src.substring(0, main) + glsl + MAIN + "\n    if (uLeicaSample > 0) { vFragColor = leicaWindow(); return; }"
             + src.substring(main + MAIN.length());
     }
 
     static void onShaderUse(int program, boolean basicTone) {
         if (model == 0 || !basicTone || program <= 0) {
-            pendingProgram.remove();
+            pendingProgram = null;
             return;
         }
         int loc = GLES20.glGetUniformLocation(program, "uLeicaSample");
         if (loc < 0) {
-            pendingProgram.remove();
+            if (!loggedNoUniform) { loggedNoUniform = true; Log.i(TAG, "program " + program + " has no uLeicaSample"); }
+            pendingProgram = null;
             return;
         }
-        pendingProgram.set(new int[] {program, loc});
+        if (!loggedPending) { loggedPending = true; Log.i(TAG, "program " + program + " armed, uLeicaSample at " + loc); }
+        pendingProgram = new int[] {program, loc};
     }
 
     /** Hooks the GLES20 draws: after the BasicTone draw, collects the previous sample and issues the next one. */
@@ -94,12 +114,20 @@ final class LeicaAwbSampler {
             @Override protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                 final int m = model;
                 if (m == 0 || inPass.get() != null) return;
-                int[] p = pendingProgram.get();
+                int[] p = pendingProgram;
+                if (!loggedDraw) {
+                    loggedDraw = true;
+                    Log.i(TAG, "draw hook fired: model=" + m + ", armed=" + (p == null ? "none" : String.valueOf(p[0]))
+                        + ", thread=" + Thread.currentThread().getId());
+                }
                 if (p == null) return;
                 int[] current = new int[1];
                 GLES20.glGetIntegerv(GLES20.GL_CURRENT_PROGRAM, current, 0);
-                if (current[0] != p[0]) return;
-                pendingProgram.remove();
+                if (current[0] != p[0]) {
+                    if (!loggedMismatch) { loggedMismatch = true; Log.i(TAG, "draw with program " + current[0] + ", armed " + p[0]); }
+                    return;
+                }
+                pendingProgram = null;
                 float[] samples = nativeDrain(m);
                 if (samples != null) {
                     if (!logged) {
@@ -111,7 +139,11 @@ final class LeicaAwbSampler {
                     MasterColor.onPreviewAwbSample(samples);
                 }
                 long now = System.currentTimeMillis();
-                if (now - lastSampleMs < SAMPLE_INTERVAL_MS || !nativeBeginPass(p[1], m)) return;
+                if (now - lastSampleMs < SAMPLE_INTERVAL_MS) return;
+                if (!nativeBeginPass(p[1], m)) {
+                    if (!loggedPass) { loggedPass = true; Log.i(TAG, "nativeBeginPass refused for model " + m); }
+                    return;
+                }
                 lastSampleMs = now;
                 inPass.set(Boolean.TRUE);
                 try {

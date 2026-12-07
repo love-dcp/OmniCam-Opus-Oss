@@ -70,6 +70,9 @@ public final class MasterColor {
     private static final long SETTING_INTERVAL_MS = 100;
 
     private static final CaptureResult.Key<Integer> AWB_CCT = key("org.quic.camera2.statsconfigs.AWBFrameControlCCT", Integer.class);
+    /** The camera AEC's own result for the frame; its BV is what the Leica firmware AWB takes as scene brightness. */
+    private static final CaptureResult.Key<byte[]> AEC_FRAME_INFO =
+        key("com.qti.stats.internal.perFrame.frameControl.AECFrameInfo", byte[].class);
 
     private static volatile boolean enabled = true;
     private static volatile String look;
@@ -112,6 +115,7 @@ public final class MasterColor {
     // that is baking always finishes and is published (the preview then follows the newest within one bake), and it is
     // baked before it is published, so the camera never waits for a bake.
     private static int sampledModel;                 // the camera model the sampler last ran for
+    private static boolean loggedNoAec;
     private static volatile float[] latestAwbSamples;
     private static volatile long latestAwbSampleAt;
 
@@ -123,9 +127,33 @@ public final class MasterColor {
         return "leica_m9".equals(id) ? 1 : id.startsWith("leica_m240_") ? 2 : id.startsWith("leica_m10r_") ? 3 : 0;
     }
 
+    /**
+     * The preview-side firmware AWB (wb = 2) is opt-in: with it on the preview is unstable on this build -- normal
+     * while the scene moves, a silvery cast once it settles. The solver's decode path (decodePreviewCode,
+     * sceneGreyLuminance) was written against upstream's engine format 6 and this build runs format 4, and the M9
+     * window lattice assumes a preview texture this device does not hand it. The capture side keeps the frame's own
+     * white until leica_capture is wired (stage 3c-2).
+     */
+    private static boolean leicaAwbPreview() {
+        try {
+            Class<?> properties = Class.forName("android.os.SystemProperties");
+            Object value = properties.getMethod("get", String.class, String.class)
+                .invoke(null, "persist.omnicam.leicaawb", "0");
+            return "1".equals(String.valueOf(value).trim());
+        } catch (Throwable error) {
+            return false;
+        }
+    }
+
     /** Runs the preview sampler for the model the look asks for; another model's windows are not this model's. */
     private static void syncAwbSampler() {
-        final int model = inMaster && enabled ? leicaAwbModel(look, styleParams) : 0;
+        if (!inMaster || !enabled || !leicaAwbPreview()) {
+            // A load for another mode: stop sampling, but keep the windows already taken. Clearing them here made the
+            // model flip 1 -> 0 -> 1 on every preview refresh and the samples never reached the key.
+            LeicaAwbSampler.setActive(0);
+            return;
+        }
+        final int model = leicaAwbModel(look, styleParams);
         if (model != sampledModel) {
             sampledModel = model;
             latestAwbSamples = null;
@@ -753,6 +781,31 @@ public final class MasterColor {
         // The sensor-RGB styles (the Leica cameras) need the gains; the others bake without them.
         float[] gain = gains((RggbChannelVector) read(metadata, CaptureResult.COLOR_CORRECTION_GAINS));
         if (gain == null) gain = NO_GAIN;
+        // The look's own firmware AWB (wb = 2): solve it from the sampler's windows and carry the plane point in the key.
+        if (leicaAwbModel(look, keyParams) != 0 && leicaAwbPreview()) {
+            float[] samples = latestAwbSamples;
+            if (samples != null && now - latestAwbSampleAt > 2000) samples = null;
+            if (samples != null) {
+                byte[] base = keyBytes(keyCct, ccm, gain, look, tonePercent, colourPercent, keyParams, lens);
+                // The AEC frame info is a vendor tag this build does not expose as a CaptureResult.Key; asking for it
+                // throws and took the whole preview path down. Without it the solver uses its default BV.
+                byte[] aec = null;
+                try {
+                    aec = read(metadata, AEC_FRAME_INFO);
+                } catch (Throwable missing) {
+                    if (!loggedNoAec) { loggedNoAec = true; Log.i(TAG, "preview: no AEC frame info, default BV"); }
+                }
+                int[] point = nativeSolveAwbPreview(base, samples, aec);
+                if (point != null && point.length == 2) {
+                    keyParams = new HashMap<>(keyParams);
+                    keyParams.put("awb_x", (float) point[0]);
+                    keyParams.put("awb_y", (float) point[1]);
+                    nativeSetPreviewAwb(point[0], point[1]);
+                } else {
+                    Log.i(TAG, "preview: firmware AWB not solved for " + look);
+                }
+            }
+        }
         byte[] key = keyBytes(keyCct, ccm, gain, look, tonePercent, colourPercent, keyParams, lens);
         if (id.equals(keyIdentity) && previewKey != null && sameSettings(previewKey, key)
             && nativePreviewDistance(previewKey, key) <= PREVIEW_DISTANCE_CODES) return;
@@ -780,6 +833,9 @@ public final class MasterColor {
 
     /** The distance between two keys' tables in 10-bit codes (see PREVIEW_DISTANCE_CODES); huge when a key is unreadable. */
     private static native double nativePreviewDistance(byte[] a, byte[] b);
+    /** The firmware AWB plane point of the key's look from the preview sampler's windows; null when it cannot be solved. */
+    private static native int[] nativeSolveAwbPreview(byte[] key, float[] samples, byte[] aecFrameInfo);
+    private static native void nativeSetPreviewAwb(int x, int y);
 
     /** The frame's AWB gains on the sensor RGB (R, G, B; G = 1, the mean of the two greens); null when unusable. */
     private static float[] gains(RggbChannelVector v) {
