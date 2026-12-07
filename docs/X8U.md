@@ -1064,3 +1064,26 @@ A/B 做法：把合并前的提交（`local-before-merge`）版本号抬到 630 
 因此维持现状的合并范围：**保留**上游的相册侧（`GalleryColorPalette` 的 `hdr_transform_data` 范围、`GalleryMoreSeries` 的 Leica 水印背景色）、payload 新增的 23 个 `log_*` LUT、`module/*.sh` 的上游改动、`docs/MODULE.md` 的上游文本、符号表新增的 6 个条目；**不合并**原生簇与 `mastercolor` / `softlight` / `master` / `gr` 这四个 Java 目录的上游版本。
 
 要拿上游的新功能（Leica AWB 采样、`style_log` 风格、HDR 尾），只能**逐个移植到本地的 X8U 感知实现上**，每个都过一遍上面的判据（`f -> true` / `O=true`）并确认无 ANR。
+
+## Leica AWB 移植（3.5.0）：三个 Leica 风格走 sensor 路径
+
+上游 3.3.0/3.4.0 的原生簇整体不能合到 X8U（tone env 无法 arm、重启后预览变灰、相机 ANR，见上面的二分记录），
+但它里面的 Leica AWB 是**可以分阶段拆出来移植**的。3.5.0 完成了阶段 1、2，阶段 3 未做。
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| 1 | `leica_wb.h/.cpp`（M9 / M10-R / M240 固件 AWB、dual-DCP bridge、2-D HueSatMap、Planckian 表），纯数学、平台无关；`tools/leica_wb_test` 是设备端自测 | 已合入 |
+| 2b | `SceneLens` 增加镜头 ColorMatrix（`scene.bin` v2），`loadScene` 同时认 v1/v2；`sceneLensProfile()`、`Key::cameraGain`；`master_style.h` 增加 `HdrTail` / `sensorInput()` / `hdrTail()`；`leica_frame.*`、`leica_shoulder.h` | 已合入 |
+| 2c-1 | `bake()` 的 sensor 分支（逆 CCM + 撤销帧 AWB 增益）、`sensorHeadroom()`、`hdrTailOf()` | 已合入 |
+| 2c-2 | Key 带上帧的 AWB 增益：成片侧由 `masterColorCaptureInfo` 从 `android.colorCorrection.gains` 读；预览侧由 `MasterColor.java` 写 MCOLKEYA（读取端同时认 MCOLKEY9） | 已合入 |
+| 2c-3 | 三个 Leica 风格按 sensorInput 重写：M10-R（195 行）、M240（207 行）、M9（270 行，带黑白）；对应的 look 文件换成上游版本（都去掉了 `grayCode`，M9 增加黑白表） | 已合入 |
+| 3 | `leica_capture.cpp` 的 ProProc 窗口采样 + `leica_preview_gl.cpp` + Java `LeicaAwbSampler`（3 个 JNI）/`LeicaAwbSmoother` | **未做** |
+
+现在的能力边界：
+
+- 白平衡 `wb=0`（帧自身白点）可用；`wb=1`（固件预设）与 `wb=3`（手动色温）需要的 `m9_awb_p3.bin` / `m240_awb.bin` / `m10r_awb.bin` 已在 payload 里；**`wb=2`（固件 AWB 平面点）不可用**，等阶段 3。
+- `hdrTail()` 这条 HDR 主链没有接（返回 null），走现有 SDR 路径；上游的 `hdr_master.cpp` 与 `masterColorSetHdrFrame` 那套没有移植。
+- 设置端（`LeicaStyle` / `LeicaM10rStyle` / `LeicaM240Style`）本来就是合并保留的上游版本，3.5.0 补上了对应的原生实现；M240 的 `smooth` 模式此前在 payload 里对不上文件（是 `natural`），这一步一并修正。
+
+实测（PKJ110，3.5.0 之前各阶段均已验证）：三个风格预览表正常烘焙、日志零回退、`tone env f … -> true` / `O=true`；
+M240 标准 / 鲜艳 / 平滑饱和度 0.427 / 0.610 / 0.515，M9 彩色 0.459、黑白 0.034。
