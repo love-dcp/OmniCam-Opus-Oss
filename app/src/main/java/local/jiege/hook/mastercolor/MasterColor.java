@@ -1,6 +1,7 @@
 package local.jiege.hook.mastercolor;
 
 import android.hardware.camera2.CaptureResult;
+import android.hardware.camera2.params.RggbChannelVector;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.content.Context;
@@ -64,7 +65,7 @@ public final class MasterColor {
     // A new preview table is baked when the one in use is off by more than this (10-bit codes; 99th percentile over
     // the mid-tone and highlight nodes of the table), measured on the exact tables of the two keys.
     private static final double PREVIEW_DISTANCE_CODES = 16;
-    private static final int KEY_SETTINGS_OFFSET = 52;   // MCOLKEY9: magic, path, cct, 9 matrix floats, then the look settings
+    private static final int KEY_SETTINGS_OFFSET = 64;   // MCOLKEYA: magic, path, cct, 9 matrix floats, 3 AWB gains, then the look settings
     // The settings are re-read at most this often; the page applies a change without restarting the camera, so this is the wait.
     private static final long SETTING_INTERVAL_MS = 100;
 
@@ -112,16 +113,17 @@ public final class MasterColor {
     // baked before it is published, so the camera never waits for a bake.
     private static final class Request {
         final int generation, cct;
-        final float[] ccm;
+        final float[] ccm, gain;
         final String look, lens;
         final int tone, colour;
         final Map<String, Float> params;
-        Request(int generation, int cct, float[] ccm, String look, int tone, int colour, Map<String, Float> params, String lens) {
-            this.generation = generation; this.cct = cct; this.ccm = ccm; this.look = look;
+        Request(int generation, int cct, float[] ccm, float[] gain, String look, int tone, int colour,
+                Map<String, Float> params, String lens) {
+            this.generation = generation; this.cct = cct; this.ccm = ccm; this.gain = gain; this.look = look;
             this.tone = tone; this.colour = colour; this.params = params; this.lens = lens;
         }
     }
-    private static final Request CLEAR = new Request(0, 0, null, null, 0, 0, null, null);
+    private static final Request CLEAR = new Request(0, 0, null, null, null, 0, 0, null, null);
     private static final Object QUEUE = new Object();
     private static Request pending;
     private static Thread worker;
@@ -214,7 +216,7 @@ public final class MasterColor {
         Thread thread = new Thread(() -> {
             try {
                 float[] identity = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-                nativeWarm(keyBytes(5000, identity, id, 100, 100, params, "main23"), background);
+                nativeWarm(keyBytes(5000, identity, NO_GAIN, id, 100, 100, params, "main23"), background);
                 synchronized (MasterColor.class) {
                     // The exact lattice is ready: ask for the exact table (a different key) at the next preview result.
                     if (id.equals(look) && sameSelection(params, styleParams) && !exactReady) {
@@ -438,7 +440,8 @@ public final class MasterColor {
     private static void process(Request request) throws Throwable {
         String dir = null;
         if (request != CLEAR) {
-            dir = writeKey(request.cct, request.ccm, request.look, request.tone, request.colour, request.params, request.lens);
+            dir = writeKey(request.cct, request.ccm, request.gain, request.look, request.tone, request.colour,
+                request.params, request.lens);
             if (dir == null) { clearPreview("preview: key write failed"); return; }
             // The native path hooks bake a table on the first read of its LMTLut0, here and not on a camera thread.
             if (superseded()) return;   // a newer table is already asked for: bake that one
@@ -714,13 +717,16 @@ public final class MasterColor {
         metadataFailSince = 0;
         int keyCct = Math.max(1700, Math.min(15000, cct));
         Map<String, Float> keyParams = previewParams();
-        byte[] key = keyBytes(keyCct, ccm, look, tonePercent, colourPercent, keyParams, lens);
+        // The sensor-RGB styles (the Leica cameras) need the gains; the others bake without them.
+        float[] gain = gains((RggbChannelVector) read(metadata, CaptureResult.COLOR_CORRECTION_GAINS));
+        if (gain == null) gain = NO_GAIN;
+        byte[] key = keyBytes(keyCct, ccm, gain, look, tonePercent, colourPercent, keyParams, lens);
         if (id.equals(keyIdentity) && previewKey != null && sameSettings(previewKey, key)
             && nativePreviewDistance(previewKey, key) <= PREVIEW_DISTANCE_CODES) return;
         keyIdentity = id;
         previewKey = key;
         Log.i(TAG, "preview key camera=" + id + " look=" + look + " cct=" + keyCct);
-        submit(new Request(generation, keyCct, ccm, look, tonePercent, colourPercent, keyParams, lens));
+        submit(new Request(generation, keyCct, ccm, gain, look, tonePercent, colourPercent, keyParams, lens));
     }
 
     /** The style settings of a preview key: the selection's, and "exact" = 0 while a film's exact lattice is still being built. */
@@ -742,17 +748,29 @@ public final class MasterColor {
     /** The distance between two keys' tables in 10-bit codes (see PREVIEW_DISTANCE_CODES); huge when a key is unreadable. */
     private static native double nativePreviewDistance(byte[] a, byte[] b);
 
-    /** MCOLKEY9: the common key, the look, the blend weights, the scene front stage lens, then the style settings by name. */
-    private static byte[] keyBytes(int cct, float[] ccm, String look, int tonePercent, int colourPercent, Map<String, Float> params, String lens) {
+    /** The frame's AWB gains on the sensor RGB (R, G, B; G = 1, the mean of the two greens); null when unusable. */
+    private static float[] gains(RggbChannelVector v) {
+        if (v == null) return null;
+        float g = 0.5f * (v.getGreenEven() + v.getGreenOdd()), r = v.getRed() / g, b = v.getBlue() / g;
+        return g > 0 && r > 0 && b > 0 && Float.isFinite(r) && Float.isFinite(b) ? new float[] {r, 1f, b} : null;
+    }
+
+    private static final float[] NO_GAIN = {0f, 0f, 0f};
+
+    /** MCOLKEYA: the common key (with the frame's AWB gains), the look, the blend weights, the scene front stage lens, then the
+     *  style settings by name. The sensor-RGB styles (the Leica cameras) need the gains; the others bake without them. */
+    private static byte[] keyBytes(int cct, float[] ccm, float[] gain, String look, int tonePercent, int colourPercent,
+                                   Map<String, Float> params, String lens) {
         float tone = tonePercent / 100f, colour = colourPercent / 100f;
         byte[] name = look.getBytes(StandardCharsets.US_ASCII);
         byte[] camera = lens.getBytes(StandardCharsets.US_ASCII);
-        int size = 8 + 4 * 4 + 9 * 4 + 4 + name.length + 8 + 4 + camera.length + 4;
+        int size = 8 + 4 * 4 + 9 * 4 + 3 * 4 + 4 + name.length + 8 + 4 + camera.length + 4;
         for (String setting : params.keySet()) size += 4 + setting.length() + 4;
         ByteBuffer buffer = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN);
-        buffer.put("MCOLKEY9".getBytes(StandardCharsets.US_ASCII));
+        buffer.put("MCOLKEYA".getBytes(StandardCharsets.US_ASCII));
         buffer.putInt(2).putInt(cct);
         for (float v : ccm) buffer.putFloat(v);
+        for (float v : gain) buffer.putFloat(v);
         buffer.putInt(0).putInt(0);
         buffer.putInt(name.length).put(name);
         buffer.putFloat(tone).putFloat(colour);
@@ -765,8 +783,9 @@ public final class MasterColor {
         return buffer.array();
     }
 
-    private static String writeKey(int cct, float[] ccm, String look, int tonePercent, int colourPercent, Map<String, Float> params, String lens) {
-        byte[] bytes = keyBytes(cct, ccm, look, tonePercent, colourPercent, params, lens);
+    private static String writeKey(int cct, float[] ccm, float[] gain, String look, int tonePercent, int colourPercent,
+                                   Map<String, Float> params, String lens) {
+        byte[] bytes = keyBytes(cct, ccm, gain, look, tonePercent, colourPercent, params, lens);
         long hash = 1469598103934665603L;
         for (byte b : bytes) hash = (hash ^ (b & 0xff)) * 1099511628211L;
         String dir = LIVE + String.format(Locale.ROOT, "p%05d_%016x", cct, hash);
