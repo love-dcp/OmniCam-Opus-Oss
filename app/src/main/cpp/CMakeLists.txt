@@ -43,6 +43,7 @@ add_library(jiege_native SHARED
     style_m10r.cpp
     style_log.cpp
     leica_wb.cpp
+    leica_frame.cpp
     style_basic.cpp
     style_adobe.cpp
     style_stock.cpp

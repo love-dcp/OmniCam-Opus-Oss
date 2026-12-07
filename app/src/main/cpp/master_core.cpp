@@ -4,6 +4,7 @@
 // Per lattice node: decode the LMT input code to scene light, the scene front stage (lens profile, master_core.cpp),
 // the look's style plugin (master_style.h), then the output stage inverting display colour into LMT codes.
 #include "master_core.h"
+#include "leica_wb.h"
 #include "master_engine.h"
 #include "master_style.h"
 #include "native_hooks.h"
@@ -255,7 +256,7 @@ uint64_t fnv(const void *data, size_t n, uint64_t h = 1469598103934665603ull) {
 struct SceneLens {
     std::string name;
     float focal = 0, t1 = 0, t2 = 0;
-    Mat3 fm1{}, fm2{};
+    Mat3 fm1{}, fm2{}, cm1{}, cm2{};      // cm1 / cm2: the lens ColorMatrix, scene.bin v2 only
     int hue = 0, sat = 0;                 // one value division
     std::vector<float> hs1, hs2;          // HueSatMap 1 / 2, [hue][sat][3]
 };
@@ -274,8 +275,12 @@ bool loadScene(const std::string &path, std::string *error) {
     std::fclose(file);
     size_t at = 8;
     uint32_t version = 0, count = 0;
-    bool ok = blob.size() > 16 && std::memcmp(blob.data(), "MCSCENE1", 8) == 0 && readValue(blob, at, version) &&
-              version == 1 && readValue(blob, at, count) && count >= 1 && count <= 16;
+    // v1 (MCSCENE1) carries ForwardMatrix + HueSatMap per lens; v2 (MCSCENE2) adds the ColorMatrix, which the
+    // Leica sensor path needs (sceneLensProfile). Both are read, so an older staged file keeps working.
+    const bool v2 = blob.size() > 16 && std::memcmp(blob.data(), "MCSCENE2", 8) == 0;
+    const bool v1 = blob.size() > 16 && std::memcmp(blob.data(), "MCSCENE1", 8) == 0;
+    bool ok = (v1 || v2) && readValue(blob, at, version) && version == (v2 ? 2u : 1u) &&
+              readValue(blob, at, count) && count >= 1 && count <= 16;
     std::vector<SceneLens> lenses;
     for (uint32_t i = 0; ok && i < count; i++) {
         SceneLens l;
@@ -286,7 +291,9 @@ bool loadScene(const std::string &path, std::string *error) {
             at += length;
         }
         ok = ok && readValue(blob, at, l.focal) && readValue(blob, at, l.t1) && readValue(blob, at, l.t2) &&
-             readMat(blob, at, l.fm1) && readMat(blob, at, l.fm2) && readValue(blob, at, hue) && readValue(blob, at, sat) &&
+             readMat(blob, at, l.fm1) && readMat(blob, at, l.fm2) &&
+             (!v2 || (readMat(blob, at, l.cm1) && readMat(blob, at, l.cm2))) &&
+             readValue(blob, at, hue) && readValue(blob, at, sat) &&
              readValue(blob, at, val) && val == 1 && hue >= 2 && hue <= 360 && sat >= 2 && sat <= 64 && l.focal > 0 &&
              l.t1 > 0 && l.t2 > 0 && l.t1 != l.t2;
         l.hue = int(hue);
@@ -300,6 +307,19 @@ bool loadScene(const std::string &path, std::string *error) {
     }
     sceneLenses = std::move(lenses);
     return true;
+}
+
+// The lens' whole Adobe Standard profile (ColorMatrix, ForwardMatrix, HueSatMap at both illuminants) for a style
+// that needs the source camera itself (a white balance other than the frame's); false if the lens is unknown or the
+// staged scene.bin is v1, which carries no ColorMatrix.
+bool sceneLensProfile(const std::string &lens, leicawb::Profile &p) {
+    for (const SceneLens &l : sceneLenses) {
+        if (l.name != lens) continue;
+        p.cm1 = l.cm1, p.cm2 = l.cm2, p.fm1 = l.fm1, p.fm2 = l.fm2, p.hasFm = true;
+        p.t1 = l.t1, p.t2 = l.t2, p.hd = l.hue, p.sd = l.sat, p.hs1 = l.hs1, p.hs2 = l.hs2, p.hsmSrgb = false;
+        return true;
+    }
+    return false;
 }
 
 // Post-CCM linear RGB -> scene-linear ProPhoto D50 for one frame: inverse CCM, the lens' ForwardMatrix and

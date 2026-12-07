@@ -10,6 +10,10 @@
 #include <string>
 #include <vector>
 
+namespace leicawb {
+struct Profile;
+}
+
 namespace mastercolor {
 
 enum class Path : int { Main = 0, Thumbnail = 1, Preview = 2 };
@@ -17,6 +21,9 @@ enum class Path : int { Main = 0, Thumbnail = 1, Preview = 2 };
 // Scene front stage (scene.bin): the Adobe Standard profile of a rear lens. `equivalentFocal` is the
 // 35 mm equivalent focal length of the physical camera; false when no lens is within 25 %.
 bool sceneLensFor(double equivalentFocal, std::string &lens);
+// The lens' whole Adobe Standard profile (ColorMatrix, ForwardMatrix, HueSatMap at both illuminants) for a style that needs the
+// source camera itself (a white balance other than the frame's); false if the lens is unknown.
+bool sceneLensProfile(const std::string &lens, leicawb::Profile &profile);
 
 // A style's own settings, passed to it as they are: name -> value in the unit the style declares. The baker never
 // interprets them; a name the style does not know is ignored, a missing one is the style's default.
@@ -27,6 +34,7 @@ struct Key {
     Path path = Path::Main;
     int cct = 5000;                  // Kelvin, already bucketed by the caller
     std::array<float, 9> ccm{};      // post-AWB CCM of the frame (row major)
+    std::array<float, 3> cameraGain{};   // the frame's AWB gains on the sensor RGB (R, G, B; G = 1), all 0 when unknown
     std::string lens;                // scene front stage profile name (scene.bin)
     bool luxBlend = false;           // main path: trunc(luxindex) > 280
     std::string look = "hncs";       // a style's look id: "hncs", "lumix_standard", "film_<film>", ... (master_style.h)
