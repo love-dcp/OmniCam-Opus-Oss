@@ -468,4 +468,25 @@ bash tools/device_snapshot.sh diff before-uninstall after-flash
 
 卸载后不重启直接开相机：预览正常，模式列表回原厂。LSPosed 侧有 `UnmountedGuard`，检测到模块文件未挂载就把功能关掉，所以不会因为"有 hook 没 payload"崩。
 
-刷入新版（3.1.4+）不需要硬重启也不需要软重启：`apply-now.sh` 重放绑定；`service.sh` 负责的相册/相机资源投放（GR 样式、水印、master color 等）只在开机时跑，想立刻恢复得软重启一次（`su -c 'stop; start'`，不丢 root），否则等下次正常开机。
+刷入新版（3.1.4+）不需要硬重启也不需要软重启：`apply-now.sh` 重放绑定；`service.sh` 负责的相册/相机资源投放（GR 样式、水印、master color 等）只在开机时跑，想立刻恢复得软重启一次（`su -c 'stop; start'`，不丢 root），否则等下次正常开机。### 切滤镜 + 调色盘：换成 Muse 的做法（3.4.1，2026-12-07）
+
+对照 `E:\OmniCam-Muse-main` 后确认，Muse 那条路根本**不经过**出问题的阶段：它不是在原厂 SDK 上打钩子，而是
+
+1. `service.sh` 把一份 `com.oplus.camera.unit.sdk.jar` 铺到相册私有目录 `files/jiege_ipu/`（root 属主、只读、`restorecon` 后按目录取 MLS 类别 —— 少了这一步相册读不到）；
+2. `GalleryColorPalette.replaceSdkLoader()` 找到相册里加载该 jar 的 `BaseDexClassLoader`，换成自己用 `ClassLoaderFactory.createClassLoader` 建的那个；
+3. `p010PathOnly()` 接管 `PaletteProcessUnitSDK.processImage`，自建 EGL 上下文渲染；`restyleDirectly()`/`swapSrcInput()`/`GalleryFilters.install()` 都挂到新 loader 的类上。
+
+Opus 这边原来是 `hookSdkLoader()` + `masterWithoutTransformData()`，即**在原厂 SDK 内部打钩子** —— 切过滤镜之后就是在这条链上画不出来（彩屏 → 黑屏 → 定住）。现在整份 `GalleryColorPalette` 换成了 Muse 的实现，实测**切滤镜 + 划调色盘在同一会话里可用**（黑屏/定住消失）。
+
+铺的 jar 用**本机自己那份** `/product/framework/com.oplus.camera.unit.sdk.jar`（5 353 759 B，md5 `069e5cfc232343d7c640e7f8c0472efc`），不是 Muse 仓库里带的（5 357 287 B，md5 `1d7f8ecb…`，那是另一版固件的）。
+
+**颜色仍偏红（未解决）**：相册里调色盘随「影调越小、饱和度越大」越来越红，而**相机内**同一组滑杆的预览是正确的。已排除：EGL 渲染（`persist.omnicam.paletteegl=0` 仍红）、清空 HDR 变换数据（`palettehdr=1` 反而更红）、按 Display P3 解码（无变化）。定位到的关键对照：**关掉输入替换**（`persist.omnicam.paletteswap=0`）后颜色基本正常、但方向/尺寸不对 —— 说明问题在交给调色盘的那张**输入位图**：我们自己解码的是 Ultra HDR 文件的**主图（SDR base）**，而相册显示、并据以调色的是**合成后的 HDR 图**；饱和度作用在偏暗的 base 上就会推成红色。
+
+因此 3.4.1 末尾改成：`GalleryPaletteScope.capturedMainDecode(template)` 先走 `uprightInput()` —— **直接用管线自己那张输入位图，只做旋正**（`Bitmap.createBitmap(input, …, matrix, true)` 保留 config 与色彩空间），文件解码只作为「输入太小、是缩略代理」时的兜底。这一版**还没上机验证**（手机当时不在手边），下次先按上面的对照走一遍：正常 → 收工；仍偏红 → 下一步查 SDK 的饱和度数学（`CombineLutProcessUnitSDK` 里 palette 的 tone/sat 是作用在哪条曲线上的），必要时把 tone/sat 从 SDK 手里接过来自己做（`restyleDirectly` 里已经有一份 Java 实现在做这件事，现在是线性光版本）。
+
+三个诊断开关（都不写进默认行为）：
+- `persist.omnicam.paletteswap` —— `0` 时不替换调色盘输入位图（对照颜色用）
+- `persist.omnicam.paletteegl` —— `0` 时不接管 `processImage`（对照 EGL 渲染用）
+- `persist.omnicam.palettehdr` —— `1` 时清空大师照片的 `hdr_transform_data`（默认关；开着偏红更明显）
+
+

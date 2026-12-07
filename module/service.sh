@@ -332,6 +332,22 @@ if [ -f "$GALLERY_PREF" ]; then
 fi
 STYLE_OUT="$GALLERY/files/ricoh_gr_styles"
 mkdir -p "$STYLE_OUT"
+# Camera unit SDK with the palette classes (CombineLut, PaletteColorTable) for the gallery's palette
+# editor: GalleryColorPalette.replaceSdkLoader() loads this copy in place of the system jar. The path
+# and the attributes mirror OmniCam Muse, where filter switching and palette drags coexist in one
+# editing session - on the stock jar this line is where the editor went garbage and then black.
+IPU_OUT="$GALLERY/files/jiege_ipu"
+mkdir -p "$IPU_OUT"
+cmp -s "$MODDIR/payload/ipu/com.oplus.camera.unit.sdk.jar" "$IPU_OUT/com.oplus.camera.unit.sdk.jar" \
+    || cp -f "$MODDIR/payload/ipu/com.oplus.camera.unit.sdk.jar" "$IPU_OUT/"
+chown "$GALLERY_UID:$GALLERY_UID" "$IPU_OUT"
+chmod 0711 "$IPU_OUT"
+# The dex has to be read-only, and a root-owned file gets no MLS categories from restorecon alone:
+# take the directory's.
+chown 0:0 "$IPU_OUT/com.oplus.camera.unit.sdk.jar"
+chmod 0444 "$IPU_OUT/com.oplus.camera.unit.sdk.jar"
+restorecon "$IPU_OUT"
+chcon "$(ls -dZ "$IPU_OUT" | awk '{print $1}')" "$IPU_OUT/com.oplus.camera.unit.sdk.jar"
 cp "$MODDIR/payload/watermark_master_styles/"*.json "$STYLE_OUT/"
 if [ -d "$MODDIR/payload/watermark_drawables" ]; then
     cp "$MODDIR/payload/watermark_drawables/"*.webp "$STYLE_OUT/" 2>/dev/null || true

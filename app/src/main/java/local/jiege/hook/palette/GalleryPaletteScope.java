@@ -120,6 +120,14 @@ final class GalleryPaletteScope {
     static android.graphics.Bitmap capturedMainDecode(android.graphics.Bitmap template) {
         String uri = editedUri;
         if (uri == null) return null;
+        // The pipeline's own input already has the capture's tone and colour space - an Ultra HDR
+        // still is composited for display there, while a decode of the file only gives its SDR base.
+        // Handing the palette our darker base is what made the sliders drive the frame red long
+        // before saturation reached its end (measured 2026-12-07: with the swap off the colour was
+        // right). So keep those pixels and only put their geometry right; the file decode below is
+        // the fallback for a block too small to use.
+        android.graphics.Bitmap upright = uprightInput(template);
+        if (upright != null) return upright;
         // cap at the pipeline's own working scale: a full-size decode of a 61-megapixel capture
         // (~200 MB RGBA) would risk killing the gallery process
         int target = Math.min(Math.max(template.getWidth(), template.getHeight()), 4096);
@@ -162,6 +170,28 @@ final class GalleryPaletteScope {
         }
     }
 
+    /**
+     * The pipeline input turned upright, or null when it is too small to serve as the palette's input
+     * (a proxy thumbnail) and the file decode has to take over. Rotation keeps the bitmap's config and
+     * colour space, which is the whole point: those are the pixels the editor itself displays.
+     */
+    private static android.graphics.Bitmap uprightInput(android.graphics.Bitmap input) {
+        if (input == null || input.isRecycled()) return null;
+        int w = input.getWidth(), h = input.getHeight();
+        if (w <= 0 || h <= 0) return null;
+        boolean sideways = mainPortrait ? w > h : (srcExifDegrees != 0 && h > w);
+        if (!sideways) return input;  // already the right way up: the caller keeps it as it is
+        try {
+            android.graphics.Matrix matrix = new android.graphics.Matrix();
+            matrix.postRotate(90f);
+            android.graphics.Bitmap out = android.graphics.Bitmap.createBitmap(input, 0, 0, w, h, matrix, true);
+            return out != null && !out.isRecycled() ? out : null;
+        } catch (Throwable error) {
+            Log.i(TAG, "input rotation failed: " + error);
+            return null;
+        }
+    }
+
     /** Media-store decode at a power-of-two sample, rotated per EXIF, scaled so the long side is target. */
     private static android.graphics.Bitmap decodeMain(String uri, int target) {
         try {
@@ -187,6 +217,12 @@ final class GalleryPaletteScope {
             while (longSide / (sample * 2) >= target) sample *= 2;
             android.graphics.BitmapFactory.Options options = new android.graphics.BitmapFactory.Options();
             options.inSampleSize = sample;
+            // Decode in the capture's own colour space. The camera writes Display P3 stills, and a
+            // decode that lands in sRGB moves every hue: handed to the palette, a saturation slider
+            // then drives the frame red - the SDK's own input keeps the wide gamut, which is why the
+            // same drag looks right in the camera (measured 2026-12-07).
+            options.inPreferredColorSpace =
+                android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.DISPLAY_P3);
             android.graphics.Bitmap raw = null;
             try (java.io.InputStream in = resolver.openInputStream(parsed)) {
                 if (in != null) raw = android.graphics.BitmapFactory.decodeStream(in, null, options);
