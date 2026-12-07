@@ -41,6 +41,7 @@ add_library(jiege_native SHARED
     style_m9.cpp
     style_m240.cpp
     style_m10r.cpp
+    style_log.cpp
     style_basic.cpp
     style_adobe.cpp
     style_stock.cpp
