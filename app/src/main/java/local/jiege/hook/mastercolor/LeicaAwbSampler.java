@@ -1,0 +1,136 @@
+package local.jiege.hook.mastercolor;
+
+import android.opengl.GLES20;
+import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XposedBridge;
+import local.jiege.hook.common.Log;
+
+/**
+ * Samples the preview's Leica AWB windows (M9 sparse lattice, M240 30 x 30 grid) inside the BasicTone program
+ * (leica_preview_gl.cpp), 5 times a second.
+ *
+ * The BasicTone shader gets a Leica branch (inject): with uLeicaSample set it outputs the camera's windows of its own source sampler
+ * instead of the graded pixel. Right after the stock BasicTone draw, the same draw is issued once more into a small target with that
+ * uniform set, and read back asynchronously; the next BasicTone draw collects the result.
+ */
+final class LeicaAwbSampler {
+    private static final String TAG = "LeicaAwbSampler";
+    private static final long SAMPLE_INTERVAL_MS = 200;
+    private static final String SOURCE_DECL = "uniform __samplerExternal2DY2YEXT uTextureSampler;";
+    private static final String MAIN = "void main() {";
+
+    // Source texture coordinates of the cameras' windows: the M9 lattice of the 2608 x 1736 firmware frame (R/G windows in target
+    // columns 0..28, the B windows one column left in 29..57, 19 rows), 4 taps around each centre; the M240 grid of the 2992 x 2000
+    // colour planes (30 x 30 windows of 8 x 8), 4 taps at the quarters of each window; the M10-R grid of 64 x 64 uniform blocks.
+    private static final String GLSL =
+        "uniform int uLeicaSample;\n" +
+        "vec3 leicaTap(highp vec2 uv) {\n" +
+        "    vec3 yuv = texture(uTextureSampler, uv).xyz;\n" +
+        "    return clamp(bt601Ycc2Rgb * (yuv - vec3(0.0, 0.5, 0.5)), 0.0, 1.0);\n" +
+        "}\n" +
+        "vec4 leicaWindow() {\n" +
+        "    ivec2 p = ivec2(gl_FragCoord.xy);\n" +
+        "    highp vec2 c, d;\n" +
+        "    if (uLeicaSample == 1) {\n" +
+        "        int i = clamp(p.y, 0, 18);\n" +
+        "        bool isB = p.x >= 29;\n" +
+        "        int j = clamp(isB ? (p.x - 29) : p.x, 0, 28);\n" +
+        "        c = vec2(((isB ? -16.0 : -15.0) + 87.0 * float(j + 1) + 2.0) / 2608.0, (-17.0 + 87.0 * float(i + 1) + 2.0) / 1736.0);\n" +
+        "        d = vec2(1.0 / 2608.0, 1.0 / 1736.0);\n" +
+        "    } else if (uLeicaSample == 2) {\n" +
+        "        int i = clamp(p.y, 0, 29), j = clamp(p.x, 0, 29);\n" +
+        "        c = vec2((128.0 + 94.0 * float(j) + 4.0) / 2992.0, (183.0 + 56.0 * float(i) + 4.0) / 2000.0);\n" +
+        "        d = vec2(2.0 / 2992.0, 2.0 / 2000.0);\n" +
+        "    } else {\n" +
+        "        int i = clamp(p.y, 0, 63), j = clamp(p.x, 0, 63);\n" +
+        "        c = vec2((float(j) + 0.5) / 64.0, (float(i) + 0.5) / 64.0);\n" +
+        "        d = vec2(0.25 / 64.0, 0.25 / 64.0);\n" +
+        "    }\n" +
+        "    highp vec3 sum = leicaTap(c + vec2(-d.x, -d.y)) + leicaTap(c + vec2(d.x, -d.y))\n" +
+        "                   + leicaTap(c + vec2(-d.x, d.y)) + leicaTap(c + vec2(d.x, d.y));\n" +
+        "    return vec4(clamp(sum * 0.25, 0.0, 1.0), 1.0);\n" +
+        "}\n\n";
+
+    private static volatile int model;   // 0 off, 1 M9, 2 M240, 3 M10-R
+    /** BasicTone program and its uLeicaSample location, used on this thread until its draw. */
+    private static final ThreadLocal<int[]> pendingProgram = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> inPass = new ThreadLocal<>();
+    private static long lastSampleMs;
+    private static boolean logged;
+
+    private LeicaAwbSampler() {}
+
+    static void setActive(int on) {
+        if (model != on) Log.i(TAG, "model=" + on);
+        model = on;
+        if (on == 0) lastSampleMs = 0;
+    }
+
+    /** The Leica branch for a BasicTone shader source with a Y2Y source sampler; null for any other shader. */
+    static String inject(String src) {
+        if (src.contains("uLeicaSample") || !src.contains(SOURCE_DECL) || !src.contains("bt601Ycc2Rgb")) return null;
+        int main = src.indexOf(MAIN);
+        if (main < 0 || src.indexOf(MAIN, main + 1) >= 0) return null;
+        return src.substring(0, main) + GLSL + MAIN + "\n    if (uLeicaSample > 0) { vFragColor = leicaWindow(); return; }"
+            + src.substring(main + MAIN.length());
+    }
+
+    static void onShaderUse(int program, boolean basicTone) {
+        if (model == 0 || !basicTone || program <= 0) {
+            pendingProgram.remove();
+            return;
+        }
+        int loc = GLES20.glGetUniformLocation(program, "uLeicaSample");
+        if (loc < 0) {
+            pendingProgram.remove();
+            return;
+        }
+        pendingProgram.set(new int[] {program, loc});
+    }
+
+    /** Hooks the GLES20 draws: after the BasicTone draw, collects the previous sample and issues the next one. */
+    static void installCamera() {
+        XC_MethodHook draw = new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                final int m = model;
+                if (m == 0 || inPass.get() != null) return;
+                int[] p = pendingProgram.get();
+                if (p == null) return;
+                int[] current = new int[1];
+                GLES20.glGetIntegerv(GLES20.GL_CURRENT_PROGRAM, current, 0);
+                if (current[0] != p[0]) return;
+                pendingProgram.remove();
+                float[] samples = nativeDrain(m);
+                if (samples != null) {
+                    if (!logged) {
+                        logged = true;
+                        int mid = samples.length / 6;
+                        Log.i(TAG, String.format("first sample model %d, %d windows, centre=(%.4f, %.4f, %.4f)", m, samples.length / 3,
+                            samples[3 * mid], samples[3 * mid + 1], samples[3 * mid + 2]));
+                    }
+                    MasterColor.onPreviewAwbSample(samples);
+                }
+                long now = System.currentTimeMillis();
+                if (now - lastSampleMs < SAMPLE_INTERVAL_MS || !nativeBeginPass(p[1], m)) return;
+                lastSampleMs = now;
+                inPass.set(Boolean.TRUE);
+                try {
+                    XposedBridge.invokeOriginalMethod(param.method, param.thisObject, param.args);
+                } finally {
+                    inPass.remove();
+                    nativeEndPass(p[1]);
+                }
+            }
+        };
+        Log.guard(TAG, "preview draws", () -> {
+            XposedBridge.hookMethod(GLES20.class.getMethod("glDrawArrays", int.class, int.class, int.class), draw);
+            XposedBridge.hookMethod(GLES20.class.getMethod("glDrawElements", int.class, int.class, int.class, int.class), draw);
+            XposedBridge.hookMethod(GLES20.class.getMethod("glDrawElements", int.class, int.class, int.class, java.nio.Buffer.class), draw);
+        });
+    }
+
+    private static native boolean nativeBeginPass(int locSample, int model);
+    private static native void nativeEndPass(int locSample);
+    /** The queued readback of `model`'s windows (null when none is queued or it was of another model). */
+    private static native float[] nativeDrain(int model);
+}

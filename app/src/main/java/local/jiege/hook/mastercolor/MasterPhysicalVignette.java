@@ -70,6 +70,7 @@ public final class MasterPhysicalVignette {
         final int gain;
         final int tex;
         final int origVigSwitch;
+        final boolean basicTone;   // a BasicTone preview shader: the one the AWB sampler reads its windows from
         boolean samplerSet;
         int lastEnable = -1;
         float lastSx = -1f;
@@ -83,6 +84,9 @@ public final class MasterPhysicalVignette {
             gain = GLES20.glGetUniformLocation(program, "uFilmVigGain");
             tex = GLES20.glGetUniformLocation(program, "uFilmVigTex");
             origVigSwitch = GLES20.glGetUniformLocation(program, "uVigSwitch");
+            basicTone = GLES20.glGetUniformLocation(program, "uBasicToneLut3dTexture") >= 0
+                || (origVigSwitch >= 0 && GLES20.glGetUniformLocation(program, "uLut3dTexture") >= 0
+                    && GLES20.glGetUniformLocation(program, "uTextureSampler") >= 0);
         }
     }
 
@@ -197,7 +201,11 @@ public final class MasterPhysicalVignette {
                 String src = (String) res;
                 if (!src.contains("uVigSwitch")) return;
                 String patched = injectShader(src, String.valueOf(param.args[0]));
-                if (patched != null) param.setResult(patched);
+                if (patched == null) patched = src;
+                // The Leica AWB sampler reads its windows from the same shader, before the tone LUT.
+                String sampled = LeicaAwbSampler.inject(patched);
+                if (sampled != null) patched = sampled;
+                if (patched != src) param.setResult(patched);
             }
         });
         XposedBridge.hookMethod(symbols.method("GlShader.use"), new XC_MethodHook() {
@@ -222,6 +230,7 @@ public final class MasterPhysicalVignette {
                     }
                 }
                 if (u.enable >= 0) applyUniforms(u, ctx, classLoader);
+                LeicaAwbSampler.onShaderUse(program, u.basicTone);
             }
         });
         if (symbols.has("GlShader.setInt")) {

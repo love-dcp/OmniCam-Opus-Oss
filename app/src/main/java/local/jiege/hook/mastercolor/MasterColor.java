@@ -111,6 +111,35 @@ public final class MasterColor {
     // Preview table worker: one thread. Requests queued while a table is baking are reduced to the latest; a table
     // that is baking always finishes and is published (the preview then follows the newest within one bake), and it is
     // baked before it is published, so the camera never waits for a bake.
+    private static int sampledModel;                 // the camera model the sampler last ran for
+    private static volatile float[] latestAwbSamples;
+    private static volatile long latestAwbSampleAt;
+
+    /** The camera whose own AWB the look asks for (wb = 2): 0 none, 1 M9, 2 M240, 3 M10-R. */
+    private static int leicaAwbModel(String id, Map<String, Float> params) {
+        if (id == null || params == null) return 0;
+        Float wb = params.get("wb");
+        if (wb == null || Math.round(wb) != 2) return 0;
+        return "leica_m9".equals(id) ? 1 : id.startsWith("leica_m240_") ? 2 : id.startsWith("leica_m10r_") ? 3 : 0;
+    }
+
+    /** Runs the preview sampler for the model the look asks for; another model's windows are not this model's. */
+    private static void syncAwbSampler() {
+        final int model = inMaster && enabled ? leicaAwbModel(look, styleParams) : 0;
+        if (model != sampledModel) {
+            sampledModel = model;
+            latestAwbSamples = null;
+            latestAwbSampleAt = 0;
+        }
+        LeicaAwbSampler.setActive(model);
+    }
+
+    /** The preview sampler drained a pass (LeicaAwbSampler). */
+    static void onPreviewAwbSample(float[] samples) {
+        latestAwbSamples = samples;
+        latestAwbSampleAt = System.currentTimeMillis();
+    }
+
     private static final class Request {
         final int generation, cct;
         final float[] ccm, gain;
@@ -147,6 +176,7 @@ public final class MasterColor {
         Log.guard(TAG, "master colour mode", () -> hookModeSwitch());
         Log.guard(TAG, "master colour applied", MasterColor::hookApplied);
         MasterPhysicalVignette.installCamera(classLoader);
+        Log.guard(TAG, "leica awb sampler", LeicaAwbSampler::installCamera);
         Log.i(TAG, "installed");
     }
 
@@ -330,6 +360,7 @@ public final class MasterColor {
                     ++generation;
                 }
             }
+            syncAwbSampler();
             return;
         }
         final boolean first, keepPreview;
@@ -350,6 +381,7 @@ public final class MasterColor {
         }
         if (!first) changeNanos = System.nanoTime();
         Log.i(TAG, "master colour " + id + (blend ? " blend tone " + tone + "% colour " + colour + "%" : ""));
+        syncAwbSampler();
         if (!keepPreview) submit(CLEAR);
         warm(id, params, first);
     }
@@ -367,6 +399,7 @@ public final class MasterColor {
                 inMaster = master;
                 MasterPhysicalVignette.setMasterMode(master);
                 SoftLight.syncHncsGrain(master);
+                syncAwbSampler();
                 if (master) lastLoadArgs = param.args.clone();
                 String dir = master && enabled ? previewDir : null;
                 // Entering / leaving master or a new look table invalidates the cached LUT (index -1).
