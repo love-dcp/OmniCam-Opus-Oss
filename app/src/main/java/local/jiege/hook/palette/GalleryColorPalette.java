@@ -452,18 +452,28 @@ public final class GalleryColorPalette {
     }
 
     /** needsFilterStage(entity), plus a runFilterStage override: false for the captured style. */
-    private static Boolean needsFilterStage(ClassLoader sdkLoader, String stage, Object entity) {        if (entity == null) return Boolean.FALSE;
+    private static Boolean needsFilterStage(ClassLoader sdkLoader, String stage, Object entity) {
+        if (entity == null) return Boolean.FALSE;
         try {
             boolean needs = (Boolean) XposedHelpers.callStaticMethod(XposedHelpers.findClass(stage, sdkLoader),
                 "needsFilterStage", entity);
-            if (!needs) return Boolean.FALSE;
+            if (!needs) {
+                GalleryPaletteScope.setForeignFilter(false);
+                return Boolean.FALSE;
+            }
             String captured = GalleryPaletteScope.capturedFilter;
             if (captured != null) {
                 Object key = XposedHelpers.getStaticObjectField(XposedHelpers.findClass(
                     "com.oplus.ocs.camera.ipusdk.processunit.palette.key.PaletteProcessKeySDK", sdkLoader),
                     "PALETTE_FILTER_ID");
-                if (captured.equals(XposedHelpers.callMethod(entity, "getProcessValue", key))) return Boolean.FALSE;
+                if (captured.equals(XposedHelpers.callMethod(entity, "getProcessValue", key))) {
+                    GalleryPaletteScope.setForeignFilter(false);
+                    return Boolean.FALSE;
+                }
             }
+            // Another filter than the captured one: this is the combination whose palette drags come out
+            // garbage and then black (see GalleryPaletteScope.foreignFilter), so the entry hides now.
+            GalleryPaletteScope.setForeignFilter(true);
             return Boolean.TRUE;
         } catch (Throwable error) {
             Log.e(TAG, "needsFilterStage reflection failed", error);

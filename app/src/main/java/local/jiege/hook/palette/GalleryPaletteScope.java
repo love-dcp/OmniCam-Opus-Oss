@@ -258,7 +258,13 @@ final class GalleryPaletteScope {
             Class<?> lazy = field.getType();
             InvocationHandler handler = (proxy, method, args) -> {
                 Object value = method.invoke(base, args);
-                if ("getValue".equals(method.getName())) return Boolean.TRUE.equals(value) && photoPalette;
+                if ("getValue".equals(method.getName())) {
+                    // The palette entry hides itself once the session switched to another filter: the SDK
+                    // then draws the result from a texture nothing prepares, so every drag after that
+                    // showed a colour-flooded frame and then black (2026-12-07; the stock pipeline does
+                    // the same with the module's hooks bypassed, so the combination is unusable here).
+                    return Boolean.TRUE.equals(value) && photoPalette && !foreignFilter;
+                }
                 return value;
             };
             field.set(null, Proxy.newProxyInstance(lazy.getClassLoader(), new Class<?>[] {lazy}, handler));
@@ -266,6 +272,7 @@ final class GalleryPaletteScope {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
                     Activity activity = (Activity) param.thisObject;
                     masterPhoto = false;
+                    foreignFilter = false;
                     photoPalette = paletteCapture(activity, editedImage(activity.getIntent()), classLoader);
                 }
             });
@@ -476,6 +483,16 @@ final class GalleryPaletteScope {
     /** The photo being edited is a master capture: its src.image already carries the style's tone. */
     static boolean masterPhoto() {
         return masterPhoto;
+    }
+
+    /**
+     * True while this editing session shows a filter other than the one the photo was taken with:
+     * format-drift {@code needsFilterStage} sets it, the palette entry hides while it is set.
+     */
+    private static volatile boolean foreignFilter;
+
+    static void setForeignFilter(boolean value) {
+        foreignFilter = value;
     }
 
     /**

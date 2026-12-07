@@ -17,6 +17,8 @@ Find X9 Ultra（PMA110，相机 7.006.103）上各项功能的原理与涉及文
 
 已知限制（**固件自带的，模块改不了**）：**在“风格”里切过任意滤镜之后再划动调色盘，画面会先彩屏（整块颜色错位）再黑屏**。2026-12-07 用 `persist.omnicam.palettestock=1` 把模块在这条链上的四个钩子（输入替换、BasicTone 阶段、输出写入、几何对齐）全部退化成「模块不存在」后仍复现；把整个模块关掉时调色盘根本不出现（特性开关是模块打开的），所以那条对照无法用「关模块」来做。同一个属性下“只切滤镜、不划调色盘”一直正常。结论：问题在相册 SDK 的滤镜阶段与调色盘阶段叠加，不在模块这四条钩子里。
 
+3.4.1 起把上游那套原生大师色彩/柔光/风格退回合并前（见 [X8U.md](X8U.md) 末节）之后，同一个动作的表现变成「**不再黑屏，但画面会定住**」——比黑屏好一档，仍然是同一条 SDK 路径。想让入口在切滤镜后自动收起做不到：可见性走 `ColorPaletteMode.lazy` 的 `getValue` 代理，SDK 每次会话只读一次，`GalleryPaletteScope.foreignFilter` 标记因此只能在会话内起作用（代码保留，等哪天 SDK 改成按帧读）。
+
 相册进程需要看到 `/odm/lib64` 的叠加（`libAlgoInterface`、`libBasicTonePhoto` 的 X10 路由）。Hybrid Mount 把它创建的叠加登记到 KernelSU 的内核卸载名单，名单对档案里“卸载模块”未关的应用生效；档案只在 SukiSU 里改，`pm uninstall-system-updates` 会让 KernelSU 清除应用的档案（内核日志 `KernelSU: prune uid`）。所以 `post-mount.sh` 和 `service.sh` 用 `ksud umount remove /odm/lib64` 把这一项从名单去掉，相册和相机都不依赖档案；`/odm/etc` 下的配置绑定本来就不在名单里。其余叠加（`/system/etc`、`/product/overlay`、`/my_product/vendor`）和 4 个 ISP 绑定仍按原样卸载。`UnmountedGuard.filesMounted` 同时比对 `/odm/etc` 的配置绑定和 `/odm/lib64` 的库绑定，缺任一项时功能停用，诊断页标红。
 相册的滤镜列表来自同一个 SDK 的 `FilterGroupManager`：`GalleryFilters` 在它初始化后把目录里默认开启的模块滤镜追加到普通组和大师组末尾（名称用目录标题，原厂序号不变）；导入滤镜在相机私有目录、相册读不到，不列出；LUT 不在 `/odm/etc/camera/meishe_lut`、`filters_lut` 的也不列出。
 
