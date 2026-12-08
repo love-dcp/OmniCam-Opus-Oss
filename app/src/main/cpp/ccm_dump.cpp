@@ -1,6 +1,7 @@
 #include "capture_dump.h"
 #include "cl_api.h"
 #include "film_proproc.h"
+#include "leica_capture.h"
 #include "ccm_dump_source.h"
 
 #include <android/log.h>
@@ -8,6 +9,7 @@
 #include <array>
 #include <cerrno>
 #include <cstdio>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -190,6 +192,16 @@ int runKernelDispatch(RunKernel orig, void *engine, const char *source, const st
         captureRawKernel(engine, args, dim, offset, global);
     if (captureDumpCcm() && (name.rfind("proproc_rgb_p010_u16_c1_buf", 0) == 0 || name.rfind("proproc3F_rgb_p010_u16_c1_buf", 0) == 0))
         capture(engine, args, dim, offset, global, local, name);
+    if (name.rfind("proproc", 0) == 0) {
+        static std::chrono::steady_clock::time_point lastLog{};
+        const auto nowTp = std::chrono::steady_clock::now();
+        if (nowTp - lastLog > std::chrono::seconds(2)) {
+            lastLog = nowTp;
+            __android_log_print(ANDROID_LOG_INFO, TAG, "proproc kernel %s args=%zu", name.c_str(), size_t(args.end - args.begin));
+        }
+        // The Leica styles' own AWB samples its windows from this pass's source (leica_capture.h).
+        leicaCaptureProProc(engine, args, offset, global);
+    }
     if (filmProProcOwns(name) && filmProProcRun(engine, name, args, dim, offset, global, local, sync)) return 0;
     return orig(engine, source, name, args, dim, offset, global, local, sync);
 }

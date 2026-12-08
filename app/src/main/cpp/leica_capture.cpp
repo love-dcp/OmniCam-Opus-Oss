@@ -316,17 +316,41 @@ size_t leicaAwbPreviewWindows(int model) {
 void leicaCaptureProProc(void *engine, const CaptureKernelArgs &builder, const size_t *offset, const size_t *global) {
     using namespace clapi;
     const Arg *args = builder.begin;
-    if (builder.end - builder.begin != 43 || !global) return;
+    static std::chrono::steady_clock::time_point lastLog{};
+    const auto nowTp = std::chrono::steady_clock::now();
+    const bool logNow = nowTp - lastLog > std::chrono::seconds(2);
+    if (logNow) lastLog = nowTp;
+    // The stock kernel's argument list differs between builds: 43 on the X9 Ultra, 30 on the X8 Ultra
+    // (proproc_rgb_p010_u16_c1_buf). The head is the same on both; only the tail differs.
+    struct Layout {
+        size_t dst, firstRow, height;
+        bool explicitScale;   // no scale / offset arguments: the output covers the whole source
+    };
+    const size_t count = size_t(builder.end - builder.begin);
+    Layout layout{};
+    if (count == 43) layout = {28, 29, 30, false};
+    else if (count == 30) layout = {27, 28, 2, true};
+    else {
+        if (logNow) __android_log_print(ANDROID_LOG_INFO, "LeicaCapture", "proproc skipped: %zu arguments", count);
+        return;
+    }
+    if (!global) return;
     // Once per frame: its first tile (or a new destination).
-    void *dst = scalar<void *>(args[28]);
-    const int firstRow = int(offset ? offset[1] : 0) + scalar<int>(args[29]);
+    void *dst = scalar<void *>(args[layout.dst]);
+    const int firstRow = int(offset ? offset[1] : 0) + scalar<int>(args[layout.firstRow]);
     std::lock_guard<std::mutex> lock(mutex);
     if (dst == lastDst && firstRow != 0) return;
     lastDst = dst;
     std::string look;
     float toneWeight = 1, colourWeight = 1;
     mastercolor::Params params;
-    if (!masterColorLook(look, toneWeight, colourWeight, params)) return;
+    if (!masterColorLook(look, toneWeight, colourWeight, params)) {
+        if (logNow) __android_log_print(ANDROID_LOG_INFO, "LeicaCapture", "proproc: no custom look selected");
+        return;
+    }
+    if (logNow)
+        __android_log_print(ANDROID_LOG_INFO, "LeicaCapture", "proproc first tile: look=%s model=%d", look.c_str(),
+                            leicaAwbModel(look, params));
     const auto start = std::chrono::steady_clock::now();
 
     Api api(engine);
@@ -338,7 +362,7 @@ void leicaCaptureProProc(void *engine, const CaptureKernelArgs &builder, const s
     pass.ispGain = scalar<float>(args[15]);
     pass.luxBlend = scalar<int>(args[16]) > 280;
     pass.model = leicaAwbModel(look, params);
-    pass.width = int(global[0]), pass.height = scalar<int>(args[30]);
+    pass.width = int(global[0]), pass.height = scalar<int>(args[layout.height]);
     auto store = [&]() {
         if (passes.size() >= kPasses) passes.erase(passes.begin());
         passes.push_back(std::move(pass));
@@ -396,10 +420,17 @@ void leicaCaptureProProc(void *engine, const CaptureKernelArgs &builder, const s
     void *kernel = pass.model == kM9 ? program->m9 : pass.model == kM240 ? program->m240 : program->m10r;
     auto setInt = [&](unsigned i, int v) { return clOk(api.setArg(kernel, i, sizeof(v), &v), "leica arg"); };
     auto setFloat = [&](unsigned i, float v) { return clOk(api.setArg(kernel, i, sizeof(v), &v), "leica arg"); };
+    // Where the output frame sits in the source: upstream passes the stock kernel's own scale and offset
+    // arguments; the X8U kernel has none, and its output is the whole source.
+    float scaleW = 1, scaleH = 1;
+    int offX = 0, offY = 0;
+    if (!layout.explicitScale) {
+        scaleW = scalar<float>(args[24]), scaleH = scalar<float>(args[25]);
+        offX = scalar<int>(args[26]), offY = scalar<int>(args[27]);
+    }
     bool ok = clOk(api.setArg(kernel, 0, args[0].size, args[0].value), "leica src") && clOk(api.setArg(kernel, 1, args[1].size, args[1].value), "leica srcW") &&
               clOk(api.setArg(kernel, 2, args[2].size, args[2].value), "leica srcH") && clOk(api.setArg(kernel, 3, args[3].size, args[3].value), "leica stride") &&
-              clOk(api.setArg(kernel, 4, args[24].size, args[24].value), "leica scaleW") && clOk(api.setArg(kernel, 5, args[25].size, args[25].value), "leica scaleH") &&
-              clOk(api.setArg(kernel, 6, args[26].size, args[26].value), "leica offX") && clOk(api.setArg(kernel, 7, args[27].size, args[27].value), "leica offY") &&
+              setFloat(4, scaleW) && setFloat(5, scaleH) && setInt(6, offX) && setInt(7, offY) &&
               setInt(8, width) && setInt(9, height) && setFloat(10, maxValue) && setInt(11, wy) && setInt(12, wx) &&
               clOk(api.setArg(kernel, 13, sizeof(latticeMem), &latticeMem), "leica lattice") && clOk(api.setArg(kernel, 14, sizeof(outMem), &outMem), "leica out");
     const size_t groups[1] = {size_t((items + 63) / 64 * 64)}, local[1] = {64};
