@@ -1282,3 +1282,26 @@ grSaturationStage 与 MasterLutSlots.saturate 各一处）。逐通道截断会�
 实测表明这个改动对常见画面几乎无影响（大部分表项不触界），所以它不是上面那个不对称的原因，只是把算子改正确。
 
 另加测量开关 persist.omnicam.grsatoff=1：保留挂钩与属性驱动、只跳过模块自己的色阶，用来单独测相机原本的行为。
+GR 饱和度改到输出侧（相机色彩链之后）
+
+有网友反馈 GR 的「饱和度」行像在调冷暖。实测确认那一行确实是饱和度（−40 时平均色度 0.51 → 0.13），但 +40 时
+R-G 涨得比 B-G 多，读起来像暖偏 —— 原因是色阶施加在**合成 3D LUT**（相机 tone mapping 与色域 LUT 的输入）上。
+
+本次把预览的饱和度改到**输出侧**：在预览着色器里，紧跟 3D LUT 采样那一行之后插入 `applyGrSat()`，
+此后只剩「只改 Y」的暗角与可选的缓存灰度，不会再有曲线扭曲它。
+
+实现要点（都已验证）：
+- MasterPhysicalVignette 的着色器注入新增 `uniform float uGrSat` 与 `applyGrSat()`（围绕 luma 缩放色度，
+  任一通道要越界时按同一系数衰减整个 delta）
+- 注入点是 `vFragColor.rgb = texture(uLut3dTexture, vFragColor.rgb).rgb;` 之后 —— 这台机器的预览着色器
+  **不调用 apply3DLut**（内联采样 uLut3dTexture），所以早先按 apply3DLut 赋值匹配的写法一个都没命中；
+  两种方言（vFragColor / FragColor）都保留在回退列表里
+- 饱和度值来自 MasterLutSlots.grSaturationAmount()（行值 -40..40 → -1..1），仅在 GR 模式生效
+- 输入侧的表格色阶默认关闭，可用 persist.omnicam.grsatgl=0 回到旧路径做对比
+
+实测（PKJ110，671）：注入日志 `GR saturation after the LUT sample, resId=…026/…027`；
+三档测量色度 0.538 → 0.693（+40）/ 0.158（−40），说明阶段生效。
+把 0 档的像素代入公式，预测与实测在中亮段吻合（G 0.3994 vs 0.3973，R 0.630 vs 0.641）。
+
+仍有待确认：按色相角统计，+40 时色相从 −61° 移到 −49°（约 12°），偏差集中在 B 通道（实测 0.243 / 预测 0.215）。
+截图测量本身有分带选择偏差与屏幕合成噪声，无法据此断定色偏是否彻底消失，需要肉眼对比 grsatgl=1 / 0 两种模式。

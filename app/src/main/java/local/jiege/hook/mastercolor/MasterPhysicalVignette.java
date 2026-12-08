@@ -49,6 +49,23 @@ public final class MasterPhysicalVignette {
             "uniform vec2 uFilmVigScale;\n" +
             "uniform float uFilmVigGain;\n" +
             "uniform sampler2D uFilmVigTex;\n" +
+            "uniform float uGrSat;\n" +
+            "vec4 applyGrSat(vec4 c) {\n" +
+            "    if (abs(uGrSat) < 0.001) return c;\n" +
+            "    highp float gain = 1.0 + 0.8 * uGrSat;\n" +
+            "    highp float luma = 0.2627 * c.r + 0.6780 * c.g + 0.0593 * c.b;\n" +
+            "    highp float s = 1.0;\n" +
+            "    highp float st = (c.r - luma) * gain;\n" +
+            "    if (st > 1e-6) s = min(s, (1.0 - luma) / st); else if (st < -1e-6) s = min(s, luma / -st);\n" +
+            "    st = (c.g - luma) * gain;\n" +
+            "    if (st > 1e-6) s = min(s, (1.0 - luma) / st); else if (st < -1e-6) s = min(s, luma / -st);\n" +
+            "    st = (c.b - luma) * gain;\n" +
+            "    if (st > 1e-6) s = min(s, (1.0 - luma) / st); else if (st < -1e-6) s = min(s, luma / -st);\n" +
+            "    s = clamp(s, 0.0, 1.0);\n" +
+            "    return vec4(clamp(luma + (c.r - luma) * gain * s, 0.0, 1.0),\n" +
+            "                clamp(luma + (c.g - luma) * gain * s, 0.0, 1.0),\n" +
+            "                clamp(luma + (c.b - luma) * gain * s, 0.0, 1.0), c.a);\n" +
+            "}\n\n" +
             "vec4 applyFilmVig(vec4 c, vec2 uv) {\n" +
             "    if (uFilmVigEnable <= 0) return c;\n" +
             "    highp vec2 d = (uv * 2.0 - 1.0) * uFilmVigScale;\n" +
@@ -70,6 +87,7 @@ public final class MasterPhysicalVignette {
         final int gain;
         final int tex;
         final int origVigSwitch;
+        final int grSat;           // GR saturation on the final colour (-1..1)
         final boolean basicTone;   // a BasicTone preview shader: the one the AWB sampler reads its windows from
         boolean samplerSet;
         int lastEnable = -1;
@@ -84,6 +102,7 @@ public final class MasterPhysicalVignette {
             gain = GLES20.glGetUniformLocation(program, "uFilmVigGain");
             tex = GLES20.glGetUniformLocation(program, "uFilmVigTex");
             origVigSwitch = GLES20.glGetUniformLocation(program, "uVigSwitch");
+            grSat = GLES20.glGetUniformLocation(program, "uGrSat");
             basicTone = GLES20.glGetUniformLocation(program, "uBasicToneLut3dTexture") >= 0
                 || (origVigSwitch >= 0 && GLES20.glGetUniformLocation(program, "uLut3dTexture") >= 0
                     && GLES20.glGetUniformLocation(program, "uTextureSampler") >= 0);
@@ -232,6 +251,7 @@ public final class MasterPhysicalVignette {
                     }
                 }
                 if (u.enable >= 0) applyUniforms(u, ctx, classLoader);
+                if (u.grSat >= 0) GLES20.glUniform1f(u.grSat, grSaturationValue());
                 LeicaAwbSampler.onShaderUse(program, u.basicTone);
             }
         });
@@ -262,12 +282,70 @@ public final class MasterPhysicalVignette {
         Log.i(TAG, "GlShader hooks installed");
     }
 
+    /** Writes the first preview shader source it sees to a file, to read the real assignment text. */
+    private static void dumpShaderOnce(String tag, String src) {
+        try {
+            java.io.File file = new java.io.File("/data/user/0/com.oplus.camera/files/jiege/shader_dump_" + tag + ".glsl");
+            if (file.exists() && file.length() > 0) return;
+            java.io.File dir = file.getParentFile();
+            if (dir != null && !dir.exists()) dir.mkdirs();
+            java.io.FileWriter writer = new java.io.FileWriter(file);
+            writer.write(src);
+            writer.close();
+            Log.i(TAG, "dumped shader resId=" + tag + " to " + file.getAbsolutePath());
+        } catch (Throwable error) {
+            Log.i(TAG, "shader dump failed: " + error);
+        }
+    }
+
+    /**
+     * The assignments whose result is the preview's final colour, in the order they close main(): the gamut LUT
+     * after the tone LUT (the main shader), then the variants that end on the tone LUT or on the vignette.
+     */
+    /** The lines where these preview shaders leave the LUT chain; the colour is final after them. */
+    private static final String[] LUT_SAMPLE_LINES = {
+        "vFragColor.rgb = texture(uLut3dTexture, vFragColor.rgb).rgb;",
+        "vFragColor.rgb = texture(uBasicToneLut3dTexture, vFragColor.rgb).rgb;",
+    };
+
+    private static final String[] FINAL_ASSIGNMENTS = {
+        // the gamut LUT last (the main preview shader, and its BasicTone twin)
+        "vFragColor = apply3DLut(uLut3dTexture, uLutSize, vFragColor, uNeedLut);",
+        "FragColor = apply3DLut(uLut3dTexture, uLutSize, FragColor, uNeedLut);",
+        // variants that end on the tone LUT
+        "vFragColor = apply3DLut(uBasicToneLut3dTexture, uBasicToneLutSize, FragColor, uNeedBasicTone);",
+        "FragColor = apply3DLut(uBasicToneLut3dTexture, uBasicToneLutSize, FragColor, uNeedBasicTone);",
+        // and the ones that end on the vignette helper
+        "vFragColor = applyVig(tempColor);",
+        "FragColor = applyVig(tempColor);",
+    };
+
     private static String injectShader(String src, String tag) {
         if (src.contains("uFilmVigEnable")) return null;
         int fnPos = src.indexOf("mediump float getGain(");
         if (fnPos < 0) fnPos = src.indexOf("vec4 apply3DLut(");
         if (fnPos < 0) return null;
+        dumpShaderOnce(tag, src);
         String withHelper = src.substring(0, fnPos) + glslHelper(src.contains("#version 300")) + src.substring(fnPos);
+        // The saturation stage goes right after the LUT sample: these shaders apply uLut3dTexture inline (no
+        // apply3DLut call), and everything past that point only scales Y or writes a cache grayscale.
+        for (String sample : LUT_SAMPLE_LINES) {
+            if (!withHelper.contains(sample)) continue;
+            withHelper = withHelper.replace(sample, sample + "\n    vFragColor = applyGrSat(vFragColor);");
+            Log.i(TAG, "GR saturation after the LUT sample, resId=" + tag);
+            break;
+        }
+        // First the saturation stage, on the source as the camera wrote it: the vignette below rewrites these very
+        // expressions (FragColor -> applyFilmVig(FragColor, ...)), after which they cannot be matched.
+        for (String assignment : FINAL_ASSIGNMENTS) {
+            if (!withHelper.contains(assignment)) continue;
+            int eq = assignment.indexOf(" = ");
+            String lhs = assignment.substring(0, eq) + " = ";
+            String rhs = assignment.substring(eq + 3, assignment.length() - 1);
+            withHelper = withHelper.replace(assignment, lhs + "applyGrSat(" + rhs + ");");
+            Log.i(TAG, "GR saturation on the final colour, resId=" + tag);
+            break;
+        }
         String targetTex = "apply3DLut(uBasicToneLut3dTexture, uBasicToneLutSize, textureColor, uNeedBasicTone)";
         String targetFrag = "apply3DLut(uBasicToneLut3dTexture, uBasicToneLutSize, FragColor, uNeedBasicTone)";
         String targetI60 = "apply3DLut(textureColor)";
@@ -290,6 +368,16 @@ public final class MasterPhysicalVignette {
         }
         Log.i(TAG, "injected GLSL preview vignette resId=" + tag);
         return replaced;
+    }
+
+    /** The GR saturation stage's amount (-1..1), zero outside GR mode or when the GL path is off. */
+    private static float grSaturationValue() {
+        try {
+            if (!local.jiege.hook.gr.GrToneParams.inGrMode()) return 0f;
+            return local.jiege.hook.masterlut.MasterLutSlots.grSaturationAmount();
+        } catch (Throwable error) {
+            return 0f;
+        }
     }
 
     private static boolean ensureLutLoaded() {

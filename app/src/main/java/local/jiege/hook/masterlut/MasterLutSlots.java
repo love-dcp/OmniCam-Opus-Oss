@@ -104,6 +104,13 @@ public final class MasterLutSlots {
         Log.i(TAG, "GR saturation " + clamped);
     }
 
+    /** The GR saturation row as the shader wants it: the row's own -40..40 scaled to -1..1. */
+    public static float grSaturationAmount() {
+        synchronized (values) {
+            return Math.max(-1f, Math.min(1f, values[Param.GR_SATURATION.ordinal()] / 40f));
+        }
+    }
+
     /**
      * The GR saturation stage applied to a combined preview table in place: the table is the camera's
      * own {@code CWCM(SC(LMT(x)))} result, interleaved RGB, so this is exactly the point where a real

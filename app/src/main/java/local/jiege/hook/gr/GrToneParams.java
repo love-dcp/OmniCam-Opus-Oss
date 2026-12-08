@@ -36,7 +36,7 @@ import local.jiege.hook.masterlut.MasterLutSlots;
  *
  * Off with {@code persist.omnicam.grtone=0}.
  */
-final class GrToneParams {
+public final class GrToneParams {
     private static final String TAG = "GrTone";
     private static final String ENABLE = "persist.omnicam.grtone";
     private static final String SATURATION = "persist.omnicam.grsat";
@@ -67,7 +67,25 @@ final class GrToneParams {
         return "1".equals(Props.get("persist.omnicam.grsatoff", "0"));
     }
 
+    /**
+     * Whether the preview's saturation is done on the final colour in the shader (default) rather than on the
+     * composed table here. The table stage sits before the camera's tone mapping and gamut LUT, which scaled the
+     * channels unevenly: at +40 R-G rose 94% while B-G rose 41%, a visible warm cast.
+     */
+    private static boolean tableStageOff() {
+        return stageOff() || !"0".equals(Props.get("persist.omnicam.grsatgl", "1"));
+    }
+
     private GrToneParams() {}
+
+    /** GR mode currently shown: the shader's saturation stage only applies there. */
+    public static boolean inGrMode() {
+        try {
+            return GrState.isGrMode();
+        } catch (Throwable error) {
+            return false;
+        }
+    }
 
     static void install(final ClassLoader classLoader) {
         if ("0".equals(Props.get(ENABLE, "1"))) return;
@@ -95,7 +113,7 @@ final class GrToneParams {
                         // The GR tone tree's Sat axis only moves the SC table's luminance curve, so the
                         // picture needs a colour stage of our own: MasterLutSlots applies one to the
                         // composed preview / capture table, and the A(.., true) below recombines it.
-                        if (saturation && !stageOff()) MasterLutSlots.setGrSaturation(value);
+                        if (saturation) MasterLutSlots.setGrSaturation(value);
                         Object manager = lut();
                         if (manager != null) {
                             if (withReload) XposedHelpers.callMethod(manager, apply, value, true);
@@ -157,7 +175,7 @@ final class GrToneParams {
                         System.arraycopy(built, 0, pristine, 0, built.length);
                         if (!GrState.isGrMode()) return;
                         int value = MasterLutSlots.get(MasterLutSlots.Param.GR_SATURATION);
-                        if (value == 0 || stageOff()) return;
+                        if (value == 0 || tableStageOff()) return;
                         MasterLutSlots.saturate(built, value / 40f);
                         lastOutput = fingerprint(built);
                         Log.i(TAG, "table saturated at " + value);
