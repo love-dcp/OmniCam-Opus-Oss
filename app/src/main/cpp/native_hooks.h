@@ -77,6 +77,8 @@ const BasicToneLayout *basicToneLayout(const char *libraryName);
 bool deviceIsPkj110();
 // True while the selected master filter is MonoPan50, whose own vignette replaces the stock one.
 bool monoPanSelected();
+// The GR bar's saturation row (-40..40), as MasterLutSlots was last told it. The capture's output stage uses it.
+int grSaturationRow();
 // 1 MonoPan50, 2 MonoPan50 Pro (the gallery's grain), 0 neither.
 int monoPanVariant();
 // MonoPan50 capture look (monopan_grain.cpp): the M3 vignette and the original Monopan grain on a master capture's
