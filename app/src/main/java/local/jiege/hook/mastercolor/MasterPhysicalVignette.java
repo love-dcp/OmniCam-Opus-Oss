@@ -282,22 +282,6 @@ public final class MasterPhysicalVignette {
         Log.i(TAG, "GlShader hooks installed");
     }
 
-    /** Writes the first preview shader source it sees to a file, to read the real assignment text. */
-    private static void dumpShaderOnce(String tag, String src) {
-        try {
-            java.io.File file = new java.io.File("/data/user/0/com.oplus.camera/files/jiege/shader_dump_" + tag + ".glsl");
-            if (file.exists() && file.length() > 0) return;
-            java.io.File dir = file.getParentFile();
-            if (dir != null && !dir.exists()) dir.mkdirs();
-            java.io.FileWriter writer = new java.io.FileWriter(file);
-            writer.write(src);
-            writer.close();
-            Log.i(TAG, "dumped shader resId=" + tag + " to " + file.getAbsolutePath());
-        } catch (Throwable error) {
-            Log.i(TAG, "shader dump failed: " + error);
-        }
-    }
-
     /**
      * The assignments whose result is the preview's final colour, in the order they close main(): the gamut LUT
      * after the tone LUT (the main shader), then the variants that end on the tone LUT or on the vignette.
@@ -325,7 +309,6 @@ public final class MasterPhysicalVignette {
         int fnPos = src.indexOf("mediump float getGain(");
         if (fnPos < 0) fnPos = src.indexOf("vec4 apply3DLut(");
         if (fnPos < 0) return null;
-        dumpShaderOnce(tag, src);
         String withHelper = src.substring(0, fnPos) + glslHelper(src.contains("#version 300")) + src.substring(fnPos);
         // The saturation stage goes right after the LUT sample: these shaders apply uLut3dTexture inline (no
         // apply3DLut call), and everything past that point only scales Y or writes a cache grayscale.

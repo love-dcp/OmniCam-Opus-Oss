@@ -205,115 +205,6 @@ int filterProcessV2(void *frame, int stage) {
     return result;
 }
 
-// Closed route, kept for the record: processCore's Image carries the planes as a GPU address (measured
-// 0xc0000001000, which appears in no line of /proc/self/maps -- the process' address space stops near 0x768c...),
-// so the finished capture cannot be rewritten from the CPU here. The guard below is what proved it: it refused the
-// write and logged "planes not writable" instead of faulting. Keep the switch off (default); the capture's GR
-// saturation stays in the composed LUT, and making that hue-neutral needs the pre-compensation described in
-// docs/X8U.md rather than a pixel pass.
-static bool captureStageWanted() {
-    static int cached = -1;
-    if (cached < 0) {
-        char value[PROP_VALUE_MAX] = {};
-        __system_property_get("persist.omnicam.grpx", value);
-        cached = value[0] == '1' ? 1 : 0;
-    }
-    return cached == 1;
-}
-
-// True when [address, address+size) is inside a writable mapping of this process.
-static bool rangeWritable(const void *address, size_t size) {
-    const uintptr_t from = reinterpret_cast<uintptr_t>(address), to = from + size;
-    FILE *maps = std::fopen("/proc/self/maps", "re");
-    if (!maps) return false;
-    char line[512];
-    bool ok = false;
-    while (!ok && std::fgets(line, sizeof(line), maps)) {
-        uintptr_t lo = 0, hi = 0;
-        char perms[8] = {};
-        if (std::sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %7s", &lo, &hi, perms) != 3) continue;
-        if (perms[0] != 'r' || perms[1] != 'w') continue;
-        ok = from >= lo && to <= hi;
-    }
-    std::fclose(maps);
-    return ok;
-}
-
-// The GR saturation on the finished capture: planar 8-bit RGB, three planes of width*height.
-static void applyCaptureSaturation(void *image) {
-    if (!image || !captureStageWanted()) return;
-    const int row = grSaturationRow();
-    if (row == 0) return;
-    const int *header = static_cast<const int *>(image);
-    const int width = header[0], height = header[1];
-    // Capture only: the same hook sees the preview's 1280x960 and the capture's 4096x3072.
-    if (width < 3000 || height < 2000) return;
-    const size_t plane = size_t(width) * size_t(height);
-    if (header[3] != int(plane) || header[4] != int(plane * 3)) return;
-    auto *const *pointers = static_cast<void *const *>(image);
-    unsigned char *r = static_cast<unsigned char *>(pointers[0]);
-    if (!r || !rangeWritable(r, plane * 3)) {
-        __android_log_print(ANDROID_LOG_ERROR, "GrCaptureStage",
-                            "skipped: %dx%d planes not writable at %p", width, height, static_cast<void *>(r));
-        return;
-    }
-    unsigned char *g = r + plane, *b = r + 2 * plane;
-    const float amount = float(std::max(-40, std::min(40, row))) / 40.0f;
-    const float gain = 1.0f + 0.9f * amount;
-    for (size_t i = 0; i < plane; ++i) {
-        const float rf = r[i] * (1.0f / 255.0f), gf = g[i] * (1.0f / 255.0f), bf = b[i] * (1.0f / 255.0f);
-        const float luma = 0.2627f * rf + 0.6780f * gf + 0.0593f * bf;
-        float scale = 1.0f;
-        for (float channel : {rf, gf, bf}) {
-            const float step = (channel - luma) * gain;
-            if (step > 1e-6f) scale = std::min(scale, std::max(0.0f, (1.0f - luma) / step));
-            else if (step < -1e-6f) scale = std::min(scale, std::max(0.0f, luma / -step));
-        }
-        auto put = [&](unsigned char *planeData, float channel) {
-            const float out = luma + (channel - luma) * gain * scale;
-            planeData[i] = static_cast<unsigned char>(std::lround(std::max(0.0f, std::min(1.0f, out)) * 255.0f));
-        };
-        put(r, rf);
-        put(g, gf);
-        put(b, bf);
-    }
-    static bool logged = false;
-    if (!logged) {
-        logged = true;
-        __android_log_print(ANDROID_LOG_INFO, "GrCaptureStage", "GR capture saturation row %d on %dx%d", row, width, height);
-    }
-}
-
-// Discovery: log the Image structs BasicTone passes to processCore (no writes). See dumpImages().
-static bool imageDumpWanted() {
-    static int cached = -1;
-    if (cached < 0) {
-        char value[PROP_VALUE_MAX] = {};
-        __system_property_get("persist.omnicam.grimgdump", value);
-        cached = value[0] == '1' ? 1 : 0;
-    }
-    return cached == 1;
-}
-
-static void dumpImages(const char *when, void *input, void *output) {
-    static std::mutex dumpMutex;
-    static std::vector<int> seen;   // widths already reported, one line per distinct size
-    std::lock_guard<std::mutex> lock(dumpMutex);
-    for (int k = 0; k < 2; k++) {
-        void *image = k == 0 ? input : output;
-        if (!image) continue;
-        const int *i = static_cast<const int *>(image);
-        const void *const *p = static_cast<const void *const *>(image);
-        bool known = false;
-        for (int width : seen) known = known || width == i[0];
-        if (known) continue;
-        seen.push_back(i[0]);
-        __android_log_print(ANDROID_LOG_INFO, "GrImage", "%s %s ints %d %d %d %d %d %d | ptrs %p %p %p %p",
-                            when, k == 0 ? "in " : "out", i[0], i[1], i[2], i[3], i[4], i[5],
-                            p[0], p[1], p[2], p[3]);
-    }
-}
-
 uintptr_t processCore(void *object, void *input, void *output, void *parameters, void *metadata) {
     int previous = activeProfile;
     bool previousMaster = activeMaster;
@@ -331,7 +222,6 @@ uintptr_t processCore(void *object, void *input, void *output, void *parameters,
             frameProfiles.erase(found);
         }
     }
-    if (known && profile.profile == kGr && imageDumpWanted()) dumpImages("before", input, output);
     if (known) {
         activeProfile = profile.profile;
         activeMaster = profile.master;
@@ -343,10 +233,7 @@ uintptr_t processCore(void *object, void *input, void *output, void *parameters,
         }
     }
     uintptr_t result = originalProcessCore(object, input, output, parameters, metadata);
-    if (known && profile.profile == kGr) {
-        applyCaptureSaturation(input);
-        if (imageDumpWanted()) dumpImages("after ", input, output);
-    }
+
     activeProfile = previous;
     activeMaster = previousMaster;
     activeMasterDir = previousDir;

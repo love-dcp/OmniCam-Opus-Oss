@@ -464,19 +464,11 @@ void onLibraryLoadedForLutSlots(HookFunction hook, const char *name, void *handl
     }
 }
 
-// The GR row, kept for the capture's output stage (gr_basictone.cpp).
-std::atomic<int> grSaturationRowValue{0};
-
-int grSaturationRow() {
-    return grSaturationRowValue.load();
-}
-
 extern "C" JNIEXPORT void JNICALL
 Java_local_jiege_hook_masterlut_MasterLutSlots_nativeSetParams(JNIEnv *env, jclass, jintArray values) {
     int params[kParamCount] = {};
     jsize length = std::min<jsize>(env->GetArrayLength(values), kParamCount);
     env->GetIntArrayRegion(values, 0, length, params);
-    grSaturationRowValue.store(params[kGrSaturation]);
     auto built = build(params);
     std::lock_guard<std::mutex> lock(slotsMutex);
     current = built;
