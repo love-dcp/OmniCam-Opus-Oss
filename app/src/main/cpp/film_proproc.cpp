@@ -563,6 +563,19 @@ int scanLibrary(dl_phdr_info *info, size_t, void *data) {
     return 0;
 }
 
+// Diagnostic: with persist.omnicam.filmgaintest=1 the grain's delta is scaled 30x at build time, so a capture
+// shows whether the step reaches the kernel's output at all.
+static void applyGrainTest(std::string &source) {
+    char value[PROP_VALUE_MAX] = {};
+    __system_property_get("persist.omnicam.filmgaintest", value);
+    if (value[0] != '1') return;
+    const std::string from = "clamp(delta, -0.12f, 0.12f)";
+    const size_t at = source.find(from);
+    if (at == std::string::npos) return;
+    source.replace(at, from.size(), "clamp(delta * 30.f, -1.f, 1.f)");
+    filmTrace("grain test: delta scaled 30x");
+}
+
 // The X8 Ultra's library: the kernel is written out (no PROPROC_RGB_TO_P010 macro) and takes 30 arguments.
 int scanLibraryX8u(dl_phdr_info *info, size_t, void *data) {
     static const char pixel[] = "inline float3 proproc_rgb_p010_pixel_u16(";
@@ -632,6 +645,7 @@ bool filmProgramSource(std::string &out) {
         return false;
     out = std::string(kCcmDumpSource) + layoutDefines() + kFilmFunctions + pixel + macro + kFilmKernels +
           "PROPROC_RGB_TO_P010(proproc3F_film_rgb_p010_u16_c1_buf, ushort, proproc3F_rgb_p010_pixel_u16)\n";
+    applyGrainTest(out);
     return true;
 }
 
@@ -675,11 +689,12 @@ bool filmProgramSourceX8u(std::string &out) {
                      "gammaVec = clamp(gammaVec, 0.f, (3178.f / 4095.f));\n    gammaVec = film_grain(gammaVec, x, y, filmPars, filmNoise, filmNoiseY0);") ||
         !replaceOnce(kernel, "__kernel void proproc_rgb_p010_u16_c1_buf(", "__kernel void proproc_film_rgb_p010_u16_c1_buf(") ||
         !replaceOnce(kernel, "int dstOffsetY, int dstHeight) {",
-                     "int dstOffsetY, int dstHeight, __global float* filmPars, __global half* filmGrid, __global half* filmNoise, int filmNoiseY0) {") ||
+                     "int dstOffsetY, int dstHeight, __global half* filmGrid, __global half* filmNoise, int filmNoiseY0) {") ||
         !replaceOnce(kernel, "proproc_rgb_p010_pixel_u16(src,",
-                     "proproc_rgb_p010_pixel_u16(filmPars, filmGrid, filmNoise, filmNoiseY0, src,"))
+                     "proproc_rgb_p010_pixel_u16(pars, filmGrid, filmNoise, filmNoiseY0, src,"))
         return false;
     out = std::string(kCcmDumpSource) + layoutDefines() + kFilmFunctions + pixel + kernel + kFilmKernels;
+    applyGrainTest(out);
     filmKernelIsX8u = true;
     return true;
 }
