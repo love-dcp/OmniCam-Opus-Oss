@@ -487,7 +487,12 @@ struct SceneOfFrame {
     std::array<float, 9> ccm;
     int cct;
     std::string lens;
+    std::chrono::steady_clock::time_point at;
 };
+// How old the newest entry may be for the film path to use it when no CCM matches. A frame's thumbnail is baked
+// ahead of its ProProc pass (measured about a minute on this build), and the entry only needs the frame's colour
+// temperature and lens, which hold for a scene.
+constexpr int kSceneFallbackMs = 120000;
 std::mutex sceneMutex;
 std::vector<SceneOfFrame> sceneOfFrames;
 constexpr size_t kSceneOfFrames = 12;
@@ -506,6 +511,25 @@ bool masterColorSceneOfFrame(const float ccm[9], int &cct, std::string &lens) {
             for (size_t i = 0; i < sceneOfFrames.size() && i < 4; i++)
                 __android_log_print(ANDROID_LOG_INFO, kTag, "  stored[%zu] %.4f %.4f %.4f lens=%s", i, sceneOfFrames[i].ccm[0],
                                     sceneOfFrames[i].ccm[1], sceneOfFrames[i].ccm[2], sceneOfFrames[i].lens.c_str());
+        }
+    }
+    // The newest entry, for the fallback below.
+    const bool any = !sceneOfFrames.empty();
+    if (any) {
+        const SceneOfFrame &newest = sceneOfFrames.back();
+        const auto age = std::chrono::steady_clock::now() - newest.at;
+        if (age < std::chrono::milliseconds(kSceneFallbackMs)) {
+            // No CCM match will follow for a frame whose BasicTone bake has not run yet (the first capture after the
+            // camera started): its own thumbnail entry is the same scene, the same second.
+            bool same = true;
+            for (int k = 0; k < 9 && same; k++) same = std::fabs(newest.ccm[k] - ccm[k]) < 2e-3f;
+            if (!same) {
+                cct = newest.cct;
+                lens = newest.lens;
+                __android_log_print(ANDROID_LOG_INFO, kTag, "scene fallback: newest entry (%dK %s) for CCM %.4f %.4f %.4f",
+                                    newest.cct, newest.lens.c_str(), ccm[0], ccm[1], ccm[2]);
+                return !lens.empty();
+            }
         }
     }
     for (size_t i = sceneOfFrames.size(); i-- > 0;) {
@@ -623,7 +647,7 @@ std::string masterColorCaptureDir(const MasterColorCapture &capture, int width, 
     {
         std::lock_guard<std::mutex> lock(sceneMutex);
         if (sceneOfFrames.size() >= kSceneOfFrames) sceneOfFrames.erase(sceneOfFrames.begin());
-        sceneOfFrames.push_back({key.ccm, key.cct, key.lens});
+        sceneOfFrames.push_back({key.ccm, key.cct, key.lens, std::chrono::steady_clock::now()});
     }
     std::string dir = std::string(kLive) + key.name();
     bool ok = ensure(dir, key);
