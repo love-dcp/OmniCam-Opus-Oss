@@ -63,6 +63,23 @@ final class LeicaAwbSampler {
         return model != 0 || calibrate;
     }
 
+    private static String prop(String name, String fallback) {
+        try {
+            Class<?> type = Class.forName("android.os.SystemProperties");
+            return String.valueOf(type.getMethod("get", String.class, String.class).invoke(null, name, fallback)).trim();
+        } catch (Throwable error) {
+            return fallback;
+        }
+    }
+
+    /**
+     * Whether the shader should carry the sampling branch: one of the two opt-in switches is set. Read when the
+     * shader source is patched, so turning a switch on later needs a camera restart.
+     */
+    static boolean injectWanted() {
+        return "1".equals(prop("persist.omnicam.leicaawb", "0")) || "1".equals(prop("persist.omnicam.leicaawbcal", "0"));
+    }
+
     static void setCalibrate(boolean on) {
         calibrate = on;
         lastGridLog = 0;
@@ -149,17 +166,17 @@ final class LeicaAwbSampler {
                 if (calibrate && samples != null && samples.length >= 29 * 19 * 3
                         && gridNow - lastGridLog > 2000) {
                     lastGridLog = gridNow;
-                    // The grid as the shader read it: row 0 first, one character per window.
+                    // The grid as the shader read it: row 0 first, one character per window, full 29 x 19.
                     final String ramp = " .:-=+*#%@";
-                    for (int row = 0; row < 19; row += 2) {
+                    for (int row = 0; row < 19; row++) {
                         StringBuilder line = new StringBuilder();
-                        for (int col = 0; col < 29; col += 2) {
+                        for (int col = 0; col < 29; col++) {
                             int w = row * 29 + col;
                             float lum = 0.299f * samples[3 * w] + 0.587f * samples[3 * w + 1] + 0.114f * samples[3 * w + 2];
                             int level = Math.max(0, Math.min(9, (int) (lum * 9.99f)));
                             line.append(ramp.charAt(level));
                         }
-                        Log.i(TAG, "grid t=" + gridNow + " " + line);
+                        Log.i(TAG, "grid t=" + gridNow + " r" + row + " " + line);
                     }
                 }
                 if (samples != null) {

@@ -588,5 +588,17 @@ bool leicaPreviewAwb(const mastercolor::Key &key, const float *samples, size_t c
         for (int c = 0; c < 3; c++) cam[3 * w + size_t(c)] = float(std::max(bal[size_t(c)] * ns[size_t(c)] * scale, 0.0));
     }
     leicawb::Vec3 white{};
-    return solve(model, src, cam.data(), key, bv, true, key.cameraGain, white, outX, outY);
+    const bool solved = solve(model, src, cam.data(), key, bv, true, key.cameraGain, white, outX, outY);
+    {
+        static std::chrono::steady_clock::time_point lastLog{};
+        const auto nowTp = std::chrono::steady_clock::now();
+        if (nowTp - lastLog > std::chrono::seconds(1)) {
+            lastLog = nowTp;
+            double cct = 0, duv = 0;
+            leicawb::cctDuv(white, cct, duv);
+            __android_log_print(ANDROID_LOG_INFO, kTag, "preview solve model=%d solved=%d point=(%d,%d) cct=%.0f frame=%dK", model,
+                                solved ? 1 : 0, outX, outY, cct, key.cct);
+        }
+    }
+    return solved;
 }

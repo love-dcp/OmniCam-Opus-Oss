@@ -202,10 +202,10 @@ public final class MasterPhysicalVignette {
                 if (!src.contains("uVigSwitch")) return;
                 String patched = injectShader(src, String.valueOf(param.args[0]));
                 if (patched == null) patched = src;
-                // The Leica AWB sampler reads its windows from the same shader, before the tone LUT. Only while it
-                // is armed: the injected branch makes the shader bigger, and that alone was enough to slow the
-                // preview LUT past the palette env's window (professional preview grey).
-                String sampled = LeicaAwbSampler.armed() ? LeicaAwbSampler.inject(patched) : null;
+                // The Leica AWB sampler reads its windows from the same shader, before the tone LUT. Only when one
+                // of its opt-in switches is set: the branch makes the shader bigger, and the default path should
+                // leave the camera's shader exactly as it wrote it.
+                String sampled = LeicaAwbSampler.injectWanted() ? LeicaAwbSampler.inject(patched) : null;
                 if (sampled != null) patched = sampled;
                 if (patched != src) param.setResult(patched);
             }

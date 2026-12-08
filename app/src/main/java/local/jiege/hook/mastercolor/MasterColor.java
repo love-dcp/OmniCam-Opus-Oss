@@ -116,6 +116,9 @@ public final class MasterColor {
     // baked before it is published, so the camera never waits for a bake.
     private static int sampledModel;                 // the camera model the sampler last ran for
     private static boolean loggedNoAec;
+    private static final int AWB_AGREE = 8, AWB_HYSTERESIS = 25;   // plane units
+    private static int[] candidatePoint, writtenPoint;
+    private static int awbAgreements;
     private static volatile float[] latestAwbSamples;
     private static volatile long latestAwbSampleAt;
 
@@ -810,10 +813,25 @@ public final class MasterColor {
                 }
                 int[] point = nativeSolveAwbPreview(base, samples, aec);
                 if (point != null && point.length == 2) {
-                    keyParams = new HashMap<>(keyParams);
-                    keyParams.put("awb_x", (float) point[0]);
-                    keyParams.put("awb_y", (float) point[1]);
-                    nativeSetPreviewAwb(point[0], point[1]);
+                    // The estimate jitters from frame to frame: adopt a point only once three solves in a row agree,
+                    // and replace a written one only when the new point differs by more than AWB_HYSTERESIS.
+                    if (candidatePoint != null && Math.abs(point[0] - candidatePoint[0]) <= AWB_AGREE
+                            && Math.abs(point[1] - candidatePoint[1]) <= AWB_AGREE) {
+                        awbAgreements++;
+                    } else {
+                        awbAgreements = 1;
+                    }
+                    candidatePoint = point.clone();
+                    final boolean moved = writtenPoint == null || Math.abs(point[0] - writtenPoint[0]) > AWB_HYSTERESIS
+                            || Math.abs(point[1] - writtenPoint[1]) > AWB_HYSTERESIS;
+                    if (awbAgreements >= 3 && moved) {
+                        writtenPoint = point.clone();
+                        keyParams = new HashMap<>(keyParams);
+                        keyParams.put("awb_x", (float) point[0]);
+                        keyParams.put("awb_y", (float) point[1]);
+                        nativeSetPreviewAwb(point[0], point[1]);
+                        Log.i(TAG, "preview awb point " + point[0] + "," + point[1] + " (" + awbAgreements + " agreeing solves)");
+                    }
                 } else {
                     Log.i(TAG, "preview: firmware AWB not solved for " + look);
                 }
