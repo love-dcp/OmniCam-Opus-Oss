@@ -117,10 +117,37 @@ public final class MasterLutSlots {
         for (int i = 0; i + 2 < table.length; i += 3) {
             float r = table[i], g = table[i + 1], b = table[i + 2];
             float luma = 0.2627f * r + 0.6780f * g + 0.0593f * b;
-            table[i] = clamp(luma + (r - luma) * gain);
-            table[i + 1] = clamp(luma + (g - luma) * gain);
-            table[i + 2] = clamp(luma + (b - luma) * gain);
+            shade(luma, gain, table, i, r - luma, g - luma, b - luma);
         }
+    }
+
+    /**
+     * Writes {@code luma + delta * gain} for the three channels at {@code at}, attenuating the whole delta when a
+     * channel would leave [0, 1]. Clamping per channel instead stops one channel at the rail while the others keep
+     * moving, which shifts hue: at +40 that read as a warm cast (R-G +45%, B-G -18%).
+     */
+    private static void shade(float luma, float gain, float[] out, int at, float dr, float dg, float db) {
+        float scale = 1f;
+        scale = headroom(scale, luma, dr, gain);
+        scale = headroom(scale, luma, dg, gain);
+        scale = headroom(scale, luma, db, gain);
+        out[at] = clamp(luma + dr * gain * scale);
+        out[at + 1] = clamp(luma + dg * gain * scale);
+        out[at + 2] = clamp(luma + db * gain * scale);
+    }
+
+    /** The largest fraction of {@code delta * gain} that keeps {@code luma + delta * gain * s} inside [0, 1]. */
+    private static float headroom(float scale, float luma, float delta, float gain) {
+        float step = delta * gain;
+        if (step > 1e-6f) {
+            float room = (1f - luma) / step;
+            return Math.min(scale, Math.max(0f, room));
+        }
+        if (step < -1e-6f) {
+            float room = luma / -step;
+            return Math.min(scale, Math.max(0f, room));
+        }
+        return scale;
     }
 
     private static float clamp(float v) {

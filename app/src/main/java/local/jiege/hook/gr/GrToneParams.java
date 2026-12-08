@@ -62,6 +62,11 @@ final class GrToneParams {
     private static int lastOutput;
     private static volatile boolean wasGr;
 
+    /** Measurement switch: skips the module's own saturation stage so the camera's row can be measured alone. */
+    private static boolean stageOff() {
+        return "1".equals(Props.get("persist.omnicam.grsatoff", "0"));
+    }
+
     private GrToneParams() {}
 
     static void install(final ClassLoader classLoader) {
@@ -90,7 +95,7 @@ final class GrToneParams {
                         // The GR tone tree's Sat axis only moves the SC table's luminance curve, so the
                         // picture needs a colour stage of our own: MasterLutSlots applies one to the
                         // composed preview / capture table, and the A(.., true) below recombines it.
-                        if (saturation) MasterLutSlots.setGrSaturation(value);
+                        if (saturation && !stageOff()) MasterLutSlots.setGrSaturation(value);
                         Object manager = lut();
                         if (manager != null) {
                             if (withReload) XposedHelpers.callMethod(manager, apply, value, true);
@@ -152,7 +157,7 @@ final class GrToneParams {
                         System.arraycopy(built, 0, pristine, 0, built.length);
                         if (!GrState.isGrMode()) return;
                         int value = MasterLutSlots.get(MasterLutSlots.Param.GR_SATURATION);
-                        if (value == 0) return;
+                        if (value == 0 || stageOff()) return;
                         MasterLutSlots.saturate(built, value / 40f);
                         lastOutput = fingerprint(built);
                         Log.i(TAG, "table saturated at " + value);

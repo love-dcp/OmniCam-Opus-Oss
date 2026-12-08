@@ -114,9 +114,17 @@ bool grSaturationStage(int value, Stage &stage) {
     float gain = 1.0f + 0.9f * amount;  // -1 -> 0.1 (nearly grey), +1 -> 1.9
     stage = [gain](float rgb[3]) {
         // Rec.2020 luma of the HLG-coded frame: any positive weights keep a neutral neutral.
-        float luma = 0.2627f * rgb[0] + 0.6780f * rgb[1] + 0.0593f * rgb[2];
+        const float luma = 0.2627f * rgb[0] + 0.6780f * rgb[1] + 0.0593f * rgb[2];
+        // The delta is attenuated as a whole when a channel would leave [0, 1]: clamping each channel on its own
+        // stops one at the rail while the others keep moving, which shifts hue (measured: +40 read as a warm cast).
+        float scale = 1.0f;
+        for (int c = 0; c < 3; ++c) {
+            const float step = (rgb[c] - luma) * gain;
+            if (step > 1e-6f) scale = std::min(scale, std::max(0.0f, (1.0f - luma) / step));
+            else if (step < -1e-6f) scale = std::min(scale, std::max(0.0f, luma / -step));
+        }
         for (int c = 0; c < 3; ++c)
-            rgb[c] = std::clamp(luma + (rgb[c] - luma) * gain, 0.0f, 1.0f);
+            rgb[c] = std::clamp(luma + (rgb[c] - luma) * gain * scale, 0.0f, 1.0f);
     };
     return true;
 }
