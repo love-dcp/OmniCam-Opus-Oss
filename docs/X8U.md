@@ -1143,3 +1143,38 @@ adb logcat -d | grep NativeEntry
 期间代码侧的加固（已合入，见 `native_entry.cpp`）：`sweepLoaded()` 增加了 `libAlgoInterface.so` /
 `libBasicTonePhoto.so` 并分发 `onLibraryLoadedForGr`；`native_init` 增加一次延迟清扫，避免「注册得晚 + 之后没有库加载事件」
 时成片钩子永远装不上。
+
+### 重启后 M9 预览变灰：Leica AWB 表被旧模块的 service.sh 丢掉了（2026-12-08）
+
+现象：硬重启 + 重新 root 之后，大师模式下 **只有 Leica M9 变灰**，M240 / M10-R 正常；判据 `tone env f … -> false`、`O=false`。
+（重启前原生层是死的，看不出来；原生层恢复后才暴露。）
+
+原因：相机引擎目录 `files/jiege/mastercolor` 里三张 Leica AWB 表不见了 ——
+`m9_awb_p3.bin`、`m240_awb.bin`、`m10r_awb.bin` 全部缺失（`hncs_engine.bin` / `scene.bin` / `fotufilm.bin` / `looks/` 都在，md5 与仓库一致）。
+
+`service.sh` 开机时按 `module.prop` 的 versionCode 与 payload 比对引擎目录，不一致就 `rm -rf` 重铺。
+**仓库里的 service.sh 会铺这三张表**（`cp` + `cmp` 都有），但设备上装的是 **3.1.91 / 617 的旧模块**，旧 service.sh 不认识这些文件，
+重铺时就没有它们。M9 的 `m9Data()` 加载 AWB 表失败 → 烘不出表 → 灰；M240 / M10-R 在当前 wb 模式下用不到表，所以不灰。
+
+识别方法：
+
+```
+ls -l /data/user/0/com.oplus.camera/files/jiege/mastercolor/*.bin
+```
+
+没有 `m9_awb_p3.bin` / `m240_awb.bin` / `m10r_awb.bin` 就是它。
+
+处理：把三张表铺回引擎目录即可（`cp` 到 `files/jiege/mastercolor/`，`chown` 成相机的 uid）。
+**要根治必须刷带新 service.sh 的模块包**（3.5.1 起），否则下次重启还会丢。
+
+排查过程中确认无关的因素（都实测过）：`persist.omnicam.palettepath`（0 / 2 都试过）、`nativeoff=lutslots` / `=all`、
+payload 的 basictone（`SimTool_Preview_Palette_Normal.ini` 等都在）、引擎三件套（md5 与仓库一致）、
+以及预览着色器注入（默认未注入）。灰屏期间 `MasterColor` 的预览表其实一直在正常烘焙（`preview table` / `preview LMT` / `preview reload`），
+`MasterPalette` 的 `tone env f` 返回 false 是结果不是原因。
+
+### LSPosed 不调用 native_init（2026-12-08，已恢复）
+
+硬重启前，模块的 `native_init` 在任何进程都没被调用：预览（Java 钩子）正常，但成片侧全部原生功能静默失效。
+**硬重启 + 重新 root 之后恢复**（logcat 出现 `NativeEntry: native_init in the camera process`）。
+识别方法：`adb logcat -d | grep NativeEntry`，没有 `native_init called in [...]` 就是原生层没启动。
+期间为绕过它而加的 `sweepLoaded()` 扩展与延迟清扫线程已撤回（见提交记录）。

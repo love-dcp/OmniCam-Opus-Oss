@@ -104,24 +104,14 @@ bool inProcess(const char *package) {
 // library that is already there.
 int sweepLoaded(dl_phdr_info *info, size_t, void *) {
     if (!info->dlpi_name || info->dlpi_name[0] == 0) return 0;
-    // Only the libraries the module hooks: dispatching every mapped library would install unrelated hooks
-    // into libraries that were already running (and crashed at pc 0 doing it).
-    const bool lut = std::strstr(info->dlpi_name, "libCombineLut.so")
-        || std::strstr(info->dlpi_name, "libBasicTonePhotoX9.so");
-    const bool gr = std::strstr(info->dlpi_name, "libAlgoInterface.so")
-        || std::strstr(info->dlpi_name, "libBasicTonePhotoX9.so")
-        || std::strstr(info->dlpi_name, "libBasicTonePhoto.so");
-    if (!lut && !gr) return 0;
-    // A library mapped straight out of the APK can refuse RTLD_NOLOAD; a plain dlopen returns the loaded handle.
+    // Only the LUT libs: dispatching every mapped library would install unrelated hooks into
+    // libraries that were already running (and crashed at pc 0 doing it). The capture hooks
+    // (libAlgoInterface / libBasicTone*) are installed from their load events, never from here.
+    if (!std::strstr(info->dlpi_name, "libCombineLut.so")
+        && !std::strstr(info->dlpi_name, "libBasicTonePhotoX9.so")) return 0;
     void *handle = dlopen(info->dlpi_name, RTLD_NOLOAD | RTLD_NOW);
-    if (!handle) handle = dlopen(info->dlpi_name, RTLD_NOW);
-    __android_log_print(ANDROID_LOG_INFO, "NativeEntry", "swept %s handle=%p lut=%d gr=%d",
-                        info->dlpi_name, handle, lut ? 1 : 0, gr ? 1 : 0);
     if (!handle) return 0;
-    if (lut && !nativeOff("lutslots")) onLibraryLoadedForLutSlots(installHook, info->dlpi_name, handle);
-    // The capture side: without this the preview keeps working (Java hooks) and every capture silently
-    // falls back to the stock pipeline when the module registers after these libraries were mapped.
-    if (gr && !nativeOff("gr")) onLibraryLoadedForGr(installHook, info->dlpi_name, handle);
+    if (!nativeOff("lutslots")) onLibraryLoadedForLutSlots(installHook, info->dlpi_name, handle);
     return 0;
 }
 
@@ -166,13 +156,6 @@ LibraryLoadedCallback native_init(const NativeApiEntries *entries) {
     if (!inProcess("com.oplus.camera")) return nullptr;
     __android_log_print(ANDROID_LOG_INFO, "NativeEntry", "native_init in the camera process");
     installHook = entries->hook;
-    // The sweep waits for the first real load because walking the loader from here crashed once, but a
-    // camera that loads nothing after this module registers would then never be swept at all: sweep once
-    // more from a delayed thread, where the module's own hooks are settled.
-    std::thread([] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(400));
-        dl_iterate_phdr(sweepLoaded, nullptr);
-    }).detach();
     if (!nativeOff("all")) {
         if (!nativeOff("bigalloc")) installBigAllocTrace(installHook);
         if (!nativeOff("poppath")) installPopPathRemap(installHook);

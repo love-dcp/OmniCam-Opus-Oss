@@ -58,6 +58,11 @@ final class LeicaAwbSampler {
     private static volatile boolean calibrate;
     private static long lastGridLog;
 
+    /** True while a pass can be issued: a camera model is active or the calibration grid is on. */
+    static boolean armed() {
+        return model != 0 || calibrate;
+    }
+
     static void setCalibrate(boolean on) {
         calibrate = on;
         lastGridLog = 0;
