@@ -475,6 +475,8 @@ bool masterColorCaptureInfo(void *frame, int cctFromParams, MasterColorCapture &
     out.cct = cct;
     out.luxIndex = int(lux);  // fcvtzs, as hybridRawGetMetadataV3
     out.luxBlend = out.luxIndex > 280;
+    // The camera AEC's own APEX BV of the frame: the scene brightness the Leica firmware AWB takes (leica_capture.h).
+    if (m.get(kAecFrameInfoTag, e)) out.bv = aecFrameBv(static_cast<const uint8_t *>(e.data), e.count);
     return true;
 }
 
@@ -564,6 +566,36 @@ std::string masterColorCaptureDir(const MasterColorCapture &capture, int width, 
     key.look = capture.look;
     key.toneWeight = capture.toneWeight;
     key.colourWeight = capture.colourWeight;
+    // The frame's CCM and AWB gains on the sensor RGB (the Leica styles render the sensor's own RGB) and the Leica
+    // auto white balance's plane point. The main image takes them from its ProProc pass (leica_capture.cpp), which
+    // made its LMT input from the very source the AWB sampled; the thumbnail is baked before the frame's ProProc
+    // runs, so it takes the frame metadata's and the point the preview showed at the shutter.
+    const bool firmwareAwb = leicaAwbModel(key.look, key.params) != 0;
+    bool hasPoint = false;
+    int awbX = 0, awbY = 0;
+    if (key.path == mastercolor::Path::Main) {
+        LeicaFrame frame;
+        if (leicaCaptureFrame(key, capture.bv, frame)) {
+            key.ccm = frame.ccm;
+            key.cameraGain = frame.gain;
+            hasPoint = frame.hasPoint, awbX = frame.x, awbY = frame.y;
+        } else {
+            __android_log_print(firmwareAwb ? ANDROID_LOG_ERROR : ANDROID_LOG_WARN, kTag,
+                                "capture: no ProProc pass for this frame, metadata CCM and gains");
+        }
+    } else {
+        hasPoint = previewAwbPoint(awbX, awbY);
+    }
+    // The firmware AWB has no point for this frame: no table, rather than one under another white.
+    if (firmwareAwb && !hasPoint) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "capture: %s has no firmware AWB point, stock LMT", key.look.c_str());
+        inMaster = false;
+        return {};
+    }
+    if (firmwareAwb) {
+        key.params["awb_x"] = float(awbX);
+        key.params["awb_y"] = float(awbY);
+    }
     {
         std::lock_guard<std::mutex> lock(sceneMutex);
         if (sceneOfFrames.size() >= kSceneOfFrames) sceneOfFrames.erase(sceneOfFrames.begin());

@@ -12,6 +12,7 @@
 //
 // Quick images and thumbnails run other kernels (proproc_lite_*) and the other HybridRaw library: they stay as they are.
 #include "film_proproc.h"
+#include "leica_capture.h"
 
 #include <android/log.h>
 #include <dlfcn.h>
@@ -1277,6 +1278,8 @@ static bool filmProProcRunLite(void *engine, const CaptureKernelArgs &builder, u
 bool filmProProcRun(void *engine, const std::string &name, const CaptureKernelArgs &builder, unsigned dim, const size_t *offset, const size_t *global,
                     const size_t *local, bool sync) {
     if (name == kLiteName) return filmProProcRunLite(engine, builder, dim, offset, global, local, sync);
+    // The Leica styles' own AWB (wb = 2) samples its windows from this pass's source, before its first tile.
+    leicaCaptureProProc(engine, builder, offset, global);
     using namespace clapi;
     const Arg *args = builder.begin;
     if (builder.end - builder.begin != 43 || dim != 2 || !global) return false;

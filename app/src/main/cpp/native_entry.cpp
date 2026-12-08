@@ -1,6 +1,8 @@
 // LSPosed native module entry; hooks only camera processes (listed in assets/native_init).
 #include <android/log.h>
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
@@ -102,13 +104,24 @@ bool inProcess(const char *package) {
 // library that is already there.
 int sweepLoaded(dl_phdr_info *info, size_t, void *) {
     if (!info->dlpi_name || info->dlpi_name[0] == 0) return 0;
-    // Only the LUT libs: dispatching every mapped library would install unrelated hooks into
-    // libraries that were already running (and crashed at pc 0 doing it).
-    if (!std::strstr(info->dlpi_name, "libCombineLut.so")
-        && !std::strstr(info->dlpi_name, "libBasicTonePhotoX9.so")) return 0;
+    // Only the libraries the module hooks: dispatching every mapped library would install unrelated hooks
+    // into libraries that were already running (and crashed at pc 0 doing it).
+    const bool lut = std::strstr(info->dlpi_name, "libCombineLut.so")
+        || std::strstr(info->dlpi_name, "libBasicTonePhotoX9.so");
+    const bool gr = std::strstr(info->dlpi_name, "libAlgoInterface.so")
+        || std::strstr(info->dlpi_name, "libBasicTonePhotoX9.so")
+        || std::strstr(info->dlpi_name, "libBasicTonePhoto.so");
+    if (!lut && !gr) return 0;
+    // A library mapped straight out of the APK can refuse RTLD_NOLOAD; a plain dlopen returns the loaded handle.
     void *handle = dlopen(info->dlpi_name, RTLD_NOLOAD | RTLD_NOW);
+    if (!handle) handle = dlopen(info->dlpi_name, RTLD_NOW);
+    __android_log_print(ANDROID_LOG_INFO, "NativeEntry", "swept %s handle=%p lut=%d gr=%d",
+                        info->dlpi_name, handle, lut ? 1 : 0, gr ? 1 : 0);
     if (!handle) return 0;
-    if (!nativeOff("lutslots")) onLibraryLoadedForLutSlots(installHook, info->dlpi_name, handle);
+    if (lut && !nativeOff("lutslots")) onLibraryLoadedForLutSlots(installHook, info->dlpi_name, handle);
+    // The capture side: without this the preview keeps working (Java hooks) and every capture silently
+    // falls back to the stock pipeline when the module registers after these libraries were mapped.
+    if (gr && !nativeOff("gr")) onLibraryLoadedForGr(installHook, info->dlpi_name, handle);
     return 0;
 }
 
@@ -139,9 +152,27 @@ LibraryLoadedCallback native_init(const NativeApiEntries *entries) {
     // black (stuck too on 50MP captures). The editor-side soft light re-render is therefore
     // disabled: master photos show the stock soft light look in the editor, which matches what
     // the stock pipeline does with every other photo.
+    {
+        char cmd[256] = {};
+        int fd = open("/proc/self/cmdline", O_RDONLY);
+        if (fd >= 0) {
+            ssize_t n = read(fd, cmd, sizeof(cmd) - 1);
+            close(fd);
+            if (n > 0) for (int i = 0; i < n; i++) if (cmd[i] == 0) cmd[i] = ' ';
+        }
+        __android_log_print(ANDROID_LOG_INFO, "NativeEntry", "native_init called in [%s] entries=%p", cmd, entries);
+    }
     if (inProcess("com.coloros.gallery3d")) return nullptr;
     if (!inProcess("com.oplus.camera")) return nullptr;
+    __android_log_print(ANDROID_LOG_INFO, "NativeEntry", "native_init in the camera process");
     installHook = entries->hook;
+    // The sweep waits for the first real load because walking the loader from here crashed once, but a
+    // camera that loads nothing after this module registers would then never be swept at all: sweep once
+    // more from a delayed thread, where the module's own hooks are settled.
+    std::thread([] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        dl_iterate_phdr(sweepLoaded, nullptr);
+    }).detach();
     if (!nativeOff("all")) {
         if (!nativeOff("bigalloc")) installBigAllocTrace(installHook);
         if (!nativeOff("poppath")) installPopPathRemap(installHook);

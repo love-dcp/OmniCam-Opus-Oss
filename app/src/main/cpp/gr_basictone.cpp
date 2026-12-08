@@ -10,6 +10,7 @@
 // Offsets are for the engine libraries of ROM 17.0.1.200 (libAlgoInterface.so).
 #include <android/log.h>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
@@ -136,6 +137,17 @@ void getLmtParams(void *parameters, void *frame, int stage) {
             profile.capture.colourWeight = colourWeight;
             profile.capture.params = params;
             profile.profile = kMaster;
+        }
+    }
+    {
+        static std::chrono::steady_clock::time_point lastLog{};
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastLog > std::chrono::seconds(2)) {
+            lastLog = now;
+            __android_log_print(ANDROID_LOG_INFO, "MasterCapture",
+                                "getLmtParams mode=%u gr=%d profile=%d master=%d look=%s",
+                                mode, gr ? 1 : 0, int(profile.profile), profile.master ? 1 : 0,
+                                profile.capture.look.c_str());
         }
     }
     std::lock_guard<std::mutex> lock(profileMutex);

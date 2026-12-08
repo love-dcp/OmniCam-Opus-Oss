@@ -1112,3 +1112,34 @@ R 0.432 / G 0.521 / B 0.552，用户描述为银白色光），而且解出的�
 要做成 wb=2，下一步是**标定本机预览源纹理的几何**：加一个诊断 pass 模式（`uLeicaSample = 9`）在源纹理上取一张均匀网格，
 与屏幕同一区域对比，确定是否需要翻转/旋转/缩放，再把 M9/M240 的窗口格坐标按标定结果换算。这一步不涉及引擎格式，
 风险低于 format 4→6 的迁移。
+
+### 环境故障：LSPosed 不调用 native_init，整个原生层静默失效（2026-12-08）
+
+症状：预览一切正常（Java 钩子驱动），但**成片侧完全没有反应** —— 没有 `capture camera=` 日志、`live/` 里只有 `p*` 预览目录、
+没有 `mb*` 成片目录，也没有任何 `FilmProProc` / `GRBasicTone` / `LeicaCapture` 原生日志。相机不崩、不卡，只是所有成片功能
+（成片 LUT、胶片颗粒、柔光、LUT 槽、GR 调色盘、自然 LCE、Leica AWB 窗口）都退回原厂管线。
+
+识别方法（一条就够）：
+
+```
+adb logcat -d | grep NativeEntry
+```
+
+`native_init` 开头会打 `native_init called in [<进程名>] entries=…`。**没有这一行 = 原生层没启动。**
+（库本身是加载了的：JNI 函数照常可用，所以预览烘焙、`preview solve` 这些都还在工作 —— 这正是它容易被误判成「某个功能坏了」的原因。）
+
+已排除的原因（2026-12-08 实测）：
+
+- 相机应用没有更新（7.006.352，11-26 安装）；系统版本未变
+- `persist.omnicam.nativeoff` 为空
+- APK 里 `assets/native_init`（`libjiege_native.so`）与 `assets/xposed_init` 都在
+- 模块自己的进程里 `native_init` 同样没被调用 → 不是相机进程的作用域问题
+- 软重启 zygote（`setprop ctl.restart zygote`）无效；正常（非降级）安装新版本号无效
+- 没有崩溃（`Crash due to signal` 那条来自别处，栈里没有本模块的库）
+
+判断：LSPosed 的原生模块注册在模块 APK 被反复替换（含 `-d` 降级安装）之后没有刷新。这类注册通常在**硬重启**时重建；
+本机是临时 root、不能硬重启，所以暂时只能等能重启时恢复。恢复后应先确认 `NativeEntry` 那一行出现，再验证成片功能。
+
+期间代码侧的加固（已合入，见 `native_entry.cpp`）：`sweepLoaded()` 增加了 `libAlgoInterface.so` /
+`libBasicTonePhoto.so` 并分发 `onLibraryLoadedForGr`；`native_init` 增加一次延迟清扫，避免「注册得晚 + 之后没有库加载事件」
+时成片钩子永远装不上。
