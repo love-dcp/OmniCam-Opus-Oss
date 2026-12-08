@@ -51,6 +51,9 @@ import local.jiege.hook.common.Log;
  * </ul>
  */
 public final class TiltShiftCapture {
+    /** The last "use case kept" value logged: the hook fires repeatedly with the same value. */
+    private static volatile String lastKeptUseCase = "";
+
     private static final String TAG = "TiltShift";
     private static final String SDK = "com.oplus.ocs.camera.";
     private static final String TILT_SHIFT = "aps_algo_tilt_shift";
@@ -415,7 +418,10 @@ public final class TiltShiftCapture {
                 String withYuv = "sat_photo_none_yuv_case".equals(useCase) ? "sat_photo_case"
                     : "sat_photo_none_yuv_full_size_case".equals(useCase) ? "sat_photo_full_size_case" : null;
                 if (withYuv == null) {
-                    if (!prop(PROP_LOG).isEmpty()) Log.i(TAG, "use case kept " + useCase);
+                    if (!prop(PROP_LOG).isEmpty() && !useCase.equals(lastKeptUseCase)) {
+                        lastKeptUseCase = useCase;
+                        Log.i(TAG, "use case kept " + useCase);
+                    }
                     return;
                 }
                 param.setResult(withYuv);

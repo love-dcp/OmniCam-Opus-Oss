@@ -148,8 +148,21 @@ if [ "$(cat "$MASTER_COLOR/stamp" 2>/dev/null)" != "$MASTER_COLOR_STAMP" ] || ! 
     cp "$MODDIR/payload/master_color/m240_awb.bin" "$MASTER_COLOR/m240_awb.bin"
     cp "$MODDIR/payload/master_color/m10r_awb.bin" "$MASTER_COLOR/m10r_awb.bin"
     cp -r "$MODDIR/payload/master_color/looks" "$MASTER_COLOR/looks"
-    echo "$MASTER_COLOR_STAMP" > "$MASTER_COLOR/stamp"
-    [ -n "$LOOK" ] && echo "$LOOK" > "$MASTER_COLOR/look"
+    # Stamp only when everything landed: a half-staged directory that carries the stamp would never be retried
+    # and master colour would bake nothing until the module is flashed again.
+    STAGED_OK=1
+    head -c 8 "$MASTER_COLOR/hncs_engine.bin" 2>/dev/null | grep -q HNCSENG1 || STAGED_OK=0
+    for F in hncs_engine.bin scene.bin fotufilm.bin m9_awb_p3.bin m240_awb.bin m10r_awb.bin; do
+        [ -s "$MASTER_COLOR/$F" ] || STAGED_OK=0
+    done
+    [ -d "$MASTER_COLOR/looks" ] || STAGED_OK=0
+    if [ "$STAGED_OK" = 1 ]; then
+        echo "$MASTER_COLOR_STAMP" > "$MASTER_COLOR/stamp"
+        [ -n "$LOOK" ] && echo "$LOOK" > "$MASTER_COLOR/look"
+    else
+        rm -f "$MASTER_COLOR/stamp"
+        echo "[service] master colour staging incomplete; retrying next boot"
+    fi
 fi
 mkdir -p "$MASTER_COLOR/live"
 # MonoPan50: the M3 vignette table for the camera, and the grain helper (monopan_helper.cpp), a process of its own that runs

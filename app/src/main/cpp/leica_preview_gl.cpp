@@ -11,6 +11,7 @@
 #include <jni.h>
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -45,13 +46,25 @@ struct Target {
 
 std::mutex targetsMutex;
 std::unordered_map<uintptr_t, std::unique_ptr<Target>> targets;
+// Insertion order, so the oldest context's entry can be dropped when the map grows: its target would be rebuilt
+// from scratch anyway, and a dead context's entry would otherwise sit here for the life of the process.
+std::deque<uintptr_t> targetOrder;
+constexpr size_t kMaxTargets = 8;
 
 Target *currentTarget() {
     EGLContext ctx = eglGetCurrentContext();
     if (ctx == EGL_NO_CONTEXT) return nullptr;
     std::lock_guard<std::mutex> lock(targetsMutex);
-    auto &t = targets[reinterpret_cast<uintptr_t>(ctx)];
-    if (!t) t = std::make_unique<Target>();
+    const uintptr_t key = reinterpret_cast<uintptr_t>(ctx);
+    auto &t = targets[key];
+    if (!t) {
+        t = std::make_unique<Target>();
+        targetOrder.push_back(key);
+        while (targetOrder.size() > kMaxTargets) {
+            targets.erase(targetOrder.front());
+            targetOrder.pop_front();
+        }
+    }
     return t.get();
 }
 

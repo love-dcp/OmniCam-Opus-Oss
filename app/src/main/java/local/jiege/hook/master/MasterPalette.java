@@ -488,7 +488,7 @@ public final class MasterPalette {
                 // Heartbeat: every ~6 s say whether this loop is alive, whether the pre-draw
                 // listener is firing, and what the window looks like. A silent stretch with a
                 // frozen page is what the entry-missing bug looks like from the outside.
-                if (++ticks % 50 == 0) {
+                if (++ticks % 500 == 0) {
                     // Stable builds keep the heartbeat lean: the full geometry probes and the
                     // mask dump speak only when persist.omnicam.paldebug=1 asks for them.
                     boolean debug = "1".equals(prop("persist.omnicam.paldebug", "0"));
@@ -3008,7 +3008,10 @@ public final class MasterPalette {
         if (cached >= 0) return cached;
         int value;
         try {
-            value = Integer.parseInt(prop(PALETTE_PROP, "2").trim());
+            // PKJ110 was verified with 0 (sat/tone rows only): the palette gate path is the one that has gone grey
+            // there, and an update wipes the property, so the default has to be the known-good value.
+            String fallback = local.jiege.hook.common.DeviceProfile.isPkj110() ? "0" : "2";
+            value = Integer.parseInt(prop(PALETTE_PROP, fallback).trim());
         } catch (Throwable error) {
             value = 0;
         }

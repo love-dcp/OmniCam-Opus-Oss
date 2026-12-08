@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -914,6 +915,22 @@ struct Frame {
 
 std::mutex mutex;
 std::unordered_map<void *, std::unique_ptr<Program>> programs;
+    std::deque<void *> programOrder;
+    // Contexts are few in practice; the cap only stops the map from keeping one entry per context forever.
+    static constexpr size_t kMaxClContexts = 4;
+
+    // Drops the oldest entry without destroying it: releasing kernels of a context that may already be gone is
+    // undefined for the driver, so the objects are left to it and only the bookkeeping goes.
+    void trim() {
+        while (programOrder.size() > kMaxClContexts) {
+            auto found = programs.find(programOrder.front());
+            if (found != programs.end()) {
+                found->second.release();
+                programs.erase(found);
+            }
+            programOrder.pop_front();
+        }
+    }
 std::unordered_map<void *, std::unique_ptr<LiteProgram>> litePrograms;
 bool programFailed = false;
 bool liteProgramFailed = false;
@@ -1413,6 +1430,12 @@ bool filmProProcRun(void *engine, const std::string &name, const CaptureKernelAr
     void *context = nullptr;
     if (!clOk(api.queueInfo(queue, 0x1090, sizeof(context), &context, nullptr), "queue context")) return false;
     auto &program = programs[context];
+    if (programOrder.empty() || programOrder.back() != context) {
+        bool known = false;
+        for (void *key : programOrder) known = known || key == context;
+        if (!known) programOrder.push_back(context);
+        trim();
+    }
     if (!program) {
         program = buildProgram(api, context, queue);
         if (!program) {

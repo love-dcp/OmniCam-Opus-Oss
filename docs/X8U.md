@@ -1327,3 +1327,38 @@ E GrCaptureStage: skipped: 4096x3072 planes not writable at 0xc0000001000
 要让它色相中性，正确做法不是改像素，而是**预补偿**：饱和度算子在输出空间是线性的 3×3（围绕亮度缩放色度），
 若相机该帧的颜色矩阵为 M，则在 LUT 输入侧施加 T = M⁻¹ · S · M 即可得到与输出侧完全等价的结果。
 M 可以像 Leica 那条路一样从 ProProc 的 ccmTable（args[17]）读到。
+
+## 3.6.0 稳定版：泄漏与卡顿审计
+
+审计方式：按模式全仓检索 + 逐项读实现 + 设备实测（日志增长率、判据、崩溃与 ANR）。
+实测结论：**模块日志增长率从 1721 字节/15 秒降到 0**（同一场景、同一取景器状态）。
+
+### 修复
+
+| # | 位置 | 问题 | 处理 |
+|---|---|---|---|
+| 1 | `PopSoftFocusTemperature` 的 `FilterIpuAdapter.drawFrame` 钩子 | 去重键里含**每帧都在变**的色温，所以"变化才打日志"实际是**每帧**拼 6 段字符串 + 写一行日志，在绘制线程上；一个会话的模块日志能到 2.7 MB | 去重改用廉价数字签名（只含流派/强度/增益/模式），签名变化时才拼字符串 |
+| 2 | `GrParamDock.sync()`（350 ms 一次）、`GrScaleBar.look()`（600 ms 一次） | 每趟都调 `Resources.getIdentifier(name,"id",pkg)` 做资源名查找，主线程、进程存活期间一直跑 | 资源 id 每进程解析一次并缓存 |
+| 3 | `leica_preview_gl.cpp` 的 `targets` | 按 EGL 上下文索引的 `Target`（FBO + 纹理 + 2 个 PBO）只增不删，切换模式/重建 surface 就多一份，永不回收 | 记录插入顺序，超过 8 个就丢弃最旧的条目 |
+| 4 | `leica_capture.cpp` / `film_proproc.cpp` 的 `programs` | 同样按 CL 上下文索引，只增不删（每个含若干 kernel/program） | 上限 4；丢弃时**不销毁对象**（对已销毁上下文调 clRelease 是未定义行为），只清账，宁可留几 KB 也不冒崩溃风险 |
+| 5 | `LeicaAwbSampler.onShaderUse` | 每次着色器绑定都 `glGetUniformLocation("uLeicaSample")` 做驱动名字查找（等于每帧一次） | 按 program 缓存位置 |
+| 6 | `MasterPalette` 心跳、`TiltShiftCapture` 的 "use case kept" | 每 6 秒一条心跳；"use case kept" 同值反复打 | 心跳改每 500 tick（约 60 秒）；后者只在值变化时打 |
+
+### 安装可靠性（"装好即用"）
+
+| # | 位置 | 问题 | 处理 |
+|---|---|---|---|
+| 7 | `service.sh` 的 master colour 铺装 | 铺装失败**也会写 stamp**，之后不再重试 —— 引擎目录半残缺会永久失效，直到重新刷包 | 只有 6 个文件齐全、`looks/` 存在、`hncs_engine.bin` 的 magic 为 `HNCSENG1` 时才写 stamp；否则删掉 stamp 让下次启动重试 |
+| 8 | `MasterPalette.palettePath()` 的默认值 | 默认 `2`（装调色盘 gate），而更新时 `uninstall.sh` 会删掉全部 `persist.omnicam.*`，于是更新后回到 2；PKJ110 上验证过的是 `0` | PKJ110 默认 `0`，其它机型仍为 `2` |
+
+### 审计后确认无问题的项（未改动）
+
+- 静态持有 Activity/View/Dialog 的类（`HighPixelFilterRow`、`GrParamDock`、`GrPanel`、`MasterProPresets`）都有清理路径（`hide()` / `remove()` / `release()`），且 tick 链在 `stopped` 时不再自续
+- `live/` 目录有清理：超过 192 MB 按批删除，保留最近 8 个
+- `handled` 集合（自然柔化 / 移轴）上限 32；`FillLightSave.requested` 5 分钟过期；`sceneOfFrames` 上限 12；`passes` 有上限
+- 卸载脚本：更新与真删除用「更新标记 + 15 分钟新鲜度」区分，真删除走 `uninstall_full.sh`，缺文件时有降级兜底
+- 全部模块脚本（7 个）在设备 `sh -n` 下语法通过；`zip_module.py` 已排除 `.idsig`/`.zip`/其它 APK，并给 `.sh` 写 0755
+
+### 顺带说明
+
+GR 的「饱和度」行在成片侧仍在合成 LUT 上（详见上一节：像素路线证伪、预补偿缺数据源）。预览侧已是输出侧。

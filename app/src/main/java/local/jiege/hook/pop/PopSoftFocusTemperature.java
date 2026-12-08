@@ -35,10 +35,20 @@ final class PopSoftFocusTemperature {
     private static final int ARG_RETRO_INTENSITY = 22;
     private static final int ARG_TEMPERATURE = 23;
 
+    /** A cheap fingerprint of the draw call: the mode-ish arguments only, never the live temperature. */
+    private static int signatureOf(Object[] args) {
+        int hash = 17;
+        for (int index : new int[] {ARG_FILTER, ARG_RETRO_TYPE, ARG_SUPPORT_GAIN, ARG_CAPTURE_MODE, ARG_RETRO_INTENSITY}) {
+            Object value = args != null && index < args.length ? args[index] : null;
+            hash = hash * 31 + (value == null ? 0 : value.hashCode());
+        }
+        return hash;
+    }
+
     private static final ThreadLocal<Float> temperature = new ThreadLocal<>();
     private static final ThreadLocal<String> filterName = new ThreadLocal<>();
     private static final ThreadLocal<PendingSdkSoftFocus> pendingSdk = new ThreadLocal<>();
-    private static volatile String lastDraw = "";
+    private static volatile int lastDrawSignature = Integer.MIN_VALUE;
     private static volatile String lastFix = "";
     private static volatile String lastSdkFix = "";
 
@@ -70,12 +80,14 @@ final class PopSoftFocusTemperature {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
                 Object live = param.args[ARG_TEMPERATURE];
                 if (live instanceof Float) temperature.set((Float) live);
-                String state = param.args[ARG_FILTER] + " retro=" + param.args[ARG_RETRO_TYPE]
-                        + " retroIntensity=" + param.args[ARG_RETRO_INTENSITY] + " temperature=" + live
-                        + " gain=" + param.args[ARG_SUPPORT_GAIN] + " mode=" + param.args[ARG_CAPTURE_MODE];
-                if (!state.equals(lastDraw)) {
-                    lastDraw = state;
-                    Log.i(TAG, "filter draw: " + state);
+                // A cheap signature first: the temperature moves every frame, so including it in the key logged
+                // the whole preview (megabytes per session) and cost a string build per draw on this thread.
+                int signature = signatureOf(param.args);
+                if (signature != lastDrawSignature) {
+                    lastDrawSignature = signature;
+                    Log.i(TAG, "filter draw: " + param.args[ARG_FILTER] + " retro=" + param.args[ARG_RETRO_TYPE]
+                            + " retroIntensity=" + param.args[ARG_RETRO_INTENSITY] + " temperature=" + live
+                            + " gain=" + param.args[ARG_SUPPORT_GAIN] + " mode=" + param.args[ARG_CAPTURE_MODE]);
                 }
             }
             @Override protected void afterHookedMethod(MethodHookParam param) {

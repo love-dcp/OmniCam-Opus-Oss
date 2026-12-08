@@ -90,6 +90,9 @@ final class LeicaAwbSampler {
      * never reached the draw.
      */
     private static volatile int[] pendingProgram;
+    /** uLeicaSample's location per program: a driver name lookup per bind was one per draw. */
+    private static final java.util.Map<Integer, Integer> uniformLocations =
+        new java.util.concurrent.ConcurrentHashMap<>();
     private static final ThreadLocal<Boolean> inPass = new ThreadLocal<>();
     private static long lastSampleMs;
     private static boolean logged;
@@ -131,7 +134,11 @@ final class LeicaAwbSampler {
             pendingProgram = null;
             return;
         }
-        int loc = GLES20.glGetUniformLocation(program, "uLeicaSample");
+        int loc = uniformLocations.getOrDefault(program, Integer.MIN_VALUE);
+        if (loc == Integer.MIN_VALUE) {
+            loc = GLES20.glGetUniformLocation(program, "uLeicaSample");
+            uniformLocations.put(program, loc);
+        }
         if (loc < 0) {
             if (!loggedNoUniform) { loggedNoUniform = true; Log.i(TAG, "program " + program + " has no uLeicaSample"); }
             pendingProgram = null;

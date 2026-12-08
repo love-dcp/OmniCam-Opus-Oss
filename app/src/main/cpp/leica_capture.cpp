@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -109,6 +110,22 @@ struct Pass {
 
 std::mutex mutex;
 std::unordered_map<void *, std::unique_ptr<Program>> programs;
+    std::deque<void *> programOrder;
+    // Contexts are few in practice; the cap only stops the map from keeping one entry per context forever.
+    static constexpr size_t kMaxClContexts = 4;
+
+    // Drops the oldest entry without destroying it: releasing kernels of a context that may already be gone is
+    // undefined for the driver, so the objects are left to it and only the bookkeeping goes.
+    void trim() {
+        while (programOrder.size() > kMaxClContexts) {
+            auto found = programs.find(programOrder.front());
+            if (found != programs.end()) {
+                found->second.release();
+                programs.erase(found);
+            }
+            programOrder.pop_front();
+        }
+    }
 bool programFailed = false;
 void *lastDst = nullptr;
 std::vector<Pass> passes;   // newest last
@@ -393,6 +410,12 @@ void leicaCaptureProProc(void *engine, const CaptureKernelArgs &builder, const s
         return;
     }
     auto &program = programs[context];
+    if (programOrder.empty() || programOrder.back() != context) {
+        bool known = false;
+        for (void *key : programOrder) known = known || key == context;
+        if (!known) programOrder.push_back(context);
+        trim();
+    }
     if (!program) {
         program = build(api, context, queue);
         if (!program) {

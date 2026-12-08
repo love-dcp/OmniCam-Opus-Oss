@@ -49,6 +49,9 @@ final class GrScaleBar {
     private static Handler handler;
     private static boolean installed;
     private static String lastLine;
+    /** BAR_ID's resource id, resolved once (0 = not resolved yet). */
+    private static volatile int barId;
+
     /** The bar's view id, learnt from the GR page so the hooks can tell it from other bars. */
     private static volatile int grBarId;
 
@@ -170,7 +173,9 @@ final class GrScaleBar {
         if (activity == null || activity.isFinishing()) return;
         View decor = activity.getWindow().getDecorView();
         if (!(decor instanceof ViewGroup)) return;
-        int id = activity.getResources().getIdentifier(BAR_ID, "id", activity.getPackageName());
+        // Resolved once: this runs every 600 ms on the main thread for the life of the process.
+        int id = barId;
+        if (id == 0) barId = id = activity.getResources().getIdentifier(BAR_ID, "id", activity.getPackageName());
         if (id == 0) return;
         grBarId = id;
         View bar = decor.findViewById(id);

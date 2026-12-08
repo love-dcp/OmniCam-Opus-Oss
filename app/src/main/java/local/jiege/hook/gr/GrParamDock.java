@@ -196,8 +196,16 @@ final class GrParamDock {
         return Math.max(dp(activity, BOTTOM_DP), margin);
     }
 
+    /** Resource ids cannot change without a reinstall: resolve each name once. */
+    private static final java.util.Map<String, Integer> ids = new java.util.concurrent.ConcurrentHashMap<>();
+
     private static View idView(Activity activity, ViewGroup root, String name) {
+        Integer cached = ids.get(name);
+        if (cached != null) {
+            return cached <= 0 ? null : root.findViewById(cached);
+        }
         int id = activity.getResources().getIdentifier(name, "id", activity.getPackageName());
+        ids.put(name, id);
         return id == 0 ? null : root.findViewById(id);
     }
 
