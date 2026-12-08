@@ -17,7 +17,11 @@ if [ -d /data/adb/modules/ricoh_pop_x9u ]; then
 fi
 
 PACKAGE=local.jiege.camera
-APK=$(ls "$MODPATH"/omnicam-muse-*.apk 2>/dev/null | head -n 1)
+# The APK this zip ships: named after module.prop's version, never "whichever sorts first" -- a module directory
+# left with an older omnicam-muse-*.apk from a previous flash would hand that one to pm install.
+VERSION=$(sed -n 's/^version=//p' "$MODPATH/module.prop" | tr -d '\r' | tr ' ' '-')
+APK="$MODPATH/omnicam-muse-$VERSION.apk"
+[ -f "$APK" ] || APK=$(ls "$MODPATH"/omnicam-muse-*.apk 2>/dev/null | sort -V | tail -n 1)
 STAGED=/data/local/tmp/omnicam-muse-module.apk
 HAVE=$(dumpsys package "$PACKAGE" 2>/dev/null | sed -n 's/.*versionCode=\([0-9]*\).*/\1/p' | head -n 1)
 WANT=$(sed -n 's/^versionCode=//p' "$MODPATH/module.prop")
@@ -27,5 +31,9 @@ if [ -n "$APK" ] && cp "$APK" "$STAGED" && chmod 0644 "$STAGED"; then
 else
     RESULT="APK missing or not staged"
 fi
+# Any other settings-app APK here is a leftover from an earlier flash: drop it so the next flash has one candidate.
+for OTHER in "$MODPATH"/omnicam-muse-*.apk; do
+    [ -f "$OTHER" ] && [ "$OTHER" != "$APK" ] && rm -f "$OTHER"
+done
 printf 'installed %s -> %s: %s\n' "${HAVE:-none}" "$WANT" "$RESULT" > "$MODPATH/install.log"
 ui_print "- Settings app: $RESULT"
