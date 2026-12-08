@@ -1,4 +1,6 @@
 // White balance of the Leica styles; see leica_wb.h. AnyCam is the reference for every formula here.
+#include <android/log.h>
+
 #include "leica_wb.h"
 
 #include <algorithm>
@@ -550,6 +552,22 @@ M9Result m9Auto(const Profile &src, const Profile &m9, const M9Awb &awb, const f
         }
     r.gain = awb.run(blocks.data(), bv, r.x, r.y, body, iso);
     r.white = scene;
+    {
+        // Diagnostic: the 14-bit blocks the firmware AWB was handed (its validity window is 100 .. 13499).
+        double mn = 1e9, mx = 0, sum = 0;
+        int over = 0, under = 0, used = 0;
+        for (int i = 0; i < 600; i++) {
+            const double *b = blocks.data() + 3 * i;
+            const double lo = std::min(b[0], std::min(b[1], b[2])), hi = std::max(b[0], std::max(b[1], b[2]));
+            if (lo <= 0 && hi <= 0) continue;   // outside the 19 x 29 lattice
+            used++;
+            mn = std::min(mn, lo), mx = std::max(mx, hi), sum += hi;
+            if (hi > 13499) over++;
+            if (lo <= 100) under++;
+        }
+        __android_log_print(ANDROID_LOG_INFO, "LeicaCapture", "m9Auto blocks used=%d min=%.0f max=%.0f meanMax=%.0f over13499=%d under100=%d k=%.4f bv=%d",
+                            used, used ? mn : 0.0, mx, used ? sum / used : 0.0, over, under, k, bv);
+    }
     return r;
 }
 

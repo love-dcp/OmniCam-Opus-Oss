@@ -1178,3 +1178,56 @@ payload 的 basictone（`SimTool_Preview_Palette_Normal.ini` 等都在）、引�
 **硬重启 + 重新 root 之后恢复**（logcat 出现 `NativeEntry: native_init in the camera process`）。
 识别方法：`adb logcat -d | grep NativeEntry`，没有 `native_init called in [...]` 就是原生层没启动。
 期间为绕过它而加的 `sweepLoaded()` 扩展与延迟清扫线程已撤回（见提交记录）。
+
+### M9 固件 AWB 在这台机器上偏暖：块超出了固件的电平有效窗口（2026-12-08）
+
+成片侧 wb=2 打通之后（见上一节），M9 的「M9 测定」成片偏冷/银白，而 M240 / M10-R 的测定正常，
+M9 的「手机测定」(wb=0) 和「预设白平衡」(wb=1) 也正常。原因：
+
+**只有 M9 的固件 AWB 有硬性的电平有效窗口。** `M9Awb::run()` 用 14-bit 码判定每个块是否有效：
+
+```cpp
+const double loThr = (iso <= 0 || iso <= 640) ? 100 : (iso <= 1600 ? 300 : 500);
+valid[i] = mn > loThr && mx <= 13499;      // 白电平 16383
+if (nValid < 10) { ... 放宽到 mn > 1 && mx < 16300 ... }
+```
+
+实测（PKJ110）：
+
+```
+m9Auto blocks used=551 min=30 max=69173 meanMax=5894 over13499=54 under100=19 k=0.6598 bv=1500
+```
+
+最亮的块到了 **69173**，是白电平 16383 的 4 倍多，54 个块超过固件上限 13499 —— 固件把超限的块判无效
+（有效块不足时还会走放宽分支），估计因此被带偏：解出 3283K，而帧自身是 4323K。
+M240 / M10-R 的 `m240Auto` / `m10rAuto` 没有这套窗口，所以同样的窗口数据它们没问题。
+
+wb=0 与 wb=1 不受影响，因为它们**不用窗口统计**：wb=0 用帧自身白点，wb=1 直接取 M9 固件的预设平面点
+（`m9Preset` → `awb.preset()` + `awb.gainAt()`）；只有 wb=2 会跑 `m9Auto`（窗口 → dual-DCP 桥 → 固件 AWB）。
+
+缩放的来源：`leicaCaptureFrame` 里 `toScene = ispGain * 0.18 / greyY`（这台机器 greyY = 0.01692，toScene ≈ 10.67），
+再乘 `k = leicaExposure(key, kM9BaselineEv)`（实测 0.6598，EV≈0）。两者相乘把传感器削顶映射到 M9 白电平的 ~7 倍。
+`greyY` 是引擎在 **LMT 输入域**的灰（经过 CCM / AWB 与编码），而窗口是**源域**的，两者的比例被上游当作近似相等 ——
+在这台机器上这个近似差了一个量级。要彻底修需要确定源域的正确灰，属于后续工作。
+
+**当前处理（已合入）：偏离保护。** `solve()` 里 M9 解出的色温与帧自身色温相差超过 `kMaxAwbDeviation`（800K）时，
+改用帧自身白点对应的平面点（`leicawb::m9Camera`），M9 管线照常跑、白平衡用手机的：
+
+```
+M9 AWB 3283K is 1040K from the frame's 4323K: using the frame's white (plane 306,228)
+```
+
+实测成片不再出现银白色（用户确认两张都正常）。
+
+### X8U 的 ProProc 内核是 30 个参数（2026-12-08）
+
+上游的成片窗口采样按 43 个参数的 ProProc 内核写死（`args[28]` = dst、`args[29]` = 首行、`args[30]` = 高度、
+`args[24..27]` = 缩放与偏移），而 X8U 提交的是 `proproc_rgb_p010_u16_c1_buf`，**只有 30 个参数**，
+所以 `leicaCaptureProProc` 与胶片颗粒的 `filmProProcRun` 在这台机器上一直直接跳过。
+
+实测两套布局的头部索引相同（src 与几何 0..3、CCM 缓冲 17、红蓝增益 12/13、ISP 增益 15、lux 16、maxValue 20），
+只有尾部不同：dst / 首行 / 高度在上游是 28/29/30，这里是 **27/28/2**；上游的缩放与偏移参数在这里没有对应项，
+X8U 的输出覆盖整个源，所以显式传 1/1/0/0。
+
+`ccm_dump.cpp` 里 `leicaCaptureProProc` 原来只在 `filmProProcOwns(name)` 为真时被调用，而它只认 `proproc3F_` 前缀；
+现在任何 `proproc*` 提交都会调用它（它自己有参数个数守卫）。胶片颗粒那条路仍然只认 43 参数，**没有动**。

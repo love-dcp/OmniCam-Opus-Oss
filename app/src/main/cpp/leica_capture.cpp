@@ -27,6 +27,8 @@ namespace {
 
 constexpr char kTag[] = "LeicaCapture";
 constexpr int kM9 = 1, kM240 = 2, kM10r = 3;
+// How far the M9 firmware AWB's illuminant may sit from the frame's own before the frame's white is used.
+constexpr double kMaxAwbDeviation = 800.0;
 constexpr int kM9Windows = 19 * 29;     // the firmware lattice inside its 20 x 30 block grid
 constexpr int kM240Windows = 30 * 30;
 constexpr int kM10rWindows = 64 * 64;
@@ -272,9 +274,21 @@ bool solve(int model, const leicawb::Profile &src, const float *windows, const m
         const M9Data &m9 = m9Data();
         if (!m9.ok) return false;
         const double k = mastercolor::leicaExposure(key, mastercolor::kM9BaselineEv);
-        const leicawb::M9Result r = leicawb::m9Auto(src, m9.profile, m9.awb, windows, windows + size_t(kM9Windows) * 3, scene, k, bvQ8, true,
-                                                    leicawb::kM9ReferenceBody, 0, hsmRounds);
+        leicawb::M9Result r = leicawb::m9Auto(src, m9.profile, m9.awb, windows, windows + size_t(kM9Windows) * 3, scene, k, bvQ8, true,
+                                              leicawb::kM9ReferenceBody, 0, hsmRounds);
         white = m9.profile.whiteOfNeutral({1.0 / r.gain[0], 1.0 / r.gain[1], 1.0 / r.gain[2]}), x = r.x, y = r.y;
+        // The M9's AWB is level sensitive and on this build can land far from the frame's own white; that renders
+        // cold. Past kMaxAwbDeviation the frame's own white is used as the plane point (leicawb::m9Camera).
+        double solvedCct = 0, solvedDuv = 0;
+        leicawb::cctDuv(white, solvedCct, solvedDuv);
+        if (key.cct > 0 && std::fabs(solvedCct - key.cct) > kMaxAwbDeviation) {
+            const leicawb::M9Result own = leicawb::m9Camera(src, m9.profile, m9.awb,
+                                                            {double(frameGain[1]) / frameGain[0], 1.0, double(frameGain[1]) / frameGain[2]},
+                                                            leicawb::kM9ReferenceBody);
+            __android_log_print(ANDROID_LOG_INFO, kTag, "M9 AWB %.0fK is %.0fK from the frame's %dK: using the frame's white (plane %d,%d)",
+                                solvedCct, std::fabs(solvedCct - key.cct), key.cct, own.x, own.y);
+            white = own.white, x = own.x, y = own.y;
+        }
         return true;
     }
     if (model == kM240) {
@@ -496,6 +510,36 @@ bool leicaCaptureFrame(const mastercolor::Key &frameKey, double bv, LeicaFrame &
     const double toScene = double(pass.ispGain) * 0.18 / greyY;
     std::vector<float> windows(pass.windows.size());
     for (size_t i = 0; i < windows.size(); i++) windows[i] = float(pass.windows[i] * toScene);
+    {
+        // Diagnostic: the windows as the solver gets them, and a coarse map of the R/G lattice.
+        static std::chrono::steady_clock::time_point lastLog{};
+        const auto nowTp = std::chrono::steady_clock::now();
+        if (nowTp - lastLog > std::chrono::seconds(2)) {
+            lastLog = nowTp;
+            const size_t count = windows.size() / 3;
+            double mean[3] = {0, 0, 0};
+            for (size_t w = 0; w < count; w++)
+                for (int c = 0; c < 3; c++) mean[c] += windows[3 * w + size_t(c)];
+            for (int c = 0; c < 3; c++) mean[c] /= double(count ? count : 1);
+            __android_log_print(ANDROID_LOG_INFO, kTag, "windows=%zu mean=%.4f/%.4f/%.4f max=%.4f", count, mean[0], mean[1], mean[2],
+                                *std::max_element(windows.begin(), windows.end()));
+            if (model == kM9) {
+                static const char *ramp = " .:-=+*#%@";
+                for (int row = 0; row < 19; row += 2) {
+                    char line[32];
+                    int at = 0;
+                    for (int col = 0; col < 29; col += 2) {
+                        const size_t w = size_t(row) * 58 + size_t(col);
+                        const double lum = 0.299 * windows[3 * w] + 0.587 * windows[3 * w + 1] + 0.114 * windows[3 * w + 2];
+                        int level = int(lum * 9.99);
+                        line[at++] = ramp[level < 0 ? 0 : level > 9 ? 9 : level];
+                    }
+                    line[at] = 0;
+                    __android_log_print(ANDROID_LOG_INFO, kTag, "cap map %s", line);
+                }
+            }
+        }
+    }
     const auto start = std::chrono::steady_clock::now();
     leicawb::Vec3 white{};
     if (!solve(model, src, windows.data(), key, bv, false, pass.gain, white, out.x, out.y)) return true;
