@@ -44,6 +44,7 @@ namespace {
 
 constexpr char TAG[] = "FilmProProc";
 constexpr char kStockName[] = "proproc3F_rgb_p010_u16_c1_buf";
+constexpr char kStockNameX8u[] = "proproc_rgb_p010_u16_c1_buf";   // the X8 Ultra's kernel: 30 arguments, no 3F prefix
 constexpr char kFilmName[] = "proproc3F_film_rgb_p010_u16_c1_buf";
 constexpr char kLiteName[] = "proproc_lite_rgb_p010_u16_c1_buf";
 constexpr char kLiteFilmName[] = "proproc_lite_film_rgb_p010_u16_c1_buf";
@@ -562,6 +563,35 @@ int scanLibrary(dl_phdr_info *info, size_t, void *data) {
     return 0;
 }
 
+// The X8 Ultra's library: the kernel is written out (no PROPROC_RGB_TO_P010 macro) and takes 30 arguments.
+int scanLibraryX8u(dl_phdr_info *info, size_t, void *data) {
+    static const char pixel[] = "inline float3 proproc_rgb_p010_pixel_u16(";
+    static const char kernel[] = "__kernel void proproc_rgb_p010_u16_c1_buf(";
+    if (!info->dlpi_name || !std::strstr(info->dlpi_name, "libOPAlgoCamHybridRaw.so")) return 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) &ph = info->dlpi_phdr[i];
+        if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_R)) continue;
+        const char *begin = reinterpret_cast<const char *>(info->dlpi_addr + ph.p_vaddr), *limit = begin + ph.p_filesz;
+        for (const char *at = begin; at < limit;) {
+            const char *hit = static_cast<const char *>(memmem(at, size_t(limit - at), pixel, sizeof(pixel) - 1));
+            if (!hit) break;
+            const char *start = hit, *end = hit;
+            while (start > begin && start[-1] != 0) --start;
+            while (end < limit && *end) ++end;
+            if (memmem(start, size_t(end - start), kernel, sizeof(kernel) - 1)) {
+                static_cast<Blob *>(data)->begin = start;
+                static_cast<Blob *>(data)->size = size_t(end - start);
+                return 1;
+            }
+            at = end;
+        }
+    }
+    return 0;
+}
+
+// Whether the program was built from the X8 Ultra's source (its film kernel has another name).
+static bool filmKernelIsX8u = false;
+
 // The program the film kernels are built from: the helper source of the capture dump (base, common functions, the noise helpers, the
 // stock prefix up to the linear light), the film's functions, the library's 3F pixel function with the two steps added, its kernel macro
 // with the film's `pars` handed to the pixel function, and one instantiation under the film's name.
@@ -602,6 +632,55 @@ bool filmProgramSource(std::string &out) {
         return false;
     out = std::string(kCcmDumpSource) + layoutDefines() + kFilmFunctions + pixel + macro + kFilmKernels +
           "PROPROC_RGB_TO_P010(proproc3F_film_rgb_p010_u16_c1_buf, ushort, proproc3F_rgb_p010_pixel_u16)\n";
+    return true;
+}
+
+// The X8 Ultra variant: the same three steps, patched into the library's own pixel function, and the kernel copied
+// under the film's name with the four film arguments appended.
+bool filmProgramSourceX8u(std::string &out) {
+    Blob blob;
+    dl_iterate_phdr(scanLibraryX8u, &blob);
+    if (!blob.begin) {
+        filmTrace("x8u proproc.cl not found in the library");
+        return false;
+    }
+    const std::string text(blob.begin, blob.size);
+    const size_t pixelAt = text.find("inline float3 proproc_rgb_p010_pixel_u16(");
+    const size_t kernelAt = text.find("__kernel void proproc_rgb_p010_u16_c1_buf(");
+    if (pixelAt == std::string::npos || kernelAt == std::string::npos || !(pixelAt < kernelAt)) {
+        filmTrace("x8u proproc.cl layout not as expected (%zu bytes)", text.size());
+        return false;
+    }
+    const size_t kernelEnd = text.find("\n}\n", kernelAt);
+    if (kernelEnd == std::string::npos) {
+        filmTrace("x8u proproc.cl: kernel body not found");
+        return false;
+    }
+    std::string pixel = text.substr(pixelAt, kernelAt - pixelAt);
+    std::string kernel = text.substr(kernelAt, kernelEnd + 3 - kernelAt);
+    auto replaceOnce = [&](std::string &where, const std::string &from, const std::string &to) {
+        size_t at = where.find(from);
+        if (at == std::string::npos || where.find(from, at + 1) != std::string::npos) {
+            filmTrace("x8u proproc.cl: \"%.50s\" %s", from.c_str(), at == std::string::npos ? "missing" : "not unique");
+            return false;
+        }
+        where.replace(at, from.size(), to);
+        return true;
+    };
+    if (!replaceOnce(pixel, "inline float3 proproc_rgb_p010_pixel_u16(__global half* src,",
+                     "inline float3 proproc_rgb_p010_pixel_u16(__global float* filmPars, __global half* filmGrid, __global half* filmNoise, int filmNoiseY0, __global half* src,") ||
+        !replaceOnce(pixel, "float3 ccmVec = (float3)(ccmR, ccmG, ccmB);",
+                     "float3 ccmVec = (float3)(ccmR, ccmG, ccmB);\n    ccmVec = film_vignette(ccmVec, x, y, filmPars);\n    ccmVec = film_halation(ccmVec, x, y, filmPars, filmGrid);") ||
+        !replaceOnce(pixel, "gammaVec = clamp(gammaVec, 0.f, (3178.f / 4095.f));",
+                     "gammaVec = clamp(gammaVec, 0.f, (3178.f / 4095.f));\n    gammaVec = film_grain(gammaVec, x, y, filmPars, filmNoise, filmNoiseY0);") ||
+        !replaceOnce(kernel, "__kernel void proproc_rgb_p010_u16_c1_buf(", "__kernel void proproc_film_rgb_p010_u16_c1_buf(") ||
+        !replaceOnce(kernel, "int dstOffsetY, int dstHeight) {",
+                     "int dstOffsetY, int dstHeight, __global float* filmPars, __global half* filmGrid, __global half* filmNoise, int filmNoiseY0) {") ||
+        !replaceOnce(kernel, "proproc_rgb_p010_pixel_u16(src,",
+                     "proproc_rgb_p010_pixel_u16(filmPars, filmGrid, filmNoise, filmNoiseY0, src,"))
+        return false;
+    out = std::string(kCcmDumpSource) + layoutDefines() + kFilmFunctions + pixel + kernel + kFilmKernels;
+    filmKernelIsX8u = true;
     return true;
 }
 
@@ -731,7 +810,8 @@ std::unique_ptr<LiteProgram> buildLiteProgram(const clapi::Api &api, void *conte
 
 std::unique_ptr<Program> buildProgram(const clapi::Api &api, void *context, void *queue) {
     std::string source;
-    if (!filmProgramSource(source)) return nullptr;
+    filmKernelIsX8u = false;
+    if (!filmProgramSource(source) && !filmProgramSourceX8u(source)) return nullptr;
     void *device = nullptr;
     if (!clapi::clOk(api.queueInfo(queue, 0x1091, sizeof(device), &device, nullptr), "queue device")) return nullptr;
     auto built = std::make_unique<Program>(api);
@@ -754,7 +834,7 @@ std::unique_ptr<Program> buildProgram(const clapi::Api &api, void *context, void
     struct {
         void **slot;
         const char *name;
-    } kernels[] = {{&built->tile, kFilmName},
+    } kernels[] = {{&built->tile, filmKernelIsX8u ? "proproc_film_rgb_p010_u16_c1_buf" : kFilmName},
                    {&built->noiseTile, "film_noise_tile"},
                    {&built->source, "film_source"},
                    {&built->reduce, "film_reduce"},
@@ -1049,7 +1129,7 @@ bool makeFrame(const clapi::Api &api, void *context, const Plan &plan, const flo
 
 // The returned light of the frame, on its half4 GPU grid, before the first tile.
 bool makeReturnedLight(const clapi::Api &api, void *queue, Program &program, const Plan &plan, const Frame &frame,
-                       const clapi::Arg *args, unsigned dim) {
+                       const clapi::Arg *args, size_t count, unsigned dim) {
     using namespace clapi;
     const FilmHalationPlan &h = plan.halo;
     const int gw = h.gridW, gh = h.gridH, planeOff = gw * gh * 4;
@@ -1060,11 +1140,11 @@ bool makeReturnedLight(const clapi::Api &api, void *queue, Program &program, con
         const size_t l[2] = {16, 16};
         return clOk(api.enqueue(queue, kernel, dim, nullptr, g, l, 0, nullptr, nullptr), label);
     };
-    for (unsigned i = 0; i < 43 && ok; ++i)
+    for (unsigned i = 0; i < count && ok; ++i)
         ok = clOk(api.setArg(program.source, i, i == 4 ? sizeof(frame.parsMem) : args[i].size,
                              i == 4 ? static_cast<const void *>(&frame.parsMem) : args[i].value),
                   "source set arg");
-    ok = ok && clOk(api.setArg(program.source, 43, sizeof(frame.gridMem), &frame.gridMem), "source grid arg");
+    ok = ok && clOk(api.setArg(program.source, unsigned(count), sizeof(frame.gridMem), &frame.gridMem), "source grid arg");
     if (ok) ok = enqueueGrid16(program.source, gw, gh, "source enqueue");
     ok = ok && clOk(api.setArg(program.reduce, 0, sizeof(frame.parsMem), &frame.parsMem), "reduce pars") &&
          clOk(api.setArg(program.reduce, 1, sizeof(frame.gridMem), &frame.gridMem), "reduce grid") &&
@@ -1200,7 +1280,7 @@ void filmTrace(const char *format, ...) {
     }
 }
 
-bool filmProProcOwns(const std::string &name) { return name == kStockName || name == kLiteName; }
+bool filmProProcOwns(const std::string &name) { return name == kStockName || name == kStockNameX8u || name == kLiteName; }
 
 static float computeVigGain(float sx, float sy, const std::string &look, const mastercolor::Params &params) {
     if (look == "oppo") return 1.0f;
@@ -1282,7 +1362,11 @@ bool filmProProcRun(void *engine, const std::string &name, const CaptureKernelAr
     leicaCaptureProProc(engine, builder, offset, global);
     using namespace clapi;
     const Arg *args = builder.begin;
-    if (builder.end - builder.begin != 43 || dim != 2 || !global) return false;
+    // The stock kernel's argument list differs between builds: 43 on the X9 Ultra (proproc3F_rgb_p010_u16_c1_buf),
+    // 30 on the X8 Ultra (proproc_rgb_p010_u16_c1_buf). The head is the same; only the tail differs.
+    const size_t count = size_t(builder.end - builder.begin);
+    if ((count != 43 && count != 30) || dim != 2 || !global) return false;
+    const size_t dstIndex = count == 43 ? 28 : 27, firstRowIndex = count == 43 ? 29 : 28, heightIndex = count == 43 ? 30 : 2;
     std::string look;
     float toneWeight = 1, colourWeight = 1;
     mastercolor::Params params;
@@ -1299,7 +1383,16 @@ bool filmProProcRun(void *engine, const std::string &name, const CaptureKernelAr
     const float focalMm = softLightFocalMm();
     const bool wantVig = masterColorMasterMode() && masterColorNativeVignette()
                          && masterColorFilmPhysicalVignette(look, params) && !monoPan && focalMm > 0.0f;
-    if (!filmFull && !wantVig) return false;
+    if (!filmFull && !wantVig) {
+        static std::chrono::steady_clock::time_point lastLog{};
+        const auto nowTp = std::chrono::steady_clock::now();
+        if (nowTp - lastLog > std::chrono::seconds(2)) {
+            lastLog = nowTp;
+            filmTrace("film skipped: look=%s tone=%.2f colour=%.2f filmFull=%d wantVig=%d", look.c_str(), toneWeight, colourWeight,
+                      int(filmFull), int(wantVig));
+        }
+        return false;
+    }
     std::lock_guard<std::mutex> lock(mutex);
     if (programFailed) return false;
     void *context = nullptr;
@@ -1314,7 +1407,7 @@ bool filmProProcRun(void *engine, const std::string &name, const CaptureKernelAr
         }
         filmTrace("film kernels built");
     }
-    const int width = int(global[0]), height = scalar<int>(args[30]);
+    const int width = int(global[0]), height = scalar<int>(args[heightIndex]);
     const bool luxBlend = scalar<int>(args[16]) > 280;
     std::string selection = look;
     for (const auto &p : params) selection += "|" + p.first + "=" + std::to_string(p.second);
@@ -1351,6 +1444,13 @@ bool filmProProcRun(void *engine, const std::string &name, const CaptureKernelAr
                 const int level = boost == params.end() || !(boost->second >= 0.5f) ? 0 : std::min(int(boost->second + 0.5f), 2);
                 built->boost = kBoostProfiles[level];
                 mastercolor::filmPlans(k, width, height, &built->grain, built->hasGrain, &built->halo, built->hasHalo);
+                // The returned-light (halation) kernel reads the stock kernel's gate arguments (whiteLevel, the
+                // dip / gate edges), which the X8 Ultra's 30-argument kernel does not have. Grain runs; halation
+                // is left off there, and film_halation() is a no-op with the plan's halo flag clear.
+                if (count == 30 && built->hasHalo) {
+                    built->hasHalo = false;
+                    filmTrace("halation off: this build's kernel has no gate arguments");
+                }
                 filmTrace("%s %dx%d cct %d lens %s: grain %d halation %d (cell %d m00 %.4f) in %lld ms", look.c_str(), width, height, k.cct, k.lens.c_str(),
                           int(built->hasGrain), int(built->hasHalo), built->halo.cell, built->halo.matrix[0][0],
                           (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
@@ -1372,8 +1472,8 @@ bool filmProProcRun(void *engine, const std::string &name, const CaptureKernelAr
     const size_t maxBytesRows = std::max<size_t>(16, (size_t(64) * 1024u * 1024u) / (size_t(std::max(width, 1)) * 8u));
     const size_t rowStep = std::max(alignY, (maxBytesRows / alignY) * alignY);
     // a new frame: its destination changed or its first tile arrives
-    void *dst = scalar<void *>(args[28]);
-    const int firstRow = int(offset ? offset[1] : 0) + scalar<int>(args[29]);
+    void *dst = scalar<void *>(args[dstIndex]);
+    const int firstRow = int(offset ? offset[1] : 0) + scalar<int>(args[firstRowIndex]);
     if (!frame.parsMem || dst != frame.dst || firstRow == 0) {
         frame.reset();
         float stock[15];
@@ -1382,7 +1482,7 @@ bool filmProProcRun(void *engine, const std::string &name, const CaptureKernelAr
         const auto start = std::chrono::steady_clock::now();
         if (!makeFrame(api, context, *plan, stock, width, height, seed, int(rowStep), frame)) return false;
         frame.dst = dst;
-        if (plan->hasHalo && !makeReturnedLight(api, queue, *program, *plan, frame, args, dim)) {
+        if (plan->hasHalo && !makeReturnedLight(api, queue, *program, *plan, frame, args, count, dim)) {
             filmTrace("returned light failed");
             frame.reset();
             return false;
@@ -1411,13 +1511,13 @@ bool filmProProcRun(void *engine, const std::string &name, const CaptureKernelAr
                  setInt(api, program->noiseTile, 7, pops) &&
                  clOk(api.enqueue(queue, program->noiseTile, 2, nullptr, ntGlobal, ntLocal, 0, nullptr, nullptr), "nt enqueue");
         }
-        for (unsigned i = 0; i < 43 && ok; ++i)
+        for (unsigned i = 0; i < count && ok; ++i)
             ok = clOk(api.setArg(program->tile, i, i == 4 ? sizeof(frame.parsMem) : args[i].size,
                                  i == 4 ? static_cast<const void *>(&frame.parsMem) : args[i].value),
                       "film set arg");
-        ok = ok && clOk(api.setArg(program->tile, 43, sizeof(gridArg), &gridArg), "film grid arg") &&
-             clOk(api.setArg(program->tile, 44, sizeof(noiseArg), &noiseArg), "film noise arg") &&
-             setInt(api, program->tile, 45, noiseY0);
+        ok = ok && clOk(api.setArg(program->tile, unsigned(count), sizeof(gridArg), &gridArg), "film grid arg") &&
+             clOk(api.setArg(program->tile, unsigned(count + 1), sizeof(noiseArg), &noiseArg), "film noise arg") &&
+             setInt(api, program->tile, unsigned(count + 2), noiseY0);
         const size_t chunkGlobal[2] = {global[0], chunkH};
         const size_t chunkOffset[2] = {offset ? offset[0] : 0, (offset ? offset[1] : 0) + yOff};
         const size_t *useOffset = (offset || yOff > 0) ? chunkOffset : nullptr;

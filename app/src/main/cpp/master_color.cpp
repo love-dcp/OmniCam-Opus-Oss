@@ -495,6 +495,19 @@ constexpr size_t kSceneOfFrames = 12;
 
 bool masterColorSceneOfFrame(const float ccm[9], int &cct, std::string &lens) {
     std::lock_guard<std::mutex> lock(sceneMutex);
+    {
+        // Rate limited: the film path asks for every ProProc tile.
+        static std::chrono::steady_clock::time_point lastLog{};
+        const auto nowTp = std::chrono::steady_clock::now();
+        if (nowTp - lastLog > std::chrono::seconds(2)) {
+            lastLog = nowTp;
+            __android_log_print(ANDROID_LOG_INFO, kTag, "sceneOfFrame query %.4f %.4f %.4f, %zu stored", ccm[0], ccm[1], ccm[2],
+                                sceneOfFrames.size());
+            for (size_t i = 0; i < sceneOfFrames.size() && i < 4; i++)
+                __android_log_print(ANDROID_LOG_INFO, kTag, "  stored[%zu] %.4f %.4f %.4f lens=%s", i, sceneOfFrames[i].ccm[0],
+                                    sceneOfFrames[i].ccm[1], sceneOfFrames[i].ccm[2], sceneOfFrames[i].lens.c_str());
+        }
+    }
     for (size_t i = sceneOfFrames.size(); i-- > 0;) {
         const SceneOfFrame &frame = sceneOfFrames[i];
         bool same = true;
@@ -576,6 +589,17 @@ std::string masterColorCaptureDir(const MasterColorCapture &capture, int width, 
     if (key.path == mastercolor::Path::Main) {
         LeicaFrame frame;
         if (leicaCaptureFrame(key, capture.bv, frame)) {
+            {
+                static std::chrono::steady_clock::time_point lastLog{};
+                const auto nowTp = std::chrono::steady_clock::now();
+                if (nowTp - lastLog > std::chrono::seconds(2)) {
+                    lastLog = nowTp;
+                    __android_log_print(ANDROID_LOG_INFO, kTag,
+                                        "ccm metadata %.4f %.4f %.4f | proproc %.4f %.4f %.4f | gain metadata %.4f %.4f proproc %.4f %.4f",
+                                        capture.ccm[0], capture.ccm[1], capture.ccm[2], frame.ccm[0], frame.ccm[1], frame.ccm[2],
+                                        capture.cameraGain[0], capture.cameraGain[2], frame.gain[0], frame.gain[2]);
+                }
+            }
             key.ccm = frame.ccm;
             key.cameraGain = frame.gain;
             hasPoint = frame.hasPoint, awbX = frame.x, awbY = frame.y;
