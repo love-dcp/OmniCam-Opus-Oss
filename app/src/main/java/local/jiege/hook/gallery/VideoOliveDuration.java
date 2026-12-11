@@ -4,6 +4,8 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XC_MethodReplacement;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
+import android.content.Context;
+import android.util.AttributeSet;
 import java.lang.reflect.Field;
 import local.jiege.hook.common.Props;
 import local.jiege.hook.common.Log;
@@ -27,10 +29,14 @@ public final class VideoOliveDuration {
     private static final String OFFICIAL_SAVE_SPEC =
         "com.oplus.gallery.basebiz.olive.util.OliveSaveSpec";
     private static final String OFFICIAL_KEY_TYPE = "com.oplus.aiunit.vision.byb";
+    private static final String OFFICIAL_COVER_VIEW =
+        "com.oplus.gallery.videoeditorpage.video.business.exportolive.VideoOliveCoverView";
     private static final String KEY_EXTRACT =
         "feature_is_support_video_extract_olive";
     private static final String KEY_DYNAMIC_DURATION =
         "feature_is_support_olive_export_dynamic_duration";
+    private static final int OFFICIAL_MAX_DURATION_SEC = 6;
+    private static final long OFFICIAL_MAX_DURATION_MS = OFFICIAL_MAX_DURATION_SEC * 1000L;
 
     private static final ThreadLocal<Boolean> inVideoEditorExport = new ThreadLocal<>();
 
@@ -87,6 +93,48 @@ public final class VideoOliveDuration {
                         param.setResult(Boolean.TRUE);
                     }
                 });
+            }
+            // Gallery 17.24.x still answers the numeric cap through OtherSystemStorage.j with a
+            // hardcoded 3, so the "6s" description template formats as "支持导出3s以内的实况".
+            XposedHelpers.findAndHookMethod(storage, "j", keyType, int.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    Object key = param.args[0];
+                    if (key == null) return;
+                    String name;
+                    try {
+                        name = String.valueOf(XposedHelpers.callMethod(key, "a"));
+                    } catch (Throwable error) {
+                        Log.e(TAG, "official int feature key read failed", error);
+                        return;
+                    }
+                    if (KEY_MAX_DURATION.equals(name)) {
+                        param.setResult(OFFICIAL_MAX_DURATION_SEC);
+                    }
+                }
+            });
+            // In dynamic mode the trim cover still hardcodes its cap at 3000 ms, so the handles
+            // never reach 6 s even with the feature flag on. Stretch it to the official 6 s.
+            Class<?> coverView = XposedHelpers.findClassIfExists(OFFICIAL_COVER_VIEW, loader);
+            if (coverView != null) {
+                XposedHelpers.findAndHookConstructor(coverView,
+                    Context.class, AttributeSet.class, int.class, int.class, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        Object view = param.thisObject;
+                        try {
+                            XposedHelpers.setLongField(view, "g", OFFICIAL_MAX_DURATION_MS);
+                            XposedHelpers.setLongField(view, "h", OFFICIAL_MAX_DURATION_MS / 2);
+                            XposedHelpers.setLongField(view, "i", OFFICIAL_MAX_DURATION_MS / 2);
+                            XposedHelpers.setLongField(view, "o", OFFICIAL_MAX_DURATION_MS / 2);
+                            XposedHelpers.setLongField(view, "p", OFFICIAL_MAX_DURATION_MS / 2);
+                        } catch (Throwable error) {
+                            Log.e(TAG, "official olive cover cap patch failed", error);
+                        }
+                    }
+                });
+            } else {
+                Log.i(TAG, "official olive cover view not found");
             }
             Log.i(TAG, "official video extract olive enabled");
             return true;
