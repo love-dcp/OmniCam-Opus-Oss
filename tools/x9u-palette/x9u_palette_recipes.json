@@ -1,0 +1,1580 @@
+{
+  "placeholder": {
+    "secondary": {
+      "colors": [
+        "#FFFFFF",
+        "#FFFFFF"
+      ]
+    },
+    "emphasis": {
+      "colors": [
+        "#AB937B",
+        "#AB937B"
+      ]
+    },
+    "direction": 1
+  },
+  "recipes": {
+    "default": "PLACEHOLDER",
+    "oplus-black-gold.cube.rgb.bin": {
+      "secondary": {
+        "colors": [
+          "#000000",
+          "#000000"
+        ]
+      },
+      "emphasis": {
+        "colors": [
+          "#FF9E00",
+          "#EDBE3A"
+        ]
+      }
+    },
+    "oplus-cyberpunk.cube.rgb.bin": {
+      "secondary": {
+        "colors": [
+          "#D25FA4",
+          "#0FFFF8"
+        ],
+        "positions": [],
+        "direction": 0
+      },
+      "emphasisOne": {
+        "colors": [
+          "#66FFE5",
+          "#D25FA4"
+        ],
+        "positions": [],
+        "direction": 0
+      },
+      "emphasisTwo": {
+        "colors": [
+          "#D4C7D7",
+          "#D4C7D7",
+          "#EDE4EF"
+        ],
+        "positions": [
+          1.0,
+          0.36,
+          0.0
+        ],
+        "direction": 2
+      },
+      "emphasis": {
+        "colors": [
+          "#CE5EA3",
+          "#CE5EA3",
+          "#CE5EA3"
+        ],
+        "positions": [
+          0.0,
+          0.5,
+          1.0
+        ],
+        "direction": 3
+      }
+    },
+    "oplus-nightcity.cube.rgb.bin": {
+      "secondary": {
+        "colors": [
+          "#7CD2A5",
+          "#23D7F7"
+        ],
+        "positions": [],
+        "direction": 0
+      },
+      "emphasisOne": {
+        "colors": [
+          "#B8C4B2",
+          "#B8C4B2",
+          "#CDE3D0"
+        ],
+        "positions": [
+          0.0,
+          1.0
+        ],
+        "direction": 2
+      },
+      "emphasisTwo": {
+        "colors": [
+          "#75D9A7",
+          "#75D9A7",
+          "#75D9A7",
+          "#75D9A7"
+        ],
+        "positions": [
+          1.0,
+          0.5,
+          0.86,
+          0.0
+        ],
+        "direction": 3
+      },
+      "emphasis": {
+        "colors": [],
+        "positions": [],
+        "direction": 5
+      }
+    },
+    "oplus-yellow-blue.cube.rgb.bin": {
+      "secondary": {
+        "colors": [
+          "#F6E78B",
+          "#889FFF"
+        ],
+        "positions": [],
+        "direction": 0
+      },
+      "emphasisOne": {
+        "colors": [
+          "#BFB157",
+          "#BFB157",
+          "#F7E362"
+        ],
+        "positions": [
+          0.0,
+          0.46,
+          1.0
+        ],
+        "direction": 3
+      },
+      "emphasisTwo": {
+        "colors": [
+          "#DFDAC0",
+          "#DFDAC0",
+          "#F3EDD0"
+        ],
+        "positions": [
+          0.13,
+          1.0
+        ],
+        "direction": 2
+      },
+      "emphasis": {
+        "colors": [],
+        "positions": [],
+        "direction": 5
+      }
+    },
+    "gt-3dcity.cube.rgb.bin": "PLACEHOLDER",
+    "gt-24hour-city.cube.rgb.bin": "PLACEHOLDER",
+    "gt-after-glow.cube.rgb.bin": "PLACEHOLDER",
+    "gt-azure-water.cube.rgb.bin": "PLACEHOLDER",
+    "gt-beach.cube.rgb.bin": "PLACEHOLDER",
+    "gt-blue-water.cube.rgb.bin": "PLACEHOLDER",
+    "gt-coco-grove.cube.rgb.bin": "PLACEHOLDER",
+    "gt-crisp-fall.cube.rgb.bin": "PLACEHOLDER",
+    "gt-desert.cube.rgb.bin": "PLACEHOLDER",
+    "gt-earth.cube.rgb.bin": "PLACEHOLDER",
+    "gt-glazed-tile.cube.rgb.bin": "PLACEHOLDER",
+    "gt-japan.cube.rgb.bin": "PLACEHOLDER",
+    "gt-lake.cube.rgb.bin": "PLACEHOLDER",
+    "gt-mountainous.cube.rgb.bin": "PLACEHOLDER",
+    "gt-old-times.cube.rgb.bin": "PLACEHOLDER",
+    "gt-rosy.cube.rgb.bin": "PLACEHOLDER",
+    "gt-quietly-ele.cube.rgb.bin": "PLACEHOLDER",
+    "gt-steaming.cube.rgb.bin": "PLACEHOLDER",
+    "drjw1994.bin": "PLACEHOLDER",
+    "drjw2010.bin": "PLACEHOLDER",
+    "jw_surprise.CUBE.rgb.bin": "PLACEHOLDER",
+    "jw_sun.CUBE.rgb.bin": "PLACEHOLDER",
+    "Delta400.3dl.rgb.bin": "PLACEHOLDER",
+    "neon-2020.cube.rgb.bin": "PLACEHOLDER",
+    "portrait_streamer": "PLACEHOLDER",
+    "portrait_retention": "PLACEHOLDER",
+    "anc_filtert_hexagon": "PLACEHOLDER",
+    "anc_filtert_spiral": "PLACEHOLDER",
+    "anc_filtert_concentric_circles": "PLACEHOLDER",
+    "anc_filtert_polyspin": "PLACEHOLDER",
+    "anc_filtert_cell_greenorange": "PLACEHOLDER",
+    "red-red.cube.rgb.bin": "PLACEHOLDER",
+    "tree-green.cube.rgb.bin": "PLACEHOLDER",
+    "sky-blue.cube.rgb.bin": "PLACEHOLDER",
+    "oplus_video_filter_portrait_retention": "PLACEHOLDER",
+    "oplus_video_filter_neon": "PLACEHOLDER",
+    "DL_D_G4.cube.rgb.bin": "PLACEHOLDER",
+    "DL_L_B6.cube.rgb.bin": "PLACEHOLDER",
+    "OPLUSR0604.cube.rgb.bin": "PLACEHOLDER",
+    "Martin.cube.rgb.bin": "PLACEHOLDER",
+    "Cold.cube.rgb.bin": "PLACEHOLDER",
+    "Texture-70.cube.rgb.bin": "PLACEHOLDER",
+    "White.cube.rgb.bin": "PLACEHOLDER",
+    "cola.bin": "PLACEHOLDER",
+    "DL_C_R3_80.bin": "PLACEHOLDER",
+    "DL_A_MoneyBall.bin": "PLACEHOLDER",
+    "DL_B_Inception.bin": "PLACEHOLDER",
+    "KingsLanding.cube.rgb.bin": "PLACEHOLDER",
+    "Winterfell.cube.rgb.bin": "PLACEHOLDER",
+    "tone-of-light.cube.rgb.bin": {
+      "secondary": {
+        "colors": [
+          "#D7DAD3",
+          "#C7C1C4"
+        ],
+        "positions": [
+          0.0,
+          0.47
+        ],
+        "direction": 2
+      },
+      "emphasisOne": {
+        "colors": [
+          "#3D85AB",
+          "#D09668"
+        ],
+        "positions": [
+          0.0,
+          1.0
+        ],
+        "direction": 3
+      },
+      "emphasisTwo": {
+        "colors": [],
+        "positions": [],
+        "direction": 0
+      },
+      "emphasis": {
+        "colors": [],
+        "positions": [],
+        "direction": 0
+      }
+    },
+    "city.cube.rgb.bin": {
+      "secondary": {
+        "colors": [
+          "#D7DAD3",
+          "#C7C1C4"
+        ],
+        "positions": [
+          0.0,
+          0.47
+        ],
+        "direction": 2
+      },
+      "emphasisOne": {
+        "colors": [
+          "#D99163",
+          "#64A0C4"
+        ],
+        "positions": [
+          0.13,
+          1.0
+        ],
+        "direction": 3
+      },
+      "emphasisTwo": {
+        "colors": [],
+        "positions": [],
+        "direction": 0
+      },
+      "emphasis": {
+        "colors": [],
+        "positions": [],
+        "direction": 0
+      }
+    },
+    "mountains.cube.rgb.bin": {
+      "secondary": {
+        "colors": [
+          "#D7DAD3",
+          "#C7C1C4"
+        ],
+        "positions": [
+          0.0,
+          0.47
+        ],
+        "direction": 2
+      },
+      "emphasisOne": {
+        "colors": [
+          "#E0BB83",
+          "#84D6A1"
+        ],
+        "positions": [
+          0.13,
+          1.0
+        ],
+        "direction": 3
+      },
+      "emphasisTwo": {
+        "colors": [],
+        "positions": [],
+        "direction": 0
+      },
+      "emphasis": {
+        "colors": [],
+        "positions": [],
+        "direction": 0
+      }
+    },
+    "island.cube.rgb.bin": {
+      "secondary": {
+        "colors": [
+          "#C1C3C7",
+          "#C7C1C4"
+        ],
+        "positions": [
+          0.0,
+          0.47
+        ],
+        "direction": 2
+      },
+      "emphasisOne": {
+        "colors": [
+          "#5AA0CD",
+          "#5AA0CD",
+          "#69C7C9"
+        ],
+        "positions": [
+          0.0,
+          0.52,
+          1.0
+        ],
+        "direction": 3
+      },
+      "emphasisTwo": {
+        "colors": [],
+        "positions": [],
+        "direction": 0
+      },
+      "emphasis": {
+        "colors": [],
+        "positions": [],
+        "direction": 0
+      }
+    },
+    "gr.posi.rgba.bin": "PLACEHOLDER",
+    "gr.nega.rgba.bin": "PLACEHOLDER",
+    "gr.bw.rgba.bin": {
+      "secondary": {
+        "colors": [
+          "#000000",
+          "#000000"
+        ],
+        "positions": [],
+        "direction": 0
+      },
+      "emphasisOne": {
+        "colors": [
+          "#C5C5C5",
+          "#C5C5C5",
+          "#C5C5C5"
+        ],
+        "positions": [
+          0.0,
+          0.28,
+          1.0
+        ],
+        "direction": 2
+      },
+      "emphasisTwo": {
+        "colors": [],
+        "positions": [],
+        "direction": 1
+      },
+      "emphasis": {
+        "colors": [],
+        "positions": [],
+        "direction": 5
+      }
+    },
+    "gr.hi.bw.rgba.bin": "PLACEHOLDER",
+    "Radiance.cube.rgb.bin": "PLACEHOLDER",
+    "Serenity.cube.rgb.bin": {
+      "secondary": {
+        "colors": [
+          "#E2CDA3",
+          "#3E4B4B",
+          "#3E4B4B"
+        ],
+        "positions": [
+          0.0,
+          0.8,
+          1.0
+        ],
+        "direction": 2
+      },
+      "emphasisOne": {
+        "colors": [
+          "#6E7159",
+          "#6E7159",
+          "#575D30",
+          "#575D30"
+        ],
+        "positions": [
+          0.0,
+          0.33,
+          0.75,
+          1.0
+        ],
+        "direction": 3
+      },
+      "emphasisTwo": {
+        "colors": [
+          "#848484",
+          "#6E715A",
+          "#6E715A"
+        ],
+        "positions": [
+          0.0,
+          0.5,
+          1.0
+        ],
+        "direction": 2
+      },
+      "emphasis": {
+        "colors": [],
+        "positions": [
+          0.0,
+          0.58,
+          1.0
+        ],
+        "direction": 5
+      }
+    },
+    "Emerald.cube.rgb.bin": "PLACEHOLDER",
+    "portrait.softlight.roumei": "PLACEHOLDER",
+    "portrait.softlight.menglong": "PLACEHOLDER",
+    "portrait.softlight.menghuan": "PLACEHOLDER",
+    "portrait.softlight.nostalgic.scene": "PLACEHOLDER",
+    "portrait.softlight.morning.dream": "PLACEHOLDER",
+    "fuji-eterna-v2.cube.rgb.bin": {
+      "secondary": {
+        "colors": [
+          "#A6FFE0",
+          "#A6FFE0"
+        ]
+      },
+      "emphasis": {
+        "colors": [
+          "#BEDC82",
+          "#BEDC82",
+          "#E3BD3E",
+          "#E3BD3E"
+        ]
+      }
+    },
+    "vivid-warm.cube.rgb.bin": {
+      "secondary": {
+        "colors": [
+          "#D1AB80",
+          "#D1AB80",
+          "#E3C15C"
+        ],
+        "positions": [
+          1.0,
+          0.78,
+          0.0
+        ],
+        "direction": 0
+      },
+      "emphasisOne": {
+        "colors": [
+          "#C1B19A",
+          "#C1B19A",
+          "#BAA68B"
+        ],
+        "positions": [
+          1.0,
+          0.5,
+          0.0
+        ],
+        "direction": 2
+      },
+      "emphasisTwo": {
+        "colors": [],
+        "positions": [],
+        "direction": 1
+      },
+      "emphasis": {
+        "colors": [],
+        "positions": [],
+        "direction": 5
+      }
+    },
+    "vivid-cool.cube.rgb.bin": {
+      "secondary": {
+        "colors": [
+          "#5733CE",
+          "#41A4D2"
+        ],
+        "positions": []
+      },
+      "emphasis": {
+        "colors": [
+          "#1EADF0",
+          "#1EADF0",
+          "#1EADF0"
+        ],
+        "positions": [
+          0.0,
+          0.6,
+          1.0
+        ]
+      }
+    },
+    "vivid-lut.cube.rgb.bin": "PLACEHOLDER",
+    "mono.cube.rgb.bin": {
+      "secondary": {
+        "colors": [
+          "#000000",
+          "#000000"
+        ],
+        "positions": [],
+        "direction": 0
+      },
+      "emphasisOne": {
+        "colors": [
+          "#5C5C5C",
+          "#5C5C5C",
+          "#FFFFFF"
+        ],
+        "positions": [
+          1.0,
+          0.19,
+          0.0
+        ],
+        "direction": 2
+      },
+      "emphasisTwo": {
+        "colors": [],
+        "positions": [],
+        "direction": 1
+      },
+      "emphasis": {
+        "colors": [],
+        "positions": [],
+        "direction": 5
+      }
+    },
+    "blackandwhite.cube.rgb.bin": {
+      "secondary": {
+        "colors": [
+          "#000000",
+          "#000000"
+        ],
+        "positions": [],
+        "direction": 0
+      },
+      "emphasisOne": {
+        "colors": [
+          "#C5C5C5",
+          "#C5C5C5",
+          "#C5C5C5"
+        ],
+        "positions": [
+          0.0,
+          0.28,
+          1.0
+        ],
+        "direction": 2
+      },
+      "emphasisTwo": {
+        "colors": [],
+        "positions": [],
+        "direction": 1
+      },
+      "emphasis": {
+        "colors": [],
+        "positions": [],
+        "direction": 5
+      }
+    },
+    "blackandwhite_HC_normal.bin": {
+      "secondary": {
+        "colors": [
+          "#FFFFFF",
+          "#FFFFFF"
+        ]
+      },
+      "emphasis": {
+        "colors": [
+          "#877563",
+          "#877563"
+        ]
+      }
+    },
+    "blackandwhite_HC_hdr_normal.bin": {
+      "secondary": {
+        "colors": [
+          "#FFFFFF",
+          "#FFFFFF"
+        ]
+      },
+      "emphasis": {
+        "colors": [
+          "#877563",
+          "#877563"
+        ]
+      }
+    },
+    "blackandwhite_HC_sdr.bin": {
+      "secondary": {
+        "colors": [
+          "#FFFFFF",
+          "#FFFFFF"
+        ]
+      },
+      "emphasis": {
+        "colors": [
+          "#877563",
+          "#877563"
+        ]
+      }
+    },
+    "blackandwhite_HC_master.bin": {
+      "secondary": {
+        "colors": [
+          "#FFFFFF",
+          "#FFFFFF"
+        ]
+      },
+      "emphasis": {
+        "colors": [
+          "#877563",
+          "#877563"
+        ]
+      }
+    },
+    "blackandwhite_HC_hdr_master.bin": {
+      "secondary": {
+        "colors": [
+          "#FFFFFF",
+          "#FFFFFF"
+        ]
+      },
+      "emphasis": {
+        "colors": [
+          "#877563",
+          "#877563"
+        ]
+      }
+    },
+    "ccd_promist_neutral.bin": "PLACEHOLDER",
+    "glow_sdr_gen_0_1.bin": "PLACEHOLDER",
+    "polaroid_sdr.mslut": "PLACEHOLDER",
+    "portra400_sdr_gen_a_1.bin,portra400_sdr_gen_d_1.bin": {
+      "secondary": {
+        "colors": [
+          "#73BFE6",
+          "#B1C4CD"
+        ],
+        "positions": []
+      },
+      "emphasis": {
+        "colors": [
+          "#FFA27D",
+          "#FFA27D",
+          "#FFA27D"
+        ],
+        "positions": [
+          0.0,
+          0.33,
+          1.0
+        ]
+      }
+    },
+    "natural.cube.rgb.bin": {
+      "secondary": {
+        "colors": [
+          "#CE6549",
+          "#72CB54"
+        ],
+        "positions": []
+      },
+      "emphasis": {
+        "colors": [
+          "#4363D0",
+          "#4363D0",
+          "#4363D0"
+        ],
+        "positions": [
+          0.0,
+          0.1,
+          1.0
+        ]
+      }
+    },
+    "gourmet.cube.rgb.bin": {
+      "secondary": {
+        "colors": [
+          "#E05A2D",
+          "#FFBCAB"
+        ]
+      },
+      "emphasis": {
+        "colors": [
+          "#E4C150",
+          "#E4C150",
+          "#E4C150"
+        ]
+      }
+    },
+    "fuji-proNegHi.bin": {
+      "secondary": {
+        "colors": [
+          "#6C4FD1",
+          "#FFCABC"
+        ],
+        "positions": []
+      },
+      "emphasis": {
+        "colors": [
+          "#95B3F1",
+          "#95B3F1",
+          "#95B3F1"
+        ],
+        "positions": [
+          0.0,
+          0.43,
+          1.0
+        ]
+      }
+    },
+    "fuji.cube.rgb.bin": "PLACEHOLDER",
+    "morandi.cube.rgb.bin": {
+      "secondary": {
+        "colors": [
+          "#D7D6D7",
+          "#D7D6D7"
+        ],
+        "positions": [
+          0.0,
+          1.0
+        ],
+        "direction": 2
+      },
+      "emphasisOne": {
+        "colors": [
+          "#8799B8",
+          "#8799B8",
+          "#8799B8"
+        ],
+        "positions": [
+          0.0,
+          0.5,
+          1.0
+        ],
+        "direction": 3
+      },
+      "emphasisTwo": {
+        "colors": [
+          "#97B68B",
+          "#97B68B",
+          "#97B68B"
+        ],
+        "positions": [
+          0.0,
+          0.28,
+          1.0
+        ],
+        "direction": 2
+      },
+      "emphasis": {
+        "colors": [],
+        "positions": [],
+        "direction": 5
+      }
+    },
+    "cyberpunk-kitsch-3.1.CUBE.rgb.bin": {
+      "secondary": {
+        "colors": [
+          "#AC8096",
+          "#E5D5A1"
+        ],
+        "positions": [
+          0.0,
+          1.0
+        ],
+        "direction": 0
+      },
+      "emphasisOne": {
+        "colors": [
+          "#EFD0C6",
+          "#EFD0C6"
+        ],
+        "positions": [
+          0.0,
+          1.0
+        ],
+        "direction": 2
+      },
+      "emphasisTwo": {
+        "colors": [],
+        "positions": [],
+        "direction": 0
+      },
+      "emphasis": {
+        "colors": [],
+        "positions": [],
+        "direction": 0
+      }
+    },
+    "jzk-movie.cube.rgb.bin": {
+      "secondary": {
+        "colors": [
+          "#DBD7D1",
+          "#DBD7D1"
+        ],
+        "positions": [
+          0.0,
+          0.44
+        ],
+        "direction": 2
+      },
+      "emphasisOne": {
+        "colors": [
+          "#1BB8C3",
+          "#D1AA86"
+        ],
+        "positions": [
+          0.06,
+          0.81
+        ],
+        "direction": 3
+      },
+      "emphasisTwo": {
+        "colors": [],
+        "positions": [],
+        "direction": 0
+      },
+      "emphasis": {
+        "colors": [],
+        "positions": [],
+        "direction": 0
+      }
+    },
+    "nostalgic.scene.cube.rgb.bin": "PLACEHOLDER",
+    "morning.dream.cube.rgb.bin": "PLACEHOLDER",
+    "800t.bin": {
+      "secondary": {
+        "colors": [
+          "#2659C3",
+          "#1AC84A"
+        ],
+        "positions": [],
+        "direction": 0
+      },
+      "emphasisOne": {
+        "colors": [
+          "#279AC4",
+          "#279AC4",
+          "#279AC4",
+          "#279AC4"
+        ],
+        "positions": [
+          0.0,
+          0.14,
+          0.65,
+          1.0
+        ],
+        "direction": 3
+      },
+      "emphasisTwo": {
+        "colors": [],
+        "positions": [],
+        "direction": 1
+      },
+      "emphasis": {
+        "colors": [],
+        "positions": [],
+        "direction": 5
+      }
+    },
+    "800t_sdr.bin": {
+      "secondary": {
+        "colors": [
+          "#2659C3",
+          "#1AC84A"
+        ],
+        "positions": [],
+        "direction": 0
+      },
+      "emphasisOne": {
+        "colors": [
+          "#279AC4",
+          "#279AC4",
+          "#279AC4",
+          "#279AC4"
+        ],
+        "positions": [
+          0.0,
+          0.14,
+          0.65,
+          1.0
+        ],
+        "direction": 3
+      },
+      "emphasisTwo": {
+        "colors": [],
+        "positions": [],
+        "direction": 1
+      },
+      "emphasis": {
+        "colors": [],
+        "positions": [],
+        "direction": 5
+      }
+    },
+    "800t_hdr.bin": {
+      "secondary": {
+        "colors": [
+          "#2659C3",
+          "#1AC84A"
+        ],
+        "positions": [],
+        "direction": 0
+      },
+      "emphasisOne": {
+        "colors": [
+          "#279AC4",
+          "#279AC4",
+          "#279AC4",
+          "#279AC4"
+        ],
+        "positions": [
+          0.0,
+          0.14,
+          0.65,
+          1.0
+        ],
+        "direction": 3
+      },
+      "emphasisTwo": {
+        "colors": [],
+        "positions": [],
+        "direction": 1
+      },
+      "emphasis": {
+        "colors": [],
+        "positions": [],
+        "direction": 5
+      }
+    },
+    "fuji_cc.bin": {
+      "secondary": {
+        "colors": [
+          "#9C1FC7",
+          "#9C1FC7",
+          "#2A9EC8"
+        ]
+      },
+      "emphasis": {
+        "colors": [
+          "#3DA6C7",
+          "#3DA6C7"
+        ]
+      },
+      "direction": 1
+    },
+    "ccd_base_cold.bin": {
+      "secondary": {
+        "colors": [
+          "#24D050",
+          "#7BFFE1"
+        ]
+      },
+      "emphasis": {
+        "colors": [
+          "#95D6F3",
+          "#95D6F3",
+          "#95D6F3"
+        ]
+      }
+    },
+    "ccd_base_warm.bin": {
+      "secondary": {
+        "colors": [
+          "#FF4242",
+          "#FF4242"
+        ]
+      },
+      "emphasis": {
+        "colors": [
+          "#E69D55",
+          "#E69D55",
+          "#E69D55"
+        ]
+      }
+    },
+    "fuji-nc.bin": {
+      "secondary": {
+        "colors": [
+          "#5BB99C",
+          "#9AFFE9"
+        ]
+      },
+      "emphasis": {
+        "colors": [
+          "#D4775A",
+          "#D4775A",
+          "#D4775A"
+        ]
+      }
+    },
+    "meicam.child.bin": {
+      "secondary": {
+        "colors": [
+          "#B1CDDA",
+          "#B1CDDA",
+          "#77A9EF"
+        ],
+        "positions": [
+          0.0,
+          0.55,
+          1.0
+        ]
+      },
+      "emphasis": {
+        "colors": [
+          "#D0B6B4",
+          "#C28B78",
+          "#C28B78"
+        ],
+        "positions": [
+          0.0,
+          0.1,
+          1.0
+        ]
+      }
+    },
+    "qing_tou.bin": {
+      "secondary": {
+        "colors": [
+          "#96BBD0",
+          "#FFFFFF"
+        ]
+      },
+      "emphasis": {
+        "colors": [
+          "#BAEAFF",
+          "#28BBF2"
+        ]
+      }
+    },
+    "hu_po.bin": {
+      "secondary": {
+        "colors": [
+          "#FF4242",
+          "#FF4242"
+        ],
+        "positions": []
+      },
+      "emphasis": {
+        "colors": [
+          "#DC7D30",
+          "#DC7D30",
+          "#DC7D30"
+        ],
+        "positions": [
+          0.0,
+          0.43,
+          1.0
+        ]
+      }
+    },
+    "portra400_normal.bin": {
+      "secondary": {
+        "colors": [
+          "#73BFE6",
+          "#B1C4CD"
+        ],
+        "positions": []
+      },
+      "emphasis": {
+        "colors": [
+          "#FFA27D",
+          "#FFA27D",
+          "#FFA27D"
+        ],
+        "positions": [
+          0.0,
+          0.33,
+          1.0
+        ]
+      }
+    },
+    "portra400_hdr_normal_a_1.bin,portra400_hdr_normal_d_1.bin": {
+      "secondary": {
+        "colors": [
+          "#73BFE6",
+          "#B1C4CD"
+        ],
+        "positions": []
+      },
+      "emphasis": {
+        "colors": [
+          "#FFA27D",
+          "#FFA27D",
+          "#FFA27D"
+        ],
+        "positions": [
+          0.0,
+          0.33,
+          1.0
+        ]
+      }
+    },
+    "positive_normal.bin": {
+      "secondary": {
+        "colors": [
+          "#9C1FC7",
+          "#9C1FC7",
+          "#2A9EC8"
+        ],
+        "positions": [
+          0.0,
+          0.2,
+          1.0
+        ],
+        "direction": 0
+      },
+      "emphasisOne": {
+        "colors": [
+          "#1783DF",
+          "#0062B5"
+        ],
+        "positions": [],
+        "direction": 6
+      },
+      "emphasisTwo": {
+        "colors": [
+          "#81FDDC",
+          "#81FDDC",
+          "#81FDDC"
+        ],
+        "positions": [
+          0.0,
+          0.5,
+          1.0
+        ],
+        "direction": 1
+      },
+      "emphasis": {
+        "colors": [
+          "#FFB078",
+          "#FFB078",
+          "#FFB078"
+        ],
+        "positions": [
+          0.0,
+          0.4,
+          1.0
+        ],
+        "direction": 5
+      }
+    },
+    "positive_hdr_normal_a_1.bin,positive_hdr_normal_d_1.bin": {
+      "secondary": {
+        "colors": [
+          "#9C1FC7",
+          "#9C1FC7",
+          "#2A9EC8"
+        ],
+        "positions": [
+          0.0,
+          0.2,
+          1.0
+        ],
+        "direction": 0
+      },
+      "emphasisOne": {
+        "colors": [
+          "#1783DF",
+          "#0062B5"
+        ],
+        "positions": [],
+        "direction": 6
+      },
+      "emphasisTwo": {
+        "colors": [
+          "#81FDDC",
+          "#81FDDC",
+          "#81FDDC"
+        ],
+        "positions": [
+          0.0,
+          0.5,
+          1.0
+        ],
+        "direction": 1
+      },
+      "emphasis": {
+        "colors": [
+          "#FFB078",
+          "#FFB078",
+          "#FFB078"
+        ],
+        "positions": [
+          0.0,
+          0.4,
+          1.0
+        ],
+        "direction": 5
+      }
+    },
+    "positive_sdr_gen_a_1.bin,positive_sdr_gen_d_1.bin": {
+      "secondary": {
+        "colors": [
+          "#9C1FC7",
+          "#9C1FC7",
+          "#2A9EC8"
+        ],
+        "positions": [
+          0.0,
+          0.2,
+          1.0
+        ],
+        "direction": 0
+      },
+      "emphasisOne": {
+        "colors": [
+          "#1783DF",
+          "#0062B5"
+        ],
+        "positions": [],
+        "direction": 6
+      },
+      "emphasisTwo": {
+        "colors": [
+          "#81FDDC",
+          "#81FDDC",
+          "#81FDDC"
+        ],
+        "positions": [
+          0.0,
+          0.5,
+          1.0
+        ],
+        "direction": 1
+      },
+      "emphasis": {
+        "colors": [
+          "#FFB078",
+          "#FFB078",
+          "#FFB078"
+        ],
+        "positions": [
+          0.0,
+          0.4,
+          1.0
+        ],
+        "direction": 5
+      }
+    },
+    "meiwei-2.2.cube.rgb.bin": {
+      "secondary": {
+        "colors": [
+          "#E05A2D",
+          "#FFBCAB"
+        ]
+      },
+      "emphasis": {
+        "colors": [
+          "#E4C150",
+          "#E4C150",
+          "#E4C150"
+        ]
+      }
+    },
+    "fuji_cc_master.bin": {
+      "secondary": {
+        "colors": [
+          "#9C1FC7",
+          "#9C1FC7",
+          "#2A9EC8"
+        ]
+      },
+      "emphasis": {
+        "colors": [
+          "#3DA6C7",
+          "#3DA6C7"
+        ]
+      },
+      "direction": 1
+    },
+    "fuji-nc_master.bin": {
+      "secondary": {
+        "colors": [
+          "#5BB99C",
+          "#9AFFE9"
+        ]
+      },
+      "emphasis": {
+        "colors": [
+          "#D4775A",
+          "#D4775A",
+          "#D4775A"
+        ]
+      }
+    },
+    "fuji-proNegHi_master.bin": {
+      "secondary": {
+        "colors": [
+          "#6C4FD1",
+          "#FFCABC"
+        ],
+        "positions": []
+      },
+      "emphasis": {
+        "colors": [
+          "#95B3F1",
+          "#95B3F1",
+          "#95B3F1"
+        ],
+        "positions": [
+          0.0,
+          0.43,
+          1.0
+        ]
+      }
+    },
+    "positive_master.bin": {
+      "secondary": {
+        "colors": [
+          "#9C1FC7",
+          "#9C1FC7",
+          "#2A9EC8"
+        ],
+        "positions": [
+          0.0,
+          0.2,
+          1.0
+        ],
+        "direction": 0
+      },
+      "emphasisOne": {
+        "colors": [
+          "#1783DF",
+          "#0062B5"
+        ],
+        "positions": [],
+        "direction": 6
+      },
+      "emphasisTwo": {
+        "colors": [
+          "#81FDDC",
+          "#81FDDC",
+          "#81FDDC"
+        ],
+        "positions": [
+          0.0,
+          0.5,
+          1.0
+        ],
+        "direction": 1
+      },
+      "emphasis": {
+        "colors": [
+          "#FFB078",
+          "#FFB078",
+          "#FFB078"
+        ],
+        "positions": [
+          0.0,
+          0.4,
+          1.0
+        ],
+        "direction": 5
+      }
+    },
+    "positive_hdr_master_a_1.bin,positive_hdr_master_d_1.bin": {
+      "secondary": {
+        "colors": [
+          "#9C1FC7",
+          "#9C1FC7",
+          "#2A9EC8"
+        ],
+        "positions": [
+          0.0,
+          0.2,
+          1.0
+        ],
+        "direction": 0
+      },
+      "emphasisOne": {
+        "colors": [
+          "#1783DF",
+          "#0062B5"
+        ],
+        "positions": [],
+        "direction": 6
+      },
+      "emphasisTwo": {
+        "colors": [
+          "#81FDDC",
+          "#81FDDC",
+          "#81FDDC"
+        ],
+        "positions": [
+          0.0,
+          0.5,
+          1.0
+        ],
+        "direction": 1
+      },
+      "emphasis": {
+        "colors": [
+          "#FFB078",
+          "#FFB078",
+          "#FFB078"
+        ],
+        "positions": [
+          0.0,
+          0.4,
+          1.0
+        ],
+        "direction": 5
+      }
+    },
+    "kodak.cube.rgb.bin": {
+      "secondary": {
+        "colors": [
+          "#D58E75",
+          "#57FFC9"
+        ],
+        "positions": [
+          0.0,
+          1.0
+        ],
+        "direction": 0
+      },
+      "emphasisOne": {
+        "colors": [
+          "#EFD0C6",
+          "#EFD0C6"
+        ],
+        "positions": [
+          0.0,
+          1.0
+        ],
+        "direction": 2
+      },
+      "emphasisTwo": {
+        "colors": [],
+        "positions": [],
+        "direction": 0
+      },
+      "emphasis": {
+        "colors": [],
+        "positions": [],
+        "direction": 0
+      }
+    },
+    "portra400_master.bin": {
+      "secondary": {
+        "colors": [
+          "#73BFE6",
+          "#B1C4CD"
+        ],
+        "positions": []
+      },
+      "emphasis": {
+        "colors": [
+          "#FFA27D",
+          "#FFA27D",
+          "#FFA27D"
+        ],
+        "positions": [
+          0.0,
+          0.33,
+          1.0
+        ]
+      }
+    },
+    "portra400_hdr_master_a_1.bin,portra400_hdr_master_d_1.bin": {
+      "secondary": {
+        "colors": [
+          "#73BFE6",
+          "#B1C4CD"
+        ],
+        "positions": []
+      },
+      "emphasis": {
+        "colors": [
+          "#FFA27D",
+          "#FFA27D",
+          "#FFA27D"
+        ],
+        "positions": [
+          0.0,
+          0.33,
+          1.0
+        ]
+      }
+    },
+    "800t_master.bin": {
+      "secondary": {
+        "colors": [
+          "#2659C3",
+          "#1AC84A"
+        ],
+        "positions": [],
+        "direction": 0
+      },
+      "emphasisOne": {
+        "colors": [
+          "#279AC4",
+          "#279AC4",
+          "#279AC4",
+          "#279AC4"
+        ],
+        "positions": [
+          0.0,
+          0.14,
+          0.65,
+          1.0
+        ],
+        "direction": 3
+      },
+      "emphasisTwo": {
+        "colors": [],
+        "positions": [],
+        "direction": 1
+      },
+      "emphasis": {
+        "colors": [],
+        "positions": [],
+        "direction": 5
+      }
+    },
+    "star.rgba.bin": "PLACEHOLDER",
+    "heart.rgba.bin": "PLACEHOLDER",
+    "vibe.rgba.bin": {
+      "secondary": {
+        "colors": [
+          "#C9C7C3",
+          "#9C9992"
+        ],
+        "positions": [
+          0.0,
+          0.47
+        ],
+        "direction": 2
+      },
+      "emphasisOne": {
+        "colors": [
+          "#DFAB66",
+          "#79BD6F"
+        ],
+        "positions": [
+          0.14,
+          1.0
+        ],
+        "direction": 3
+      },
+      "emphasisTwo": {
+        "colors": [],
+        "positions": [],
+        "direction": 0
+      },
+      "emphasis": {
+        "colors": [],
+        "positions": [],
+        "direction": 0
+      }
+    },
+    "festival.rgba.bin": "PLACEHOLDER",
+    "ceremony.rgba.bin": "PLACEHOLDER"
+  }
+}
