@@ -60,6 +60,16 @@ clean_stale_camera_props() {
             setprop "$P" "" 2>/dev/null && log "cleared debug log mask $P"
         fi
     done
+    # persist.omnicam.off=all is a session-only A/B switch (every hook skipped). It is only ever
+    # written by hand during debugging, but as a persist.* property it survives reboots and then
+    # disables the whole module on the next boot with nothing in the log explaining why. Debug
+    # values must not outlive the session, so normalize them away once per boot; per-part values
+    # (e.g. MasterColor,PopPort) are deliberate settings and are kept.
+    V=$(getprop_safe persist.omnicam.off)
+    case "$V" in
+        *all*) setprop persist.omnicam.off "" 2>/dev/null \
+            && log "cleared debug master switch persist.omnicam.off (was $V)" ;;
+    esac
 }
 
 detect_profile() {
