@@ -3,7 +3,9 @@ package local.jiege.hook.gallery;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XC_MethodReplacement;
 import de.robv.android.xposed.XposedBridge;
+import de.robv.android.xposed.XposedHelpers;
 import java.lang.reflect.Field;
+import local.jiege.hook.common.Props;
 import local.jiege.hook.common.Log;
 import local.jiege.hook.common.Symbols;
 
@@ -19,16 +21,66 @@ public final class VideoOliveDuration {
     private static final String KEY_MAX_DURATION = "video_editor_olive_save_max_duration";
     private static final int MAX_DURATION_SEC = 86400;
     private static final long MAX_DURATION_MS = MAX_DURATION_SEC * 1000L;
+    private static final String PROP = "persist.omnicam.oliveextract";
+    private static final String OFFICIAL_STORAGE =
+        "com.oplus.gallery.framework.abilities.config.storage.OtherSystemStorage";
+    private static final String OFFICIAL_KEY_TYPE = "com.oplus.aiunit.vision.byb";
+    private static final String KEY_EXTRACT =
+        "feature_is_support_video_extract_olive";
+    private static final String KEY_DYNAMIC_DURATION =
+        "feature_is_support_olive_export_dynamic_duration";
 
     private static final ThreadLocal<Boolean> inVideoEditorExport = new ThreadLocal<>();
 
     private VideoOliveDuration() {}
 
-    public static void installGallery() {
+    public static void installGallery(ClassLoader loader) {
+        if (!"0".equals(Props.get(PROP, "1").trim())) {
+            if (installOfficial(loader)) return;
+        } else {
+            Log.i(TAG, "olive extract off (" + PROP + "=0)");
+            return;
+        }
         Symbols symbols = Symbols.get();
         Log.guard(TAG, "video editor olive max duration config", () -> hookConfigMaxDuration(symbols));
         Log.guard(TAG, "video editor olive task duration limit", () -> hookTaskLimit(symbols));
         Log.guard(TAG, "video editor olive description", () -> hookDescription(symbols));
+    }
+
+    /**
+     * The X9U gallery owns the native video-to-live-photo flow, including its 0.3-6 s handles.
+     * Its two feature keys are only turned on for whitelisted builds, so answer both true; when
+     * that storage class is present the module's own arbitrary-duration editor patches stay off,
+     * because they would replace the official UI.
+     */
+    private static boolean installOfficial(ClassLoader loader) {
+        try {
+            Class<?> storage = XposedHelpers.findClassIfExists(OFFICIAL_STORAGE, loader);
+            Class<?> keyType = XposedHelpers.findClassIfExists(OFFICIAL_KEY_TYPE, loader);
+            if (storage == null || keyType == null) return false;
+            XposedHelpers.findAndHookMethod(storage, "h", keyType, boolean.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    Object key = param.args[0];
+                    if (key == null) return;
+                    String name;
+                    try {
+                        name = String.valueOf(XposedHelpers.callMethod(key, "a"));
+                    } catch (Throwable error) {
+                        Log.e(TAG, "official feature key read failed", error);
+                        return;
+                    }
+                    if (KEY_EXTRACT.equals(name) || KEY_DYNAMIC_DURATION.equals(name)) {
+                        param.setResult(Boolean.TRUE);
+                    }
+                }
+            });
+            Log.i(TAG, "official video extract olive enabled");
+            return true;
+        } catch (Throwable error) {
+            Log.e(TAG, "official video extract olive hook failed", error);
+            return false;
+        }
     }
 
     private static void hookConfigMaxDuration(Symbols symbols) {

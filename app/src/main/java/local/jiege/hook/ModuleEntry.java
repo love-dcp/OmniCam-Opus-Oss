@@ -116,7 +116,7 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
         } else if (GALLERY.equals(param.packageName)) {
             Symbols.install("gallery", classLoader, param.appInfo.sourceDir, param.appInfo.dataDir);
             AddressNavigation.installGallery(classLoader);
-            VideoOliveDuration.installGallery();
+            VideoOliveDuration.installGallery(classLoader);
             VideoEditorOver4k.installGallery(classLoader);
             if (!UnmountedGuard.filesMounted()) {
                 UnmountedGuard.installGallery();

@@ -107,7 +107,20 @@ final class GalleryFilters {
                 Class<?> cls = XposedHelpers.findClass(base + table, loader);
                 XposedHelpers.findAndHookMethod(cls, "get", String.class, new XC_MethodHook() {
                     @Override protected void afterHookedMethod(MethodHookParam param) {
-                        if (param.getResult() != null || !moduleTypes.contains(param.args[0])) return;
+                        String key = (String) param.args[0];
+                        Object x9uRow = X9uSeekbarColors.rowFor(key, loader);
+                        if (x9uRow != null) {
+                            Object noneRow;
+                            try {
+                                noneRow = XposedHelpers.getStaticObjectField(cls, "RECIPE_NONE");
+                            } catch (Throwable error) {
+                                noneRow = null;
+                            }
+                            Object current = param.getResult();
+                            if (current == null || current == noneRow) param.setResult(x9uRow);
+                            return;
+                        }
+                        if (param.getResult() != null || !moduleTypes.contains(key)) return;
                         if (!modulePalette()) return;
                         param.setResult(XposedHelpers.callStaticMethod(cls, "get", "default"));
                     }

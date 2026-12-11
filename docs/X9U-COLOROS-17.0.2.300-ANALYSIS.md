@@ -267,3 +267,40 @@ X9U 的主要改进在调色处理管线：
 - 人像 mask、旋转照片和重新编辑；
 - 连续拖动时是否卡顿或持续增长内存。
 
+## 六、已实施记录（2026-12-11）
+
+### 视频导出 6 秒实况
+
+- 相册进程安装时先检测官方 `OtherSystemStorage` 能力入口。
+- 官方入口存在时，把
+  `feature_is_support_video_extract_olive` 和
+  `feature_is_support_olive_export_dynamic_duration`
+  两个开关固定为 true，让官方三手柄 UI 和导出链路自行生效。
+- 官方入口存在时不安装旧的任意时长编辑器补丁，避免模块文案和时长限制覆盖官方行为。
+- 官方入口不存在时保留原来的旧相册回退补丁。
+- 新增总开关 `persist.omnicam.oliveextract`，默认 `1`；设为 `0` 时两个方案都不安装。
+
+### X9U 调色盘色条
+
+- 新增 13 组经过核对的 X9U 色条，按 LUT 文件名注册。
+- VIBE 缺少本机 LUT，继续不注册；MONO 没有 X9U 独立色条，也不注册。
+- 只覆盖 `PaletteSeekbarColorTable`；`PaletteColorTable` 的独立配方本次不改动。
+- 只有设备在 `/odm/etc/camera/meishe_lut/` 或 `/odm/etc/camera/filters_lut/`
+  下找到对应 LUT，并且 SDK 当前返回空值或 `RECIPE_NONE` 行时才替换。
+- 新增总开关 `persist.omnicam.x9useekbar`，默认 `1`；设为 `0` 时恢复 SDK 原始色条。
+
+### 有意偏离原建议的地方
+
+- 暂不移除模块滤镜的 `default` 色条兜底。2026-12-07 真机已经确认该兜底能让模块滤镜
+  正常打开调色盘，直接移除会造成现有功能回退。后续引入完整“配方、色条、LUT”三项
+  能力注册表后，再一起迁移到关闭兜底的策略。
+
+### 待真机验证
+
+- 视频项菜单出现官方“视频提取实况”，且三手柄显示 0.3 秒、3 秒和 6 秒。
+- 分别导出 0.3 秒、3 秒和 6 秒实况，确认时长、音轨和封面正确。
+- 打开 X9U 色条对应的官方滤镜调色盘，确认滑块颜色不再是通用灰色占位条。
+- 打开模块自有滤镜调色盘，确认原 `default` 兜底仍然可用。
+- `persist.omnicam.oliveextract=0` 和 `persist.omnicam.x9useekbar=0`
+  分别关闭对应新功能，且不影响其他调色盘入口。
+
