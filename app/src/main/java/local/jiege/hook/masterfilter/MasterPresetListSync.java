@@ -209,7 +209,9 @@ final class MasterPresetListSync {
         }
     }
 
-    private static final java.util.Map<Object, String> entryCache = new java.util.IdentityHashMap<>();
+    /** Data keys are normally static, but a foreign writer may pass a short-lived key instance. */
+    private static final java.util.Map<Object, String> entryCache =
+        java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
 
     /** "position", "preset key", or null for any other entry. */
     private static String entryOf(Object key) {

@@ -199,8 +199,13 @@ final class XpanDevelopingVideo {
                 codec.release();
             }
             if (muxer != null) {
-                if (muxerStarted) muxer.stop();
-                muxer.release();
+                try {
+                    if (muxerStarted) muxer.stop();
+                } catch (RuntimeException ignored) {
+                    // release below is still required if the muxer never reached a valid stop state
+                } finally {
+                    muxer.release();
+                }
             }
         }
     }
@@ -277,13 +282,14 @@ final class XpanDevelopingVideo {
 
     private static final class Renderer {
         private final EGLDisplay display;
-        private final EGLContext context;
-        private final EGLSurface surface;
-        private final int program;
+        private EGLContext context = EGL14.EGL_NO_CONTEXT;
+        private EGLSurface surface = EGL14.EGL_NO_SURFACE;
+        private int program;
         private final int[] textures = new int[2];
         private final int width;
         private final int height;
-        private final FloatBuffer vertices;
+        private FloatBuffer vertices;
+        private boolean closed;
 
         Renderer(Surface input, Bitmap still, Bitmap photo, float[] area, int width, int height) throws IOException {
             this.width = width;
@@ -292,49 +298,66 @@ final class XpanDevelopingVideo {
             if (display == EGL14.EGL_NO_DISPLAY || !EGL14.eglInitialize(display, new int[2], 0, new int[2], 0)) {
                 throw new IOException("no EGL display");
             }
-            int[] attributes = {EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8,
-                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT, EGL_RECORDABLE_ANDROID, 1, EGL14.EGL_NONE};
-            EGLConfig[] configs = new EGLConfig[1];
-            int[] count = new int[1];
-            if (!EGL14.eglChooseConfig(display, attributes, 0, configs, 0, 1, count, 0) || count[0] == 0) {
-                throw new IOException("no recordable EGL config");
+            try {
+                int[] attributes = {EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8,
+                    EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT, EGL_RECORDABLE_ANDROID, 1, EGL14.EGL_NONE};
+                EGLConfig[] configs = new EGLConfig[1];
+                int[] count = new int[1];
+                if (!EGL14.eglChooseConfig(display, attributes, 0, configs, 0, 1, count, 0) || count[0] == 0) {
+                    throw new IOException("no recordable EGL config");
+                }
+                context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT,
+                    new int[]{EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE}, 0);
+                surface = EGL14.eglCreateWindowSurface(display, configs[0], input, new int[]{EGL14.EGL_NONE}, 0);
+                if (context == EGL14.EGL_NO_CONTEXT || surface == EGL14.EGL_NO_SURFACE
+                        || !EGL14.eglMakeCurrent(display, surface, surface, context)) {
+                    throw new IOException("no EGL recording surface");
+                }
+                program = GLES20.glCreateProgram();
+                if (program == 0) throw new IOException("cannot create GL program");
+                int vertexShader = shader(GLES20.GL_VERTEX_SHADER, VERTEX);
+                int fragmentShader = 0;
+                try {
+                    fragmentShader = shader(GLES20.GL_FRAGMENT_SHADER, FRAGMENT);
+                    GLES20.glAttachShader(program, vertexShader);
+                    GLES20.glAttachShader(program, fragmentShader);
+                    GLES20.glLinkProgram(program);
+                    int[] linked = new int[1];
+                    GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linked, 0);
+                    if (linked[0] == 0) throw new IOException("shader link: " + GLES20.glGetProgramInfoLog(program));
+                } finally {
+                    GLES20.glDetachShader(program, vertexShader);
+                    if (fragmentShader != 0) GLES20.glDetachShader(program, fragmentShader);
+                    GLES20.glDeleteShader(vertexShader);
+                    if (fragmentShader != 0) GLES20.glDeleteShader(fragmentShader);
+                }
+                int[] maxTexture = new int[1];
+                GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, maxTexture, 0);
+                if (Math.max(still.getWidth(), still.getHeight()) > maxTexture[0]) {
+                    throw new IOException("photo " + still.getWidth() + "x" + still.getHeight()
+                        + " above GL texture limit " + maxTexture[0]);
+                }
+                GLES20.glUseProgram(program);
+                GLES20.glGenTextures(2, textures, 0);
+                Bitmap[] images = {still, photo};
+                String[] names = {"uStill", "uPhoto"};
+                for (int i = 0; i < 2; i++) {
+                    GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + i);
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[i]);
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+                    GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, images[i], 0);
+                    GLES20.glUniform1i(GLES20.glGetUniformLocation(program, names[i]), i);
+                }
+                GLES20.glUniform4f(GLES20.glGetUniformLocation(program, "uArea"), area[0], area[1], area[2], area[3]);
+                vertices = ByteBuffer.allocateDirect(QUAD.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+                vertices.put(QUAD).position(0);
+            } catch (IOException | RuntimeException error) {
+                close();
+                throw error;
             }
-            context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT,
-                new int[]{EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE}, 0);
-            surface = EGL14.eglCreateWindowSurface(display, configs[0], input, new int[]{EGL14.EGL_NONE}, 0);
-            if (context == EGL14.EGL_NO_CONTEXT || surface == EGL14.EGL_NO_SURFACE
-                    || !EGL14.eglMakeCurrent(display, surface, surface, context)) {
-                throw new IOException("no EGL recording surface");
-            }
-            program = GLES20.glCreateProgram();
-            GLES20.glAttachShader(program, shader(GLES20.GL_VERTEX_SHADER, VERTEX));
-            GLES20.glAttachShader(program, shader(GLES20.GL_FRAGMENT_SHADER, FRAGMENT));
-            GLES20.glLinkProgram(program);
-            int[] linked = new int[1];
-            GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linked, 0);
-            if (linked[0] == 0) throw new IOException("shader link: " + GLES20.glGetProgramInfoLog(program));
-            int[] maxTexture = new int[1];
-            GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, maxTexture, 0);
-            if (Math.max(still.getWidth(), still.getHeight()) > maxTexture[0]) {
-                throw new IOException("photo " + still.getWidth() + "x" + still.getHeight() + " above GL texture limit " + maxTexture[0]);
-            }
-            GLES20.glUseProgram(program);
-            GLES20.glGenTextures(2, textures, 0);
-            Bitmap[] images = {still, photo};
-            String[] names = {"uStill", "uPhoto"};
-            for (int i = 0; i < 2; i++) {
-                GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + i);
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[i]);
-                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
-                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
-                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
-                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, images[i], 0);
-                GLES20.glUniform1i(GLES20.glGetUniformLocation(program, names[i]), i);
-            }
-            GLES20.glUniform4f(GLES20.glGetUniformLocation(program, "uArea"), area[0], area[1], area[2], area[3]);
-            vertices = ByteBuffer.allocateDirect(QUAD.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
-            vertices.put(QUAD).position(0);
         }
 
         void draw(float negative, long timestampNs) throws IOException {
@@ -356,20 +379,32 @@ final class XpanDevelopingVideo {
         }
 
         void close() {
-            GLES20.glDeleteTextures(2, textures, 0);
-            EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
-            EGL14.eglDestroySurface(display, surface);
-            EGL14.eglDestroyContext(display, context);
+            if (closed) return;
+            closed = true;
+            if (context != EGL14.EGL_NO_CONTEXT && EGL14.eglGetCurrentContext() == context) {
+                GLES20.glDeleteTextures(2, textures, 0);
+                if (program != 0) GLES20.glDeleteProgram(program);
+                EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+            }
+            if (display != EGL14.EGL_NO_DISPLAY) {
+                if (surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface);
+                if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context);
+            }
             EGL14.eglReleaseThread();
         }
 
         private static int shader(int type, String source) throws IOException {
             int shader = GLES20.glCreateShader(type);
+            if (shader == 0) throw new IOException("cannot create shader");
             GLES20.glShaderSource(shader, source);
             GLES20.glCompileShader(shader);
             int[] compiled = new int[1];
             GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, compiled, 0);
-            if (compiled[0] == 0) throw new IOException("shader: " + GLES20.glGetShaderInfoLog(shader));
+            if (compiled[0] == 0) {
+                String log = GLES20.glGetShaderInfoLog(shader);
+                GLES20.glDeleteShader(shader);
+                throw new IOException("shader: " + log);
+            }
             return shader;
         }
     }

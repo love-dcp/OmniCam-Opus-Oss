@@ -1,5 +1,6 @@
 package local.jiege.hook.masterlut;
 
+import android.app.Activity;
 import android.content.Context;
 
 import java.lang.reflect.Constructor;
@@ -33,6 +34,13 @@ public final class MasterContrast {
 
     public static void installCamera(ClassLoader classLoader) {
         final Symbols symbols = Symbols.get();
+        Log.guard(TAG, "activity cleanup", () -> XposedBridge.hookAllMethods(
+            Activity.class, "onDestroy", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    Activity activity = (Activity) param.thisObject;
+                    if (PACKAGE.equals(activity.getPackageName())) menu = null;
+                }
+            }));
         Log.guard(TAG, "value on entering master", () -> XposedBridge.hookMethod(symbols.method("Lut3d.load"), new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                 if (FilterScope.MASTER_MODE.equals(param.args[2])) MasterLutSlots.set(MasterLutSlots.Param.CONTRAST, selected(symbols));

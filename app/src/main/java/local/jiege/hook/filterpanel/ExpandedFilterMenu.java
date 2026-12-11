@@ -42,6 +42,7 @@ public final class ExpandedFilterMenu {
     private static HiddenControls hiddenControls;
     /** The effect panel told that the menu is expanded, its key and the menu's hide, or none. */
     private static WeakReference<Object> expandedPanel = new WeakReference<>(null);
+    private static WeakReference<Activity> expandedActivity = new WeakReference<>(null);
     private static String expandedKey;
     private static Runnable hideMenu;
 
@@ -53,6 +54,16 @@ public final class ExpandedFilterMenu {
         installed = true;
         trackByActivity(symbols.cls("EffectPanelUi"), effectPanels);
         trackByActivity(symbols.cls("ControlUi"), controlUis);
+        XposedHelpers.findAndHookMethod(Activity.class, "onDestroy", new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                if (expandedActivity.get() != param.thisObject) return;
+                expandedPanel = new WeakReference<>(null);
+                expandedActivity = new WeakReference<>(null);
+                expandedKey = null;
+                hideMenu = null;
+                hiddenControls = null;
+            }
+        });
         XposedHelpers.findAndHookMethod(symbols.cls("EffectPanelBase"), "isExpanded", new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 // Whatever panel the touch handler asks: while a menu is expanded this way, the panel counts as
@@ -93,6 +104,7 @@ public final class ExpandedFilterMenu {
         if (hideMenu != null) collapse(symbols);
         symbols.call("EffectPanelUi.expand", effectPanel, key);
         expandedPanel = new WeakReference<>(effectPanel);
+        expandedActivity = new WeakReference<>(activity);
         expandedKey = key;
         hideMenu = hide;
         hideControls(symbols, activity);
@@ -103,6 +115,7 @@ public final class ExpandedFilterMenu {
         Object panel = expandedPanel.get();
         String key = expandedKey;
         expandedPanel = new WeakReference<>(null);
+        expandedActivity = new WeakReference<>(null);
         expandedKey = null;
         hideMenu = null;
         if (panel == null) return;

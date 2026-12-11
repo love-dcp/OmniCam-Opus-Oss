@@ -69,8 +69,13 @@ bind_library() {
     NAME=$1
     SOURCE="${2:-$MODDIR/payload/lib64/$NAME}"
     TARGET="/odm/lib64/$NAME"
-    if [ ! -f "$SOURCE" ]; then log "lib skip $NAME: no source"; return 0; fi
-    if [ ! -f "$TARGET" ]; then log "lib skip $NAME: target absent"; return 0; fi
+    if [ ! -f "$SOURCE" ]; then log "lib FAIL $NAME: no source"; return 1; fi
+    if [ ! -f "$TARGET" ]; then log "lib FAIL $NAME: target absent"; return 1; fi
+    # Drop an earlier bind first: without this a replay (customize.sh hot apply / a later
+    # apply-now run) would stack a second bind on top of the old one and the live file would
+    # keep serving the previous module's inode. Boot runs are unaffected: there is nothing
+    # bound yet, so the lazy umount below is a no-op.
+    detach_if_bound "$TARGET"
     chown root:root "$SOURCE"
     chmod 0644 "$SOURCE"
     chcon u:object_r:same_process_hal_file:s0 "$SOURCE" 2>>"$LOG" || true
@@ -78,6 +83,7 @@ bind_library() {
         log "lib bind ok $TARGET ($(stat -c %s "$SOURCE") B)"
     else
         log "lib bind FAIL $TARGET"
+        return 1
     fi
 }
 
@@ -100,21 +106,9 @@ log "begin profile=$PROFILE"
 if [ "$PROFILE" = PMA110 ]; then
     # The engine library is the stock one of ROM 17.0.1.200 plus this module's patches, bound
     # whatever library the device has, so camera app and engine always come from the same ROM.
-    ALGO_SOURCE=$MODDIR/payload/algo/libAlgoInterface.so
-    if [ -f "$ALGO_SOURCE" ] && [ -f /odm/lib64/libAlgoInterface.so ]; then
-        chown root:root "$ALGO_SOURCE" && chmod 0644 "$ALGO_SOURCE" &&
-            chcon u:object_r:same_process_hal_file:s0 "$ALGO_SOURCE" &&
-            ls -Z "$ALGO_SOURCE" | grep -q ':same_process_hal_file:' &&
-            mount --bind "$ALGO_SOURCE" /odm/lib64/libAlgoInterface.so
-    fi
+    bind_library libAlgoInterface.so "$MODDIR/payload/algo/libAlgoInterface.so"
     # libmsnativefilter.so: the stock one plus the fisheye / soft-focus / light-flow patches.
-    MSNF_SOURCE=$MODDIR/payload/algo/libmsnativefilter.so
-    if [ -f "$MSNF_SOURCE" ] && [ -f /odm/lib64/libmsnativefilter.so ]; then
-        chown root:root "$MSNF_SOURCE" && chmod 0644 "$MSNF_SOURCE" &&
-            chcon u:object_r:same_process_hal_file:s0 "$MSNF_SOURCE" &&
-            ls -Z "$MSNF_SOURCE" | grep -q ':same_process_hal_file:' &&
-            mount --bind "$MSNF_SOURCE" /odm/lib64/libmsnativefilter.so
-    fi
+    bind_library libmsnativefilter.so "$MODDIR/payload/algo/libmsnativefilter.so"
     # Hybrid Mount creates the two backend paths before this phase.
     bind_library libBasicTonePhotoX9.so "$PAYLOAD_LIB/libBasicTonePhotoX9.so"
     bind_library libBasicTonePhotoX10.so "$PAYLOAD_LIB/libBasicTonePhotoX10.so"
@@ -136,13 +130,8 @@ else
     # the tile previews flat. Any other value keeps the stock renderer, as before.
     if [ "$(getprop persist.omnicam.aura.fisheye 2>/dev/null)" = "1" ]; then
         MSNF_PKJ="$MODDIR/payload/algo/libmsnativefilter_pkj110.so"
-        if [ -f "$MSNF_PKJ" ] && [ -f /odm/lib64/libmsnativefilter.so ]; then
-            chown root:root "$MSNF_PKJ" && chmod 0644 "$MSNF_PKJ" &&
-                chcon u:object_r:same_process_hal_file:s0 "$MSNF_PKJ" &&
-                ls -Z "$MSNF_PKJ" | grep -q ':same_process_hal_file:' &&
-                mount --bind "$MSNF_PKJ" /odm/lib64/libmsnativefilter.so &&
-                log "PKJ110: fisheye renderer mounted"
-        fi
+        bind_library libmsnativefilter.so "$MSNF_PKJ"
+        log "PKJ110: fisheye renderer mounted"
     fi
 
     # Palette-backend switch, on by default. X8U stock libBasicTonePhoto.so has no palette code,
@@ -151,8 +140,11 @@ else
     # loadLut(CamMode, const char*, bool) is already handled by the gr_basictone hook, but master
     # captures still do not take the look on this backend (see the header). Prop is kept short on
     # purpose (PROP_NAME_MAX is 32 including the NUL).
-    if [ "$(getprop_safe persist.omnicam.palettebt)" = "1" ] \
-        && [ -f "$PAYLOAD_LIB/libBasicTonePhotoX10.so" ]; then
+    if [ "$(getprop_safe persist.omnicam.palettebt)" = "1" ]; then
+        if [ ! -f "$PAYLOAD_LIB/libBasicTonePhotoX10.so" ]; then
+            log "PKJ110: palette backend FAIL: X10 payload missing"
+            exit 1
+        fi
         detach_if_bound /odm/lib64/libBasicTonePhoto.so
         bind_library libBasicTonePhoto.so "$PAYLOAD_LIB/libBasicTonePhotoX10.so"
         log "PKJ110: palette backend X10 bound (gallery palette ON, master-colour capture trade-off)"
@@ -182,10 +174,17 @@ fi
 # PMA110 only: the layer is built against X9U's camera.oemlayer.uilayer.so.
 if [ "$PROFILE" = PMA110 ] && [ -f "/data/adb/omnicam_opus/merged/og_ready" ]; then
     SOURCE="$MODDIR/payload/og/camera.oemlayer.uilayer.so"
+    if [ ! -f "$SOURCE" ] || [ ! -f /odm/lib64/camera.oemlayer.uilayer.so ]; then
+        log "OpenGate bind FAIL: source or target missing"
+        exit 1
+    fi
     chown root:root "$SOURCE"
     chmod 0644 "$SOURCE"
     chcon u:object_r:vendor_file:s0 "$SOURCE"
-    mount --bind "$SOURCE" /odm/lib64/camera.oemlayer.uilayer.so
+    if ! mount --bind "$SOURCE" /odm/lib64/camera.oemlayer.uilayer.so; then
+        log "OpenGate bind FAIL: mount failed"
+        exit 1
+    fi
 fi
 
 # ---------------------------------------------------------------------------------------------

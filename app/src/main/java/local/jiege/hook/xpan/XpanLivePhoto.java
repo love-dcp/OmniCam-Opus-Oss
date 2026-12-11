@@ -28,9 +28,12 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -90,11 +93,20 @@ public final class XpanLivePhoto {
     /** The camera's composite running on this thread for an XPAN capture: what it reports. */
     private static final ThreadLocal<Probe> PROBE = new ThreadLocal<>();
     private static final Set<String> IN_PROGRESS = ConcurrentHashMap.newKeySet();
-    private static final ScheduledExecutorService WORKER = Executors.newSingleThreadScheduledExecutor(r -> {
+    private static final ScheduledExecutorService TIMER = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread thread = new Thread(r, "XpanLive");
         thread.setPriority(Thread.NORM_PRIORITY - 1);
+        thread.setDaemon(true);
         return thread;
     });
+    /** Large clean frames and video jobs are deliberately bounded; dropping is safer than OOM. */
+    private static final ThreadPoolExecutor WORKER = new ThreadPoolExecutor(
+        1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(2), r -> {
+            Thread thread = new Thread(r, "XpanLiveHeavy");
+            thread.setPriority(Thread.NORM_PRIORITY - 1);
+            thread.setDaemon(true);
+            return thread;
+        }, new ThreadPoolExecutor.AbortPolicy());
 
     private static final class Probe {
         Bitmap clean;
@@ -143,7 +155,7 @@ public final class XpanLivePhoto {
                 long wall = System.currentTimeMillis();
                 requestedAt = request;
                 requestedWall = wall;
-                WORKER.schedule(() -> markPlain(loader, request, wall), PLAIN_AFTER_MS, TimeUnit.MILLISECONDS);
+                TIMER.schedule(() -> markPlain(loader, request, wall), PLAIN_AFTER_MS, TimeUnit.MILLISECONDS);
             }
         });
 
@@ -262,7 +274,7 @@ public final class XpanLivePhoto {
         Log.i(TAG, "capture " + wall + ": clean " + probe.clean.getWidth() + "x" + probe.clean.getHeight() + " at "
             + probe.photoX + "," + probe.photoY + " of " + probe.outputWidth + "x" + probe.outputHeight);
         Application app = app(loader);
-        WORKER.execute(() -> {
+        Runnable job = () -> {
             File dir = new File(store(app), Long.toString(wall));
             File tmp = new File(store(app), wall + ".tmp");
             try {
@@ -293,7 +305,13 @@ public final class XpanLivePhoto {
             } finally {
                 probe.clean.recycle();
             }
-        });
+        };
+        try {
+            WORKER.execute(job);
+        } catch (RejectedExecutionException busy) {
+            probe.clean.recycle();
+            Log.i(TAG, "XPAN capture queue is full, dropping " + wall);
+        }
     }
 
     private static void schedule(ClassLoader loader, Object picture) throws Exception {
@@ -305,7 +323,7 @@ public final class XpanLivePhoto {
         String path = path(app, picture);
         if (path == null) throw new IllegalStateException("no file for " + picture);
         if (!IN_PROGRESS.add(path)) return;
-        WORKER.execute(() -> {
+        Runnable job = () -> {
             try {
                 attach(app, loader, new File(path), takenAt);
             } catch (Throwable error) {
@@ -313,7 +331,13 @@ public final class XpanLivePhoto {
             } finally {
                 IN_PROGRESS.remove(path);
             }
-        });
+        };
+        try {
+            WORKER.execute(job);
+        } catch (RejectedExecutionException busy) {
+            IN_PROGRESS.remove(path);
+            Log.i(TAG, "XPAN live queue is full, skipping " + path);
+        }
     }
 
     /** The JPEG file: its path field, or the _data of its MediaStore uri (deferred photos have no path). */

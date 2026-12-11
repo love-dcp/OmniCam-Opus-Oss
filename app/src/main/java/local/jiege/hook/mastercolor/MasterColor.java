@@ -24,6 +24,10 @@ import java.util.Collections;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
+import java.lang.ref.WeakReference;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import local.jiege.hook.common.Log;
@@ -56,6 +60,9 @@ import local.jiege.settings.ModuleSettings;
 public final class MasterColor {
     private static final String TAG = "MasterColor";
     private static final String MASTER_MODE = "professional";
+    private static final String APS_CLIENT =
+        "com.oplus.ocs.camera.consumer.apsAdapter.APSClient";
+    private static final String LEICA_MASTER_ROUTE = "omnicam_leica_master";
     private static final String ROOT = "/data/user/0/com.oplus.camera/files/jiege/mastercolor";
     private static final String LIVE = ROOT + "/live/";
     private static final int PREVIEW_INTERVAL_MS = 200;
@@ -82,12 +89,14 @@ public final class MasterColor {
     private static volatile Map<String, Float> styleParams = Collections.emptyMap();
     private static volatile long settingCheckedAt;
     private static volatile boolean inMaster;
+    private static final java.util.concurrent.atomic.AtomicInteger routedRequests =
+        new java.util.concurrent.atomic.AtomicInteger();
 
     public static boolean inMaster() {
         return inMaster;
     }
-    private static volatile Object manager;
-    private static volatile Object[] lastLoadArgs;
+    private static volatile WeakReference<Object> manager = new WeakReference<>(null);
+    private static volatile WeakReference<Object[]> lastLoadArgs = new WeakReference<>(null);
     private static long previewResultAt;
     private static String candidateCameraId;
     private static long candidateSince;
@@ -108,8 +117,30 @@ public final class MasterColor {
     private static boolean evMissingReported;
     // A film's exact lattice takes a moment to build; until it is ready the preview asks for a coarse stand-in (setting "exact" = 0).
     private static volatile boolean exactReady = true;
-    private static java.util.concurrent.ExecutorService appliedWriter;
+    /**
+     * The applied marker is a single state file. Keep one worker and one pending write: while the
+     * preview upload hook is busy, only the newest state matters, so an unbounded writer queue would
+     * retain every intermediate look for no benefit.
+     */
+    private static final ThreadPoolExecutor APPLIED_WRITER = new ThreadPoolExecutor(
+        1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(1), runnable -> {
+            Thread thread = new Thread(runnable, "MasterColorApplied");
+            thread.setDaemon(true);
+            return thread;
+        }, new ThreadPoolExecutor.DiscardOldestPolicy());
     private static volatile int generation;   // bumped by every look change; a request of an older one is not published
+    /**
+     * One low-priority warmer with a single queued request. Dragging through looks updates the
+     * preview immediately and keeps only the newest lattice warm-up, instead of starting one short
+     * thread for every slider step.
+     */
+    private static final ThreadPoolExecutor WARMER = new ThreadPoolExecutor(
+        1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(1), runnable -> {
+            Thread thread = new Thread(runnable, "MasterColorWarm");
+            thread.setDaemon(true);
+            thread.setPriority(Thread.MIN_PRIORITY);
+            return thread;
+        }, new ThreadPoolExecutor.DiscardOldestPolicy());
 
     // Preview table worker: one thread. Requests queued while a table is baking are reduced to the latest; a table
     // that is baking always finishes and is published (the preview then follows the newest within one bake), and it is
@@ -219,9 +250,96 @@ public final class MasterColor {
         Log.guard(TAG, "master colour preview results", MasterColor::hookResults);
         Log.guard(TAG, "master colour mode", () -> hookModeSwitch());
         Log.guard(TAG, "master colour applied", MasterColor::hookApplied);
+        Log.guard(TAG, "master colour Leica capture route", () -> hookLeicaCaptureRoute(classLoader));
         MasterPhysicalVignette.installCamera(classLoader);
         Log.guard(TAG, "leica awb sampler", LeicaAwbSampler::installCamera);
         Log.i(TAG, "installed");
+    }
+
+    private static boolean leicaDigitalCamera() {
+        syncSetting();
+        return inMaster && enabled && leicaAwbModel(look, styleParams) != 0;
+    }
+
+    /**
+     * Keeps a Leica digital-camera still on the master HYBRIDRAW node at every zoom stop. When the scene is bright
+     * enough the engine's {@code turboRawNightLimiter} is false on the tele sensor; without a marker the master node
+     * does not match and 3X falls through to ALGO_HYBRIDRAW_NIGHT, whose -990 EV frame darkens the desk. The staged X8U
+     * decision tree reads this marker and also gets night_se_enable=0 as a safe fallback for an already loaded old tree.
+     */
+    private static void hookLeicaCaptureRoute(ClassLoader classLoader) {
+        final Class<?> client = XposedHelpers.findClass(APS_CLIENT, classLoader);
+        XC_MethodHook route = new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam param) {
+                if (!leicaDigitalCamera()) return;
+                int writes = 0;
+                for (Object arg : param.args)
+                    writes += writeLeicaRoute(arg, 0, new java.util.IdentityHashMap<Object, Boolean>());
+                int count = routedRequests.incrementAndGet();
+                if (count <= 3)
+                    Log.i(TAG, "Leica capture route " + param.method.getName() + " writes=" + writes);
+            }
+        };
+        for (String method : new String[] {"previewDecision", "beforeCapture", "addFrameBuff"})
+            XposedBridge.hookAllMethods(client, method, route);
+        Log.i(TAG, "Leica master marker " + LEICA_MASTER_ROUTE + "=1, night_se_enable=0");
+    }
+
+    /**
+     * Writes to whichever shape this APS call exposes: the parameter object itself, a parameter map, a field on a
+     * request DTO, or the flat name/value array handed to native.
+     */
+    private static int writeLeicaRoute(Object target, int depth, java.util.IdentityHashMap<Object, Boolean> seen) {
+        if (target == null || depth > 2 || seen.put(target, Boolean.TRUE) != null) return 0;
+        int writes = 0;
+        if (target instanceof Map) {
+            @SuppressWarnings("unchecked") Map<Object, Object> map = (Map<Object, Object>) target;
+            writes += putPair(map, LEICA_MASTER_ROUTE, "1");
+            writes += putPair(map, "night_se_enable", "0");
+            return writes;
+        }
+        if (target instanceof String[]) {
+            String[] values = (String[]) target;
+            writes += putPair(values, LEICA_MASTER_ROUTE, "1");
+            writes += putPair(values, "night_se_enable", "0");
+            return writes;
+        }
+        for (java.lang.reflect.Method method : target.getClass().getMethods()) {
+            if (!"set".equals(method.getName())) continue;
+            Class<?>[] types = method.getParameterTypes();
+            if (types.length != 2 || types[0] != String.class || types[1] != String.class) continue;
+            try {
+                method.invoke(target, LEICA_MASTER_ROUTE, "1");
+                method.invoke(target, "night_se_enable", "0");
+                return 2;
+            } catch (Throwable ignored) {
+                return 0;
+            }
+        }
+        for (java.lang.reflect.Field field : target.getClass().getDeclaredFields()) {
+            field.setAccessible(true);
+            try {
+                writes += writeLeicaRoute(field.get(target), depth + 1, seen);
+            } catch (Throwable ignored) {
+                // A DTO may hold unrelated inaccessible fields.
+            }
+        }
+        return writes;
+    }
+
+    private static int putPair(Map<Object, Object> map, String key, String value) {
+        Object previous = map.put(key, value);
+        return previous == null || !value.equals(String.valueOf(previous)) ? 1 : 0;
+    }
+
+    private static int putPair(String[] values, String key, String value) {
+        for (int i = 0; i + 1 < values.length; i += 2) {
+            if (!key.equals(values[i])) continue;
+            if (value.equals(values[i + 1])) return 0;
+            values[i + 1] = value;
+            return 1;
+        }
+        return 0;
     }
 
     private static byte[] readStream(InputStream in) throws Exception {
@@ -272,22 +390,19 @@ public final class MasterColor {
      * settings alone (a film's lattice) does it now, in the background, instead of on the first frame.
      */
     private static void warmCurrentLook() {
-        Thread thread = new Thread(() -> {
+        WARMER.execute(() -> {
             try {
                 syncSetting(); // reads the settings and warms the look they name
             } catch (Throwable error) {
                 Log.e(TAG, "warm", error);
             }
-        }, "MasterColorWarmStart");
-        thread.setDaemon(true);
-        thread.setPriority(Thread.MIN_PRIORITY);
-        thread.start();
+        });
     }
 
     /** Lets the native style prepare for `id` with these settings in the background (a new selection while the camera runs, too). */
     private static void warm(String id, Map<String, Float> params, boolean background) {
         if ("oppo".equals(id)) return;
-        Thread thread = new Thread(() -> {
+        WARMER.execute(() -> {
             try {
                 float[] identity = {1, 0, 0, 0, 1, 0, 0, 0, 1};
                 nativeWarm(keyBytes(5000, identity, NO_GAIN, id, 100, 100, params, "main23"), background);
@@ -302,10 +417,7 @@ public final class MasterColor {
             } catch (Throwable error) {
                 Log.e(TAG, "warm", error);
             }
-        }, "MasterColorWarm");
-        thread.setDaemon(true);
-        thread.setPriority(Thread.MIN_PRIORITY);
-        thread.start();
+        });
     }
 
     private static native void nativeWarm(byte[] key, boolean background);
@@ -437,14 +549,14 @@ public final class MasterColor {
         XposedBridge.hookMethod(symbols.method("Lut3d.load"), new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                 syncSetting();
-                manager = param.thisObject;
+                manager = new WeakReference<>(param.thisObject);
                 boolean master = MASTER_MODE.equals(param.args[2]);
                 boolean wasMaster = MASTER_MODE.equals(symbols.get("Lut3d.mode", param.thisObject));
                 inMaster = master;
                 MasterPhysicalVignette.setMasterMode(master);
                 SoftLight.syncHncsGrain(master);
                 syncAwbSampler();
-                if (master) lastLoadArgs = param.args.clone();
+                if (master) lastLoadArgs = new WeakReference<>(param.args.clone());
                 String dir = master && enabled ? previewDir : null;
                 // Entering / leaving master or a new look table invalidates the cached LUT (index -1).
                 if (master != wasMaster || (master && !String.valueOf(dir).equals(String.valueOf(loadedDir)))) {
@@ -536,8 +648,8 @@ public final class MasterColor {
 
     /** Re-runs the manager's load for the master mode so a new table reaches the preview. */
     private static void reload(String dir) throws Throwable {
-        final Object lut = manager;
-        final Object[] args = lastLoadArgs;
+        final Object lut = manager.get();
+        final Object[] args = lastLoadArgs.get();
         if (lut == null || args == null || !inMaster) return;
         String wanted = enabled ? dir : null;
         if (String.valueOf(wanted).equals(String.valueOf(loadedDir))) return;
@@ -586,16 +698,7 @@ public final class MasterColor {
         final long afterChange = (now - changed) / 1000000, afterReload = (now - reloaded) / 1000000;
         Log.i(TAG, "preview applied " + afterChange + " ms after the setting changed (" + afterReload + " ms after the reload) "
             + (dir == null ? "stock" : new File(dir).getName()));
-        synchronized (MasterColor.class) {
-            if (appliedWriter == null) {
-                appliedWriter = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
-                    Thread thread = new Thread(r, "MasterColorApplied");
-                    thread.setDaemon(true);
-                    return thread;
-                });
-            }
-        }
-        appliedWriter.execute(() -> {
+        APPLIED_WRITER.execute(() -> {
             try {
                 File tmp = new File(ROOT, "applied.tmp");
                 try (FileOutputStream out = new FileOutputStream(tmp)) {
@@ -877,8 +980,8 @@ public final class MasterColor {
 
     private static final float[] NO_GAIN = {0f, 0f, 0f};
 
-    /** MCOLKEYA: the common key (with the frame's AWB gains), the look, the blend weights, the scene front stage lens, then the
-     *  style settings by name. The sensor-RGB styles (the Leica cameras) need the gains; the others bake without them. */
+    /** MCOLKEYA: the common key (with the frame's AWB gains), the preview path, the look, the blend weights, the scene front stage
+     *  lens, then the style settings by name. The sensor-RGB styles (the Leica cameras) need the gains; the others bake without them. */
     private static byte[] keyBytes(int cct, float[] ccm, float[] gain, String look, int tonePercent, int colourPercent,
                                    Map<String, Float> params, String lens) {
         float tone = tonePercent / 100f, colour = colourPercent / 100f;
@@ -891,7 +994,9 @@ public final class MasterColor {
         buffer.putInt(2).putInt(cct);
         for (float v : ccm) buffer.putFloat(v);
         for (float v : gain) buffer.putFloat(v);
-        buffer.putInt(0).putInt(0);
+        // These bytes are also written by the capture side for main/thumbnail keys. Java only writes preview keys, so tag
+        // them explicitly: native code caches this frame's physical CCM for identity-CCM captures at other zoom stops.
+        buffer.putInt(2).putInt(0);
         buffer.putInt(name.length).put(name);
         buffer.putFloat(tone).putFloat(colour);
         buffer.putInt(camera.length).put(camera);

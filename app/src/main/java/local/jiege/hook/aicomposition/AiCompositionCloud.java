@@ -15,11 +15,15 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
+import local.jiege.hook.common.ImageBudget;
 import local.jiege.hook.common.Log;
 import local.jiege.hook.common.Symbols;
 import org.json.JSONArray;
@@ -44,6 +48,18 @@ final class AiCompositionCloud {
     private static final double CANVAS_H = 1024.0;
     /** Requests per round: the engine's two boxes. */
     private static final int REQUESTS = 2;
+    /**
+     * The two cloud calls reuse one pair of workers. A bounded queue drops a newer frame while the
+     * previous pair is still occupied; creating fresh threads for every viewfinder request let a
+     * slow network call accumulate both threads and full-resolution frame copies.
+     */
+    private static final ThreadPoolExecutor CLOUD_WORKERS = new ThreadPoolExecutor(
+        REQUESTS, REQUESTS, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(REQUESTS),
+        runnable -> {
+            Thread thread = new Thread(runnable, "AiCompositionCloud");
+            thread.setDaemon(true);
+            return thread;
+        }, new ThreadPoolExecutor.AbortPolicy());
     /** The engine's dualBoxIouFilter threshold. */
     private static final double OVERLAP = 0.75;
     /** The camera drops crops below this zoom. */
@@ -84,22 +100,42 @@ final class AiCompositionCloud {
         Bitmap[] frames = new Bitmap[REQUESTS];
         String[] answers = new String[REQUESTS];
         CountDownLatch done = new CountDownLatch(REQUESTS);
+        frames[0] = bitmap;
+        if (REQUESTS > 1) {
+            try {
+                frames[1] = bitmap.copy(Bitmap.Config.ARGB_8888, false);
+            } catch (OutOfMemoryError memoryError) {
+                Log.e(TAG, "composition frame copy ran out of memory", memoryError);
+            }
+        }
         for (int i = 0; i < REQUESTS; i++) {
-            frames[i] = i == 0 ? bitmap : bitmap.copy(Bitmap.Config.ARGB_8888, false);
+            if (frames[i] == null) {
+                done.countDown();
+                continue;
+            }
             int index = i;
-            Thread worker = new Thread(() -> {
-                try {
-                    long start = System.currentTimeMillis();
-                    answers[index] = frames[index] == null ? null : invoke(index, request(1.0f), frames[index]);
-                    Log.i(TAG, "cloud request " + index + " took " + (System.currentTimeMillis() - start) + " ms");
-                } catch (Throwable error) {
-                    Log.e(TAG, "cloud call failed", error);
-                } finally {
-                    done.countDown();
-                }
-            }, "AiCompositionCloud" + i);
-            worker.setDaemon(true);
-            worker.start();
+            try {
+                CLOUD_WORKERS.execute(() -> {
+                    try {
+                        long start = System.currentTimeMillis();
+                        answers[index] = frames[index] == null
+                            ? null : invoke(index, request(1.0f), frames[index]);
+                        Log.i(TAG, "cloud request " + index + " took "
+                            + (System.currentTimeMillis() - start) + " ms");
+                    } catch (Throwable error) {
+                        Log.e(TAG, "cloud call failed", error);
+                    } finally {
+                        recycle(frames[index]);
+                        frames[index] = null;
+                        done.countDown();
+                    }
+                });
+            } catch (RejectedExecutionException busy) {
+                recycle(frames[index]);
+                frames[index] = null;
+                answers[index] = null;
+                done.countDown();
+            }
         }
         boolean finished = false;
         try {
@@ -107,9 +143,9 @@ final class AiCompositionCloud {
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
         }
-        if (finished) {
-            for (Bitmap frame : frames) if (frame != null) frame.recycle();
-        }
+        // A timed-out call owns and recycles its frame when the plugin eventually returns. Reading
+        // its answer after this point would race that worker, so report no suggestion for the frame.
+        if (!finished) return null;
         List<Box> boxes = new ArrayList<>();
         for (int i = 0; i < REQUESTS; i++) {
             if (answers[i] == null) continue;
@@ -118,6 +154,10 @@ final class AiCompositionCloud {
             if (box != null) boxes.add(box);
         }
         return toCameraJson(merge(boxes), buffer.getWidth(), buffer.getHeight());
+    }
+
+    private static void recycle(Bitmap bitmap) {
+        if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
     }
 
     /** The engine's dualBoxIouFilter: two boxes overlapping by IoU >= 0.75 collapse to the one with the larger zoom. */
@@ -255,17 +295,33 @@ final class AiCompositionCloud {
 
     /** The composition buffer is not a GPU-samplable texture, so the camera's own copy routine reads it. */
     private static Bitmap toBitmap(HardwareBuffer buffer) {
+        if (!ImageBudget.permits(buffer.getWidth(), buffer.getHeight(), REQUESTS)) {
+            if (copyFailLogged.compareAndSet(false, true)) {
+                Log.i(TAG, "composition frame " + buffer.getWidth() + "x" + buffer.getHeight()
+                    + " is too large for a cloud request");
+            }
+            return null;
+        }
+        Bitmap target = null;
         try {
             Method copy = Symbols.get().method("HardwareBufferUtils.copyToBitmap");
-            Bitmap target = Bitmap.createBitmap(buffer.getWidth(), buffer.getHeight(), Bitmap.Config.ARGB_8888);
+            target = Bitmap.createBitmap(buffer.getWidth(), buffer.getHeight(), Bitmap.Config.ARGB_8888);
             copy.invoke(null, buffer, target);
             return target;
         } catch (Throwable error) {
+            if (target != null) target.recycle();
             if (copyFailLogged.compareAndSet(false, true)) Log.e(TAG, "buffer copy failed", error);
         }
         try {
             Bitmap hardware = Bitmap.wrapHardwareBuffer(buffer, null);
-            return hardware == null ? null : hardware.copy(Bitmap.Config.ARGB_8888, false);
+            if (hardware == null) return null;
+            try {
+                return hardware.copy(Bitmap.Config.ARGB_8888, false);
+            } finally {
+                // wrapHardwareBuffer() creates a temporary Bitmap object even when the software
+                // copy succeeds; keep only the copy handed to the two cloud workers.
+                hardware.recycle();
+            }
         } catch (Throwable ignored) {
             return null;
         }

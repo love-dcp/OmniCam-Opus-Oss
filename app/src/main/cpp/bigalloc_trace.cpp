@@ -119,8 +119,8 @@ void logFree(void *p) {
     if (size) note("F %p %zu", p, size);
 }
 
-// Calls that arrive between the patch and the moment the original's address is stored (the hook library
-// allocates there too) are served from a static arena that is never reused; its blocks carry their size.
+// Calls that arrive between a patch and the moment the original's address is stored are served from a static
+// arena. The patcher stores the original before publishing the replacement; this fallback is a final guard.
 alignas(64) uint8_t arena[256 << 10];
 std::atomic<size_t> arenaUsed{0};
 
@@ -159,6 +159,7 @@ void *hookedMalloc(size_t size) {
 }
 
 void *hookedCalloc(size_t count, size_t size) {
+    if (count && size > SIZE_MAX / count) return nullptr;
     if (!originalCalloc) return arenaAlloc(count * size);
     void *p = originalCalloc(count, size);
     if (p && size && count <= SIZE_MAX / size && count * size >= kMinBytes) logAlloc(p, count * size);
@@ -237,13 +238,29 @@ void installBigAllocTrace(HookFunction hook) {
             return;
         }
     }
-    // free first: a block allocated through the hooks is never freed past an unhooked free.
-    if (!hookSymbol(hook, libc, "free", reinterpret_cast<void *>(hookedFree), reinterpret_cast<void **>(&originalFree))) return;
-    hookSymbol(hook, libc, "malloc", reinterpret_cast<void *>(hookedMalloc), reinterpret_cast<void **>(&originalMalloc));
-    hookSymbol(hook, libc, "calloc", reinterpret_cast<void *>(hookedCalloc), reinterpret_cast<void **>(&originalCalloc));
-    hookSymbol(hook, libc, "realloc", reinterpret_cast<void *>(hookedRealloc), reinterpret_cast<void **>(&originalRealloc));
-    hookSymbol(hook, libc, "memalign", reinterpret_cast<void *>(hookedMemalign), reinterpret_cast<void **>(&originalMemalign));
-    hookSymbol(hook, libc, "aligned_alloc", reinterpret_cast<void *>(hookedAlignedAlloc), reinterpret_cast<void **>(&originalAlignedAlloc));
-    hookSymbol(hook, libc, "posix_memalign", reinterpret_cast<void *>(hookedPosixMemalign), reinterpret_cast<void **>(&originalPosixMemalign));
+    // free is installed last. If an earlier patch fails, the stock allocator/free pair stays intact and tracing
+    // stops instead of leaving a hooked allocator paired with an unhooked free. Every successful patch must also
+    // have produced its original pointer before the next one starts.
+    struct Patch {
+        const char *symbol;
+        void *replacement;
+        void **original;
+    };
+    const Patch patches[] = {
+        {"malloc", reinterpret_cast<void *>(hookedMalloc), reinterpret_cast<void **>(&originalMalloc)},
+        {"calloc", reinterpret_cast<void *>(hookedCalloc), reinterpret_cast<void **>(&originalCalloc)},
+        {"realloc", reinterpret_cast<void *>(hookedRealloc), reinterpret_cast<void **>(&originalRealloc)},
+        {"memalign", reinterpret_cast<void *>(hookedMemalign), reinterpret_cast<void **>(&originalMemalign)},
+        {"aligned_alloc", reinterpret_cast<void *>(hookedAlignedAlloc), reinterpret_cast<void **>(&originalAlignedAlloc)},
+        {"posix_memalign", reinterpret_cast<void *>(hookedPosixMemalign), reinterpret_cast<void **>(&originalPosixMemalign)},
+        {"free", reinterpret_cast<void *>(hookedFree), reinterpret_cast<void **>(&originalFree)},
+    };
+    for (const Patch &patch : patches) {
+        if (!hookSymbol(hook, libc, patch.symbol, patch.replacement, patch.original) || !*patch.original) {
+            if (outFd >= 0) close(outFd);
+            outFd = -1;
+            return;
+        }
+    }
     note("tracing blocks of %zu bytes and more", kMinBytes);
 }

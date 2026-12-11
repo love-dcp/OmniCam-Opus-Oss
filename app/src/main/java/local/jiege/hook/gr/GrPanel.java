@@ -298,6 +298,7 @@ public final class GrPanel {
     public static void release() {
         dial = null;
         paramStrip = null;
+        specs.clear();
         styles = null;
         styleIndex = -1;
     }

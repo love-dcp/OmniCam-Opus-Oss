@@ -116,6 +116,7 @@ public final class PhotoIzoom {
     /** One line per distinct outcome, so the session channel can be told apart from a miss. */
     private static final Set<String> traced =
         Collections.synchronizedSet(new HashSet<String>());
+    private static final int TRACE_LOG_LIMIT = 48;
     /** Every session the camera creates, up to a dozen, with the mode it was created in. */
     private static volatile int sessionCalls;
     private static volatile int modeSkipped;
@@ -205,7 +206,7 @@ public final class PhotoIzoom {
                     }
                     if (result != null) return;
                     if (ptr < 0) return;
-                    if (traced.add("metaGuard")) {
+                    if (trace("metaGuard")) {
                         Log.i(TAG, "picture metadata without a CaptureResult, answered null at "
                             + param.args[0]);
                     }
@@ -228,7 +229,7 @@ public final class PhotoIzoom {
                 if (!java.lang.reflect.Modifier.isStatic(method.getModifiers())) continue;
                 XposedBridge.hookMethod(method, new XC_MethodHook() {
                     @Override protected void beforeHookedMethod(MethodHookParam param) {
-                        if (traced.add("metaValueGuard")) {
+                        if (trace("metaValueGuard")) {
                             Log.i(TAG, "picture metadata read answered null (" + param.method
                                 + ", args " + (param.args == null ? 0 : param.args.length) + ")");
                         }
@@ -262,7 +263,7 @@ public final class PhotoIzoom {
                     }
                     if (name != null) {
                         String value = String.valueOf(name);
-                        if (!value.equals(lastMode) && traced.add("modeSeen:" + value)) {
+                        if (!value.equals(lastMode) && trace("modeSeen:" + value)) {
                             Log.i(TAG, "mode " + value);
                         }
                         lastMode = value;
@@ -364,16 +365,16 @@ public final class PhotoIzoom {
     private static void onSessionParameters(XC_MethodHook.MethodHookParam param, int slot)
             throws Throwable {
         if (sessionKeys.isEmpty()) {
-            if (traced.add("noKeys")) Log.i(TAG, "session skipped: no keys resolved");
+            if (trace("noKeys")) Log.i(TAG, "session skipped: no keys resolved");
             return;
         }
         String which = layer();
         if (!"both".equals(which) && !"session".equals(which)) {
-            if (traced.add("layer:" + which)) Log.i(TAG, "session skipped: layer " + which);
+            if (trace("layer:" + which)) Log.i(TAG, "session skipped: layer " + which);
             return;
         }
         if (!photoMode()) {
-            if (traced.add("mode:" + lastMode)) Log.i(TAG, "session skipped: mode " + lastMode);
+            if (trace("mode:" + lastMode)) Log.i(TAG, "session skipped: mode " + lastMode);
             return;
         }
         CameraDevice device = (CameraDevice) param.thisObject;
@@ -688,11 +689,22 @@ public final class PhotoIzoom {
     }
 
     private static void noteShape(CaptureRequest.Builder builder, Boolean still) {
-        if (shapes.size() >= SHAPE_LOG_LIMIT) return;
-        String shape = "intent=" + builder.get(CaptureRequest.CONTROL_CAPTURE_INTENT)
-            + " jpeg=" + (builder.get(CaptureRequest.JPEG_ORIENTATION) != null)
-            + " still=" + still;
-        if (shapes.add(shape)) Log.i(TAG, "request " + shape);
+        synchronized (shapes) {
+            if (shapes.size() >= SHAPE_LOG_LIMIT) return;
+            String shape = "intent=" + builder.get(CaptureRequest.CONTROL_CAPTURE_INTENT)
+                + " jpeg=" + (builder.get(CaptureRequest.JPEG_ORIENTATION) != null)
+                + " still=" + still;
+            if (shapes.add(shape)) Log.i(TAG, "request " + shape);
+        }
+    }
+
+    /** Diagnostic strings are bounded for the whole camera-process lifetime. */
+    private static boolean trace(String key) {
+        synchronized (traced) {
+            if (traced.contains(key)) return false;
+            if (traced.size() >= TRACE_LOG_LIMIT) return false;
+            return traced.add(key);
+        }
     }
 
     private static String mode() {
@@ -733,7 +745,7 @@ public final class PhotoIzoom {
             // camera ended up crashing on every shutter. UNSAFE_PROP is the way back in.
             if (DeviceProfile.isPkj110() && !"request".equals(value)
                     && !"1".equals(prop(UNSAFE_PROP).trim())) {
-                if (traced.add("layerClamped")) {
+                if (trace("layerClamped")) {
                     Log.i(TAG, "session channel " + value + " refused on PKJ110, using request");
                 }
                 value = "request";

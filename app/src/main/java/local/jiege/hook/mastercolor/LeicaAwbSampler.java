@@ -1,6 +1,8 @@
 package local.jiege.hook.mastercolor;
 
 import android.opengl.GLES20;
+import android.opengl.EGL14;
+import android.opengl.EGLContext;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import local.jiege.hook.common.Log;
@@ -90,8 +92,8 @@ final class LeicaAwbSampler {
      * never reached the draw.
      */
     private static volatile int[] pendingProgram;
-    /** uLeicaSample's location per program: a driver name lookup per bind was one per draw. */
-    private static final java.util.Map<Integer, Integer> uniformLocations =
+    /** uLeicaSample's location per context and program: a driver name lookup per bind was one per draw. */
+    private static final java.util.Map<ProgramKey, Integer> uniformLocations =
         new java.util.concurrent.ConcurrentHashMap<>();
     private static final ThreadLocal<Boolean> inPass = new ThreadLocal<>();
     private static long lastSampleMs;
@@ -134,10 +136,14 @@ final class LeicaAwbSampler {
             pendingProgram = null;
             return;
         }
-        int loc = uniformLocations.getOrDefault(program, Integer.MIN_VALUE);
+        EGLContext context = EGL14.eglGetCurrentContext();
+        long contextHandle = context == null || context == EGL14.EGL_NO_CONTEXT ? 0L : context.getNativeHandle();
+        ProgramKey key = new ProgramKey(contextHandle, program);
+        int loc = uniformLocations.getOrDefault(key, Integer.MIN_VALUE);
         if (loc == Integer.MIN_VALUE) {
             loc = GLES20.glGetUniformLocation(program, "uLeicaSample");
-            uniformLocations.put(program, loc);
+            if (uniformLocations.size() > 256) uniformLocations.clear();
+            uniformLocations.put(key, loc);
         }
         if (loc < 0) {
             if (!loggedNoUniform) { loggedNoUniform = true; Log.i(TAG, "program " + program + " has no uLeicaSample"); }
@@ -146,6 +152,26 @@ final class LeicaAwbSampler {
         }
         if (!loggedPending) { loggedPending = true; Log.i(TAG, "program " + program + " armed, uLeicaSample at " + loc); }
         pendingProgram = new int[] {program, loc};
+    }
+
+    private static final class ProgramKey {
+        final long context;
+        final int program;
+
+        ProgramKey(long context, int program) {
+            this.context = context;
+            this.program = program;
+        }
+
+        @Override public boolean equals(Object other) {
+            if (!(other instanceof ProgramKey)) return false;
+            ProgramKey key = (ProgramKey) other;
+            return context == key.context && program == key.program;
+        }
+
+        @Override public int hashCode() {
+            return 31 * Long.hashCode(context) + program;
+        }
     }
 
     /** Hooks the GLES20 draws: after the BasicTone draw, collects the previous sample and issues the next one. */

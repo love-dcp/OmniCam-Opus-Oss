@@ -816,8 +816,13 @@ public final class PhocusWatermark {
             }
 
             @Override
+            public long liveGlVersion() {
+                return state.liveGlVersion();
+            }
+
+            @Override
             public CustomWatermarkSupport.LiveGlLayers renderLiveGlLayers() {
-                PhocusEngine.RenderLayers layers = state.getOrRenderLiveGl();
+                PhocusEngine.RenderLayers layers = state.renderLiveGl();
                 return new CustomWatermarkSupport.LiveGlLayers(
                         layerSlot(spec), layers.excludedBitmap, layers.overlayMainBitmap);
             }
@@ -1018,7 +1023,7 @@ public final class PhocusWatermark {
         private PhocusEngine.Metrics effectiveMetrics;
         final boolean isPreview;
         private PhocusEngine.RenderLayers cachedLayers;
-        private PhocusEngine.RenderLayers liveGlLayers;
+        private long liveGlVersion;
 
         HoldState(
                 PhocusStyles.StyleSpec spec,
@@ -1069,8 +1074,13 @@ public final class PhocusWatermark {
                         base.isLandscape,
                         g.hasBorder);
                 recycleCached();
+                liveGlVersion++;
             }
             return effectiveMetrics;
+        }
+
+        synchronized long liveGlVersion() {
+            return liveGlVersion;
         }
 
         synchronized PhocusEngine.RenderLayers getOrRender() {
@@ -1087,18 +1097,15 @@ public final class PhocusWatermark {
             return cachedLayers;
         }
 
-        synchronized PhocusEngine.RenderLayers getOrRenderLiveGl() {
-            if (liveGlLayers == null) {
-                PhocusEngine.Metrics m = effectiveMetrics;
-                liveGlLayers = PhocusEngine.render(
-                        spec,
-                        m,
-                        meta,
-                        assetDir,
-                        isPreview,
-                        deriveSeed(m.imgW, m.imgH, meta));
-            }
-            return liveGlLayers;
+        synchronized PhocusEngine.RenderLayers renderLiveGl() {
+            PhocusEngine.Metrics m = effectiveMetrics;
+            return PhocusEngine.render(
+                    spec,
+                    m,
+                    meta,
+                    assetDir,
+                    isPreview,
+                    deriveSeed(m.imgW, m.imgH, meta));
         }
 
         synchronized PhocusEngine.RenderLayers getOrRenderForPhoto(int photoW, int photoH) {

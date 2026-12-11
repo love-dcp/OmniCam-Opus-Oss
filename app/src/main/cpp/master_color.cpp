@@ -31,7 +31,9 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -302,17 +304,20 @@ void readTagNames(const void *mapObject, std::unordered_map<std::string, uint32_
 struct FrameMeta {
     FindEntry find = nullptr;
     const void *metadata = nullptr;
-    const std::unordered_map<std::string, uint32_t> *names = nullptr;
+    std::shared_ptr<const std::unordered_map<std::string, uint32_t>> names;
 
     const RoEntry *get(const char *name, RoEntry &e) const {
+        if (!names) return nullptr;
         auto it = names->find(name);
         if (it == names->end() || find(metadata, it->second, &e) != 0 || e.count == 0 || !e.data) return nullptr;
         return &e;
     }
 };
 
+constexpr size_t kMaxNamesCaches = 8;
 std::mutex namesMutex;
-std::unordered_map<const void *, std::unordered_map<std::string, uint32_t>> namesCache;
+std::unordered_map<const void *, std::shared_ptr<const std::unordered_map<std::string, uint32_t>>> namesCache;
+std::deque<const void *> namesCacheOrder;
 
 bool frameMeta(void *frame, FrameMeta &m) {
     if (!gAlgoInterfaceHandle) return false;
@@ -322,10 +327,26 @@ bool frameMeta(void *frame, FrameMeta &m) {
     const void *names = *reinterpret_cast<void **>(static_cast<char *>(frame) + 0x1180);
     if (!m.find || !m.metadata || !names) return false;
     std::lock_guard<std::mutex> lock(namesMutex);
-    auto &map = namesCache[names];
-    if (map.empty()) readTagNames(names, map);
-    m.names = &map;
-    return !map.empty();
+    auto found = namesCache.find(names);
+    if (found == namesCache.end()) {
+        auto parsed = std::make_shared<std::unordered_map<std::string, uint32_t>>();
+        readTagNames(names, *parsed);
+        if (parsed->empty()) return false;
+        if (namesCache.size() >= kMaxNamesCaches) {
+            namesCache.erase(namesCacheOrder.front());
+            namesCacheOrder.pop_front();
+        }
+        namesCache.emplace(names, parsed);
+        namesCacheOrder.push_back(names);
+        found = namesCache.find(names);
+    } else {
+        namesCacheOrder.erase(
+            std::remove(namesCacheOrder.begin(), namesCacheOrder.end(), names),
+            namesCacheOrder.end());
+        namesCacheOrder.push_back(names);
+    }
+    m.names = found->second;
+    return static_cast<bool>(m.names);
 }
 
 // The scene front stage profile of a physical camera. Camera2 characteristics are read once per physical ID,
@@ -475,6 +496,7 @@ bool masterColorCaptureInfo(void *frame, int cctFromParams, MasterColorCapture &
     out.cct = cct;
     out.luxIndex = int(lux);  // fcvtzs, as hybridRawGetMetadataV3
     out.luxBlend = out.luxIndex > 280;
+    out.focalMm = softLightFocalMm();
     // The camera AEC's own APEX BV of the frame: the scene brightness the Leica firmware AWB takes (leica_capture.h).
     if (m.get(kAecFrameInfoTag, e)) out.bv = aecFrameBv(static_cast<const uint8_t *>(e.data), e.count);
     return true;
@@ -489,6 +511,21 @@ struct SceneOfFrame {
     std::string lens;
     std::chrono::steady_clock::time_point at;
 };
+// The preview key carries the colour matrix of the physical camera currently feeding the viewfinder. During a
+// telephoto / fusion hand-over the first capture metadata can briefly report an identity matrix even though the
+// preview and the soon-following ProProc pass use the lens's real matrix. Baking that early frame with identity turns
+// the desk and paper silver. Keep the nearest preview matrix / point for this lens, focal stop and scene light, and use
+// it only when the capture metadata is an identity transition.
+struct PreviewFrame {
+    std::array<float, 9> ccm;
+    std::array<float, 3> gain;
+    int cct;
+    std::string lens;
+    float focalMm;
+    bool hasPoint;
+    int x, y;
+    std::chrono::steady_clock::time_point at;
+};
 // How old the newest entry may be for the film path to use it when no CCM matches. A frame's thumbnail is baked
 // ahead of its ProProc pass (measured about a minute on this build), and the entry only needs the frame's colour
 // temperature and lens, which hold for a scene.
@@ -496,6 +533,117 @@ constexpr int kSceneFallbackMs = 120000;
 std::mutex sceneMutex;
 std::vector<SceneOfFrame> sceneOfFrames;
 constexpr size_t kSceneOfFrames = 12;
+std::mutex previewFrameMutex;
+std::vector<PreviewFrame> previewFrames;
+constexpr size_t kPreviewFrames = 24;
+// A still scene stops issuing new preview keys, but its physical lens and CCM remain valid. The lens, focal and CCT checks
+// below reject a scene / camera switch; age only keeps a stale session from being reused indefinitely.
+constexpr int kPreviewMaxAgeMs = 120000;
+constexpr int kPreviewMaxCctDelta = 1200;
+constexpr int kPreviewPointMaxCctDelta = 500;
+constexpr float kPreviewMaxFocalDeltaMm = 3.0f;
+
+bool nearIdentityCcm(const std::array<float, 9> &ccm) {
+    for (int i = 0; i < 9; i++) {
+        const float expected = (i % 4 == 0) ? 1.0f : 0.0f;
+        if (!std::isfinite(ccm[i]) || std::fabs(ccm[i] - expected) > 2e-3f) return false;
+    }
+    return true;
+}
+
+void rememberPreviewFrame(const mastercolor::Key &key) {
+    for (float value : key.ccm)
+        if (!std::isfinite(value)) return;
+    bool hasPoint = false;
+    int x = 0, y = 0;
+    const auto px = key.params.find("awb_x"), py = key.params.find("awb_y");
+    if (px != key.params.end() && py != key.params.end() && std::isfinite(px->second) && std::isfinite(py->second)) {
+        x = int(std::lround(px->second));
+        y = int(std::lround(py->second));
+        hasPoint = x >= 0 && y >= 0 && x < 4096 && y < 4096;
+    }
+    // An identity preview matrix is not usable, but its solved point may still be the only white for this zoom stop.
+    if (nearIdentityCcm(key.ccm) && !hasPoint) return;
+    const float focalMm = softLightFocalMm();
+    std::lock_guard<std::mutex> lock(previewFrameMutex);
+    if (previewFrames.size() >= kPreviewFrames) previewFrames.erase(previewFrames.begin());
+    previewFrames.push_back(
+        {key.ccm, key.cameraGain, key.cct, key.lens, focalMm, hasPoint, x, y, std::chrono::steady_clock::now()});
+}
+
+struct PreviewMatch {
+    std::array<float, 9> ccm{};
+    int cct = 0, x = 0, y = 0;
+    float focalMm = 0;
+    bool hasCcm = false, hasPoint = false;
+};
+
+// Select the preview frame of the same physical lens, around the same focal stop and scene light. This deliberately does
+// not use a short age window: in a still scene the camera may not publish a new key while the user waits before the shutter.
+bool previewFrameFor(const mastercolor::Key &capture, float focalMm, PreviewMatch &match) {
+    std::lock_guard<std::mutex> lock(previewFrameMutex);
+    const auto now = std::chrono::steady_clock::now();
+    double bestScore = 1e9, bestFallbackScore = 1e9;
+    PreviewMatch best, fallback;
+    for (size_t i = previewFrames.size(); i-- > 0;) {
+        const PreviewFrame &frame = previewFrames[i];
+        if (frame.lens != capture.lens || std::abs(frame.cct - capture.cct) > kPreviewMaxCctDelta ||
+            now - frame.at > std::chrono::milliseconds(kPreviewMaxAgeMs))
+            continue;
+        const bool hasCcm = !nearIdentityCcm(frame.ccm);
+        // A valid CCM wins over an identity transition frame at an almost identical focal stop. The focal distance is
+        // the primary term, so a non-identity frame from another zoom stop cannot displace the actual one.
+        const double score = std::fabs(frame.focalMm - focalMm) * 20.0 + std::abs(frame.cct - capture.cct) / 100.0 +
+                             (hasCcm ? 0.0 : 4.0);
+        const bool focalMatch = focalMm > 0 && frame.focalMm > 0 &&
+                                std::fabs(frame.focalMm - focalMm) <= kPreviewMaxFocalDeltaMm;
+        if (focalMatch && score < bestScore) {
+            bestScore = score;
+            best.ccm = frame.ccm;
+            best.cct = frame.cct;
+            best.focalMm = frame.focalMm;
+            best.hasCcm = hasCcm;
+            best.hasPoint = frame.hasPoint && std::abs(frame.cct - capture.cct) <= kPreviewPointMaxCctDelta;
+            best.x = frame.x;
+            best.y = frame.y;
+        }
+        // The camera can stop publishing preview keys while the zoom is held still. The scene then reaches the shutter
+        // before a preview frame exists at that exact 0.1x stop. A CCM belongs to the physical sensor, not the crop, so
+        // the nearest valid matrix from the same lens is still safe as an identity-transition fallback. Do not reuse its
+        // AWB point: that point is zoom dependent.
+        if (hasCcm) {
+            const double fallbackScore =
+                std::fabs(frame.focalMm - focalMm) * 0.2 + std::abs(frame.cct - capture.cct) / 100.0;
+            if (fallbackScore < bestFallbackScore) {
+                bestFallbackScore = fallbackScore;
+                fallback.ccm = frame.ccm;
+                fallback.cct = frame.cct;
+                fallback.focalMm = frame.focalMm;
+                fallback.hasCcm = true;
+                fallback.hasPoint = false;
+            }
+        }
+    }
+    if (bestScore < 1e9) {
+        match = best;
+        return true;
+    }
+    if (bestFallbackScore < 1e9) {
+        match = fallback;
+        __android_log_print(ANDROID_LOG_INFO, kTag,
+                            "Leica preview CCM fallback: lens=%s capture %dK %.2fmm <- preview %dK %.2fmm ccm %.4f %.4f %.4f",
+                            capture.lens.c_str(), capture.cct, focalMm, fallback.cct, fallback.focalMm, fallback.ccm[0],
+                            fallback.ccm[1], fallback.ccm[2]);
+        return true;
+    }
+    return false;
+}
+
+bool previewDirectory(const std::string &dir) {
+    const size_t slash = dir.find_last_of('/');
+    const size_t at = slash == std::string::npos ? 0 : slash + 1;
+    return at < dir.size() && dir[at] == 'p';
+}
 }  // namespace
 
 bool masterColorSceneOfFrame(const float ccm[9], int &cct, std::string &lens) {
@@ -593,26 +741,41 @@ std::string masterColorCaptureDir(const MasterColorCapture &capture, int width, 
     if (inMaster) return {};
     inMaster = true;
     mastercolor::Key key;
-    key.path = (long(width) * height < 4000000) ? mastercolor::Path::Thumbnail : mastercolor::Path::Main;
     key.cct = capture.cct;
     key.ccm = capture.ccm;
     key.cameraGain = capture.cameraGain;
     key.lens = capture.lens;
     key.params = capture.params;
-    key.luxBlend = key.path == mastercolor::Path::Main && capture.luxBlend;
     key.look = capture.look;
     key.toneWeight = capture.toneWeight;
     key.colourWeight = capture.colourWeight;
+    const bool firmwareAwb = leicaAwbModel(key.look, key.params) != 0;
+    PreviewMatch preview;
+    const bool havePreview = previewFrameFor(key, capture.focalMm, preview);
+    if (firmwareAwb && nearIdentityCcm(key.ccm) && havePreview && preview.hasCcm) {
+        key.ccm = preview.ccm;
+        __android_log_print(ANDROID_LOG_INFO, kTag,
+                            "Leica transition: identity capture CCM replaced by preview CCM %.4f %.4f %.4f lens=%s cct=%d preview=%d focal=%.2f/%.2f",
+                            key.ccm[0], key.ccm[1], key.ccm[2], key.lens.c_str(), key.cct, preview.cct, capture.focalMm,
+                            preview.focalMm);
+    }
+    // BasicTone's intermediate image is not the final photo size. At 2X / 3X the fused path reports a smaller image
+    // (or processes only one plane) even though the result is a full-resolution Leica still. Classifying by area put
+    // those frames on the thumbnail branch, which has no per-frame firmware point and falls back to stock LMT. Leica
+    // firmware-AWB captures always use the main render; non-Leica paths keep the previous thumbnail distinction.
+    key.path = firmwareAwb || long(width) * height >= 4000000 ? mastercolor::Path::Main
+                                                             : mastercolor::Path::Thumbnail;
+    key.luxBlend = key.path == mastercolor::Path::Main && capture.luxBlend;
     // The frame's CCM and AWB gains on the sensor RGB (the Leica styles render the sensor's own RGB) and the Leica
     // auto white balance's plane point. The main image takes them from its ProProc pass (leica_capture.cpp), which
     // made its LMT input from the very source the AWB sampled; the thumbnail is baked before the frame's ProProc
     // runs, so it takes the frame metadata's and the point the preview showed at the shutter.
-    const bool firmwareAwb = leicaAwbModel(key.look, key.params) != 0;
     bool hasPoint = false;
     int awbX = 0, awbY = 0;
     if (key.path == mastercolor::Path::Main) {
         LeicaFrame frame;
-        if (leicaCaptureFrame(key, capture.bv, frame)) {
+        const bool hasPreviewPoint = havePreview && preview.hasPoint;
+        if (leicaCaptureFrame(key, capture.bv, width, height, capture.luxIndex, hasPreviewPoint, preview.x, preview.y, frame)) {
             {
                 static std::chrono::steady_clock::time_point lastLog{};
                 const auto nowTp = std::chrono::steady_clock::now();
@@ -634,13 +797,23 @@ std::string masterColorCaptureDir(const MasterColorCapture &capture, int width, 
     } else {
         hasPoint = previewAwbPoint(awbX, awbY);
     }
-    // The firmware AWB has no point for this frame: no table, rather than one under another white.
-    if (firmwareAwb && !hasPoint) {
-        __android_log_print(ANDROID_LOG_ERROR, kTag, "capture: %s has no firmware AWB point, stock LMT", key.look.c_str());
-        inMaster = false;
-        return {};
-    }
     if (firmwareAwb) {
+        __android_log_print(ANDROID_LOG_INFO, kTag,
+                            "capture Leica frame %dx%d focal=%.2fmm look=%s cct=%d gain=(%.4f, %.4f) point=%d (%d,%d)",
+                            width, height, capture.focalMm, key.look.c_str(), key.cct, key.cameraGain[0],
+                            key.cameraGain[2], hasPoint ? 1 : 0, awbX, awbY);
+    }
+    // A rejected capture AWB has no safe plane point. The Leica styles already support this: without awb_x / awb_y
+    // they follow the frame's own white, which is the path the preview uses and stays colour-continuous across zoom.
+    if (firmwareAwb && !hasPoint)
+        __android_log_print(ANDROID_LOG_INFO, kTag, "capture: %s follows the frame white (no firmware plane point)",
+                            key.look.c_str());
+    // The style treats a present awb_x / awb_y pair as a real firmware plane point. An earlier version wrote (0, 0)
+    // even after the capture rejected its AWB, which made the renderer use the lower-left corner of the plane and turned
+    // the whole frame blue. Remove both values first so "no safe point" really means "use the frame's own white".
+    key.params.erase("awb_x");
+    key.params.erase("awb_y");
+    if (firmwareAwb && hasPoint) {
         key.params["awb_x"] = float(awbX);
         key.params["awb_y"] = float(awbY);
     }
@@ -683,6 +856,10 @@ void masterColorPreparePath(const char *path) {
     inMaster = true;
     markUsed(dir);
     bool baked = exists(dir + "/LMTLut0");
+    mastercolor::Key key;
+    const bool haveKey = mastercolor::readKeyFile(dir + "/key.bin", key);
+    // Older Java builds wrote path=Main into preview directories. The directory's p prefix is the stable discriminator.
+    if (haveKey && (key.path == mastercolor::Path::Preview || previewDirectory(dir))) rememberPreviewFrame(key);
     if (!baked) {
         const long long stamp = keyStamp(dir);
         bool skip;
@@ -692,12 +869,9 @@ void masterColorPreparePath(const char *path) {
             skip = it != bakeFailures.end() && it->second == stamp;
         }
         if (!skip) {
-            mastercolor::Key key;
-            if (mastercolor::readKeyFile(dir + "/key.bin", key)) {
-                if (!ensure(dir, key)) {
-                    std::lock_guard<std::mutex> lock(bakeFailMutex);
-                    bakeFailures[dir] = stamp;
-                }
+            if (haveKey && !ensure(dir, key)) {
+                std::lock_guard<std::mutex> lock(bakeFailMutex);
+                bakeFailures[dir] = stamp;
             }
         }
     }

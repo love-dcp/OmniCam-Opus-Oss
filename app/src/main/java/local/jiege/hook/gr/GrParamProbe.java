@@ -46,7 +46,7 @@ final class GrParamProbe {
                 int.class, new XC_MethodHook() {
                     @Override protected void beforeHookedMethod(MethodHookParam param) {
                         Log.i(TAG, "BaseMode." + name + "(" + param.args[0] + ") [" + what + "] gr="
-                            + GrState.isGrMode() + " mode=" + GrState.currentMode);
+                            + GrState.isGrMode() + " mode=" + GrState.currentMode());
                     }
                 });
         } catch (Throwable error) {

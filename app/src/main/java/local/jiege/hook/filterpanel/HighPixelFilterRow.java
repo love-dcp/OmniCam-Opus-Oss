@@ -9,6 +9,7 @@ import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -59,7 +60,7 @@ public final class HighPixelFilterRow {
     /** The presenter the row drives, or null while it is not up. */
     private static volatile Object presenter;
     /** The presenter whose selection {@link #current} holds (the index survives closing the row). */
-    private static volatile Object driven;
+    private static volatile WeakReference<Object> driven = new WeakReference<>(null);
     private static volatile List<String> types = Collections.emptyList();
     private static volatile int current = -1;
     /**
@@ -83,7 +84,7 @@ public final class HighPixelFilterRow {
     private static volatile int guardTop = -1;
     private static volatile int guardBottom = -1;
     /** The activity the row is up in, for dp and for taking the row down. */
-    private static volatile Activity host;
+    private static volatile WeakReference<Activity> host = new WeakReference<>(null);
     /** The dispatch currently taken over (between ACTION_DOWN inside the strip and its ACTION_UP). */
     private static boolean consuming;
     private static float downX, downY;
@@ -118,6 +119,13 @@ public final class HighPixelFilterRow {
                     @Override protected void beforeHookedMethod(MethodHookParam param) {
                         MotionEvent event = (MotionEvent) param.args[0];
                         handleDispatch(event, param);
+                    }
+                });
+            de.robv.android.xposed.XposedHelpers.findAndHookMethod(
+                Activity.class, "onDestroy", new de.robv.android.xposed.XC_MethodHook() {
+                    @Override protected void afterHookedMethod(MethodHookParam param) {
+                        Activity activity = (Activity) param.thisObject;
+                        if (CAMERA.equals(activity.getPackageName()) && host.get() == activity) hide();
                     }
                 });
             Log.i(TAG, "swipe guard installed");
@@ -174,7 +182,7 @@ public final class HighPixelFilterRow {
 
     /** A horizontal drag switches one filter over; a tap takes the row down. */
     private static void gesture(float dx, float dy) {
-        Activity activity = host;
+        Activity activity = host.get();
         if (activity == null) return;
         if (Math.abs(dx) > dp(activity, SWIPE_DP) && Math.abs(dx) > Math.abs(dy)) {
             swipe(dx < 0 ? 1 : -1);
@@ -215,7 +223,7 @@ public final class HighPixelFilterRow {
         panelSwipe = null;
         presenter = null;
         types = Collections.emptyList();
-        host = null;
+        host = new WeakReference<>(null);
         guardTop = -1;
         guardBottom = -1;
         consuming = false;
@@ -251,8 +259,8 @@ public final class HighPixelFilterRow {
         // The presenter's own index is only asked the first time it is driven: after that the row keeps the
         // selection itself (the presenter's count does not follow what the row picked on this build), and the
         // card shows the same filter as the picture when the row is opened again.
-        if (driven != found) {
-            driven = found;
+        if (driven.get() != found) {
+            driven = new WeakReference<>(found);
             int read = selected == null ? -1 : list.indexOf(selected);
             if (read < 0) read = indexOf(found);
             current = read < 0 || read >= list.size() ? 0 : read;
@@ -294,7 +302,7 @@ public final class HighPixelFilterRow {
 
             int[] decorLocation = new int[2];
             decor.getLocationOnScreen(decorLocation);
-            host = activity;
+            host = new WeakReference<>(activity);
             guardTop = decorLocation[1] + coverRect[0];
             guardBottom = decorLocation[1] + coverRect[1];
             // The first tap on a freshly entered mode runs the presenter's create step (ensureCreated), and that

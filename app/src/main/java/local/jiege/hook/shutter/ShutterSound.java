@@ -66,6 +66,8 @@ public final class ShutterSound {
     private static final Map<Integer, PendingPlay> pendingPlays = new HashMap<>();
     /** stand-in stream ID -> shadow stream it became */
     private static final Map<Integer, Integer> standIns = new HashMap<>();
+    /** When each stand-in was published, so an unclosed stream cannot keep the map forever. */
+    private static final Map<Integer, Long> standInTimes = new HashMap<>();
     private static int nextStandIn = -1;
     /** camera pool sample ID -> how to load it again (the shadow pool is rebuilt when the output kind changes) */
     private static final Map<Integer, Loader> sources = new HashMap<>();
@@ -206,6 +208,7 @@ public final class ShutterSound {
                         return;
                     }
                     synchronized (lock) {
+                        pruneExpired(SystemClock.uptimeMillis());
                         shadowPool(headphones);
                         Integer shadowSample = samples.get((Integer) param.args[0]);
                         if (shadowSample == null) return;
@@ -233,6 +236,7 @@ public final class ShutterSound {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
                 if (!isCameraPool(param.thisObject)) return;
                 synchronized (lock) {
+                    pruneExpired(SystemClock.uptimeMillis());
                     int stream = (Integer) param.args[0];
                     if (shadowPool != null && pendingPlays.containsKey(stream)) {
                         // Not playing yet: a stop cancels it, the rest waits with it.
@@ -265,6 +269,7 @@ public final class ShutterSound {
                     if ("stop".equals(param.method.getName())) {
                         shadowStreams.remove(stream);
                         standIns.values().remove(stream);
+                        standInTimes.values().remove(stream);
                     }
                     param.setResult(null);
                 }
@@ -290,6 +295,7 @@ public final class ShutterSound {
                     loadedSamples.clear();
                     pendingPlays.clear();
                     standIns.clear();
+                    standInTimes.clear();
                 }
             }
         });
@@ -404,6 +410,7 @@ public final class ShutterSound {
             loadedSamples.clear();
             pendingPlays.clear();
             standIns.clear();
+            standInTimes.clear();
         }
         if (shadowPool == null) {
             AudioAttributes.Builder attributes = new AudioAttributes.Builder();
@@ -437,8 +444,31 @@ public final class ShutterSound {
                 if (stream == 0) continue;
                 shadowStreams.add(stream);
                 standIns.put(entry.getKey(), stream);
+                standInTimes.put(entry.getKey(), SystemClock.uptimeMillis());
                 Log.i(TAG, "played after the shadow load: stream " + entry.getKey() + " -> " + stream);
             }
+        }
+    }
+
+    /**
+     * Drops waits whose sample never loaded and stand-ins whose caller never sent stop. The maps are
+     * keyed by ever-new SoundPool stream ids, so without this a long camera session could grow them.
+     */
+    private static void pruneExpired(long now) {
+        for (Iterator<Map.Entry<Integer, PendingPlay>> it = pendingPlays.entrySet().iterator();
+                it.hasNext(); ) {
+            Map.Entry<Integer, PendingPlay> entry = it.next();
+            if (now - entry.getValue().time <= PENDING_MS) continue;
+            it.remove();
+            shadowStreams.remove(entry.getKey());
+        }
+        for (Iterator<Map.Entry<Integer, Long>> it = standInTimes.entrySet().iterator();
+                it.hasNext(); ) {
+            Map.Entry<Integer, Long> entry = it.next();
+            if (now - entry.getValue() <= 5_000L) continue;
+            Integer real = standIns.remove(entry.getKey());
+            if (real != null) shadowStreams.remove(real);
+            it.remove();
         }
     }
 

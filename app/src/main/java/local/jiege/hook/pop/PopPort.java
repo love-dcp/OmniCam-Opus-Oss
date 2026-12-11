@@ -1,6 +1,7 @@
 package local.jiege.hook.pop;
 
 import local.jiege.hook.common.Log;
+import local.jiege.hook.common.Props;
 
 /**
  * POP port: the retro camera (POP) mode. Its settings, LUTs and Polaroid assets are staged by the
@@ -19,6 +20,23 @@ public final class PopPort {
             } catch (Throwable error) {
                 Log.e(TAG, "POP resource hooks unavailable", error);
             }
+            try {
+                PopDeferDiagnostics.install(classLoader);
+            } catch (Throwable error) {
+                Log.e(TAG, "POP defer diagnostics unavailable", error);
+            }
+            try {
+                PopApsTailDiagnostics.install(classLoader);
+            } catch (Throwable error) {
+                Log.e(TAG, "POP APS tail diagnostics unavailable", error);
+            }
+        }
+        if (Props.getInt("persist.omnicam.pop.frontdeferguard", 0) != 0) {
+            try {
+                PopFrontDeferGuard.install(classLoader);
+            } catch (Throwable error) {
+                Log.e(TAG, "POP front defer guard unavailable", error);
+            }
         }
         try {
             PopShutterGeometry.install(classLoader);
@@ -26,9 +44,21 @@ public final class PopPort {
             Log.e(TAG, "POP shutter geometry fix unavailable", error);
         }
         try {
-            PopFaceRetouchGuard.install(classLoader);
+            PopCaptureStateGuard.install(classLoader);
         } catch (Throwable error) {
-            Log.e(TAG, "POP face retouch guard unavailable", error);
+            Log.e(TAG, "POP capture state guard unavailable", error);
+        }
+        try {
+            PopFrontCapturePath.install(classLoader);
+        } catch (Throwable error) {
+            Log.e(TAG, "POP front capture path fix unavailable", error);
+        }
+        if (Props.getInt("persist.omnicam.pop.frontfaceguard", 1) != 0) {
+            try {
+                PopFaceRetouchGuard.install(classLoader);
+            } catch (Throwable error) {
+                Log.e(TAG, "POP face retouch guard unavailable", error);
+            }
         }
         try {
             PopHighPixel.install(classLoader);

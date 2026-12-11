@@ -1,5 +1,6 @@
 package local.jiege.hook.gr;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import local.jiege.hook.common.Symbols;
 
@@ -14,7 +15,7 @@ final class GrState {
     private static final ThreadLocal<Boolean> checking = new ThreadLocal<>();
     private static volatile boolean lastGrMode;
     /** Latest GR mode instance seen by the hooks. */
-    static volatile Object currentMode;
+    private static volatile WeakReference<Object> currentMode = new WeakReference<>(null);
     /** pref_snap_switch_key value: off, 1m, 2.5m, 5m or ∞. */
     static volatile String snapSetting = "off";
 
@@ -42,5 +43,13 @@ final class GrState {
 
     static boolean snapActive() {
         return snapSetting != null && !"off".equalsIgnoreCase(snapSetting);
+    }
+
+    static void setCurrentMode(Object mode) {
+        currentMode = new WeakReference<>(mode);
+    }
+
+    static Object currentMode() {
+        return currentMode.get();
     }
 }

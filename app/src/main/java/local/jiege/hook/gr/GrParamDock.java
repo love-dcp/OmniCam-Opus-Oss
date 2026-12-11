@@ -40,6 +40,9 @@ final class GrParamDock {
     private static final int MARGIN_DP = 8;
     private static final int BOTTOM_DP = 24;
     private static final long TICK_MS = 350;
+    /** Outside GR there is nothing to dock; a slower check still notices the next mode switch. */
+    private static final long IDLE_TICK_MS = 2000;
+    private static final long OFF_TICK_MS = 5000;
     /** How often a detached block is put back before it is rebuilt from scratch. */
     private static final int MAX_REATTACH = 3;
 
@@ -65,9 +68,14 @@ final class GrParamDock {
     }
 
     private static void tick() {
+        long next = TICK_MS;
         try {
             if ("0".equals(Props.get(ENABLE, "1"))) {
                 remove();
+                next = OFF_TICK_MS;
+            } else if (!GrState.isGrMode()) {
+                remove();
+                next = IDLE_TICK_MS;
             } else {
                 sync();
             }
@@ -75,7 +83,7 @@ final class GrParamDock {
             Log.e(TAG, "dial tick failed", error);
         } finally {
             Handler h = handler;
-            if (h != null) h.postDelayed(GrParamDock::tick, TICK_MS);
+            if (h != null) h.postDelayed(GrParamDock::tick, next);
         }
     }
 
@@ -85,7 +93,7 @@ final class GrParamDock {
             remove();
             return;
         }
-        Activity activity = (Activity) GrModeHooks.modeActivity(GrState.currentMode);
+        Activity activity = (Activity) GrModeHooks.modeActivity(GrState.currentMode());
         if (activity == null || activity.isFinishing()) {
             remove();
             return;
@@ -224,7 +232,7 @@ final class GrParamDock {
 
     private static void collect(View view, String pkg, StringBuilder line, int depth) {
         if (depth > 24) return;
-        if (view.getId() > 0) {
+        if (view.getId() != View.NO_ID) {
             String name;
             try {
                 name = view.getResources().getResourceEntryName(view.getId());

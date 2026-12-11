@@ -78,7 +78,7 @@ final class GrSnapFocus {
 
     private static void onSnapChanged(String snap) {
         GrState.snapSetting = snap;
-        applyToMode(GrState.currentMode, snap);
+        applyToMode(GrState.currentMode(), snap);
     }
 
     private static void hookCaptureStage(Symbols symbols) {
@@ -115,7 +115,7 @@ final class GrSnapFocus {
                 } catch (Throwable error) {
                     Log.e(TAG, "snap setting store failed", error);
                 }
-                applyToMode(GrState.currentMode, value);
+                applyToMode(GrState.currentMode(), value);
             }
         });
     }

@@ -1,7 +1,8 @@
 $ErrorActionPreference = 'Stop'
 # Offline tests for the filter catalogs, group injection and preset selection (plain JVM).
 $project = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-$sdk = (Get-Content (Join-Path $project 'local.properties') | Where-Object { $_ -like 'sdk.dir=*' }) -replace '^sdk.dir=', ''
+$sdk = ((Get-Content (Join-Path $project 'local.properties') | Where-Object { $_ -like 'sdk.dir=*' }) `
+    -replace '^sdk.dir=', '').Replace('\:', ':').Replace('/', '\')
 $android = Get-ChildItem (Join-Path $sdk 'platforms') -Directory | Sort-Object { [int]($_.Name -replace '\D', '') } -Descending |
     ForEach-Object { Join-Path $_.FullName 'android.jar' } | Where-Object { Test-Path $_ } | Select-Object -First 1
 $xposed = Join-Path $project 'app/libs/api-82.jar'
@@ -35,6 +36,18 @@ $sources += @(Get-ChildItem (Join-Path $project 'app/src/main/java/local/jiege/l
 $sources += (Join-Path $project 'app/src/main/java/local/jiege/settings/MasterFilterContract.java')
 $sources += (Join-Path $project 'app/src/main/java/local/jiege/settings/MasterFilterStore.java')
 $sources += (Join-Path $project 'app/src/main/java/local/jiege/settings/ModuleSettings.java')
+$sources += (Join-Path $project 'app/src/main/java/local/jiege/settings/MasterAlign.java')
+$sources += (Join-Path $project 'app/src/main/java/local/jiege/settings/MasterAlignTable.java')
+$sources += (Join-Path $project 'app/src/main/java/local/jiege/settings/LeicaWb.java')
+$sources += (Join-Path $project 'app/src/main/java/local/jiege/hook/common/DeviceProfile.java')
+$sources += (Join-Path $project 'app/src/main/java/local/jiege/hook/common/DataStore.java')
+$sources += (Join-Path $project 'app/src/main/java/local/jiege/hook/common/ProParamStore.java')
+$sources += (Join-Path $project 'app/src/main/java/local/jiege/hook/common/Reflection.java')
+$sources += (Join-Path $project 'app/src/main/java/local/jiege/hook/masterlut/ModuleEffects.java')
+$sources += (Join-Path $project 'app/src/main/java/local/jiege/hook/masterlut/MasterLutSlots.java')
+$sources += (Join-Path $project 'app/src/main/java/local/jiege/hook/masterlut/MasterContrast.java')
+$sources += (Join-Path $project 'app/src/main/java/local/jiege/hook/masterfilter/MasterProPresets.java')
+$sources += (Join-Path $project 'app/src/main/java/local/jiege/hook/shutter/ShutterCount.java')
 $sources += (Join-Path $project 'app/src/main/java/local/jiege/settings/LaunchModes.java')
 $sources += (Join-Path $project 'app/src/main/java/local/jiege/settings/ModelPresets.java')
 $sources += (Join-Path $PSScriptRoot 'MasterStylesOfflineTest.java')
@@ -51,5 +64,5 @@ if ($LASTEXITCODE -ne 0) { throw 'LUT baker parity test failed' }
 & java '-Dfile.encoding=UTF-8' -cp "$out;$xposed;$android" StoreOfflineTest $project
 if ($LASTEXITCODE -ne 0) { throw 'store tests failed' }
 
-& java -cp $out MasterStylesOfflineTest
+& java -cp "$out;$android" MasterStylesOfflineTest
 if ($LASTEXITCODE -ne 0) { throw "master colour tests failed" }

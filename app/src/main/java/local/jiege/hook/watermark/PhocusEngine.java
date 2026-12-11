@@ -39,6 +39,9 @@ public final class PhocusEngine {
     private static final int COLOR_FILM_MID = 0xFF202020;
     private static final int COLOR_FILM_LIGHT = 0xFF2C2C2C;
     private static final int COLOR_FILM_DATE = 0xFF9F795A;
+    private static final int MAX_FONT_CACHE_ENTRIES = 16;
+    private static final int MAX_OVERLAY_CACHE_ENTRIES = 12;
+    private static final long MAX_OVERLAY_CACHE_BYTES = 32L * 1024 * 1024;
 
     private static final ConcurrentHashMap<String, Typeface> FONT_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Bitmap> OVERLAY_CACHE = new ConcurrentHashMap<>();
@@ -666,6 +669,7 @@ public final class PhocusEngine {
             Typeface tf = Typeface.createFromFile(file);
             if (tf != null) {
                 FONT_CACHE.putIfAbsent(key, tf);
+                trimCache(FONT_CACHE, MAX_FONT_CACHE_ENTRIES);
                 return tf;
             }
         } catch (Throwable error) {
@@ -690,6 +694,7 @@ public final class PhocusEngine {
             Bitmap bmp = BitmapFactory.decodeFile(file.getAbsolutePath(), opts);
             if (bmp != null) {
                 Bitmap prev = OVERLAY_CACHE.putIfAbsent(key, bmp);
+                trimOverlayCache();
                 if (prev != null && !prev.isRecycled()) {
                     bmp.recycle();
                     return prev;
@@ -701,6 +706,35 @@ public final class PhocusEngine {
             Log.e(TAG, "overlay decode failed: " + file.getAbsolutePath(), error);
         }
         return null;
+    }
+
+    private static void trimOverlayCache() {
+        synchronized (OVERLAY_CACHE) {
+            long bytes = 0L;
+            for (Bitmap bitmap : OVERLAY_CACHE.values()) {
+                if (bitmap != null && !bitmap.isRecycled()) bytes += bitmap.getByteCount();
+            }
+            java.util.Iterator<java.util.Map.Entry<String, Bitmap>> entries =
+                OVERLAY_CACHE.entrySet().iterator();
+            while (OVERLAY_CACHE.size() > 1
+                    && (OVERLAY_CACHE.size() > MAX_OVERLAY_CACHE_ENTRIES
+                        || bytes > MAX_OVERLAY_CACHE_BYTES)) {
+                java.util.Map.Entry<String, Bitmap> eldest = entries.next();
+                Bitmap bitmap = eldest.getValue();
+                if (bitmap != null && !bitmap.isRecycled()) bytes -= bitmap.getByteCount();
+                entries.remove();
+            }
+        }
+    }
+
+    private static void trimCache(ConcurrentHashMap<String, ?> cache, int limit) {
+        synchronized (cache) {
+            java.util.Iterator<String> keys = cache.keySet().iterator();
+            while (cache.size() > limit && keys.hasNext()) {
+                keys.next();
+                keys.remove();
+            }
+        }
     }
 
     private static long deriveSeed(int imgW, int imgH, PhotoMeta meta) {

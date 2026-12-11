@@ -3,6 +3,7 @@ package local.jiege.hook.palette;
 import android.app.Activity;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Build;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedHelpers;
 import java.lang.reflect.Field;
@@ -108,6 +109,16 @@ final class GalleryPaletteScope {
             mainCache = null;  // not recycled: a render in flight may still hold it
             mainCacheKey = null;
         }
+    }
+
+    /** Releases the editor-session data once the editor window is gone. */
+    static void closeEditor() {
+        editedUri = null;
+        srcBytes = null;
+        srcImagePresent = false;
+        srcImageLength = 0;
+        GalleryColorPalette.releaseSession();
+        dropMainCache();
     }
 
     /**
@@ -257,13 +268,15 @@ final class GalleryPaletteScope {
             // that do not all take GL_RGB10_A2 - the same lesson the output texture already carries
             // ("the earlier 1010102 upload never made it to the screen") - and the editor then drew
             // the photo black on every other palette switch (reported 2026-12-07). Keep it 8-bit.
-            if (config == android.graphics.Bitmap.Config.RGBA_1010102
+            if ((Build.VERSION.SDK_INT >= 33
+                        && config == android.graphics.Bitmap.Config.RGBA_1010102)
                     || config == android.graphics.Bitmap.Config.RGBA_F16) {
                 config = android.graphics.Bitmap.Config.ARGB_8888;
             }
             if (config != android.graphics.Bitmap.Config.ARGB_8888
                     && config != android.graphics.Bitmap.Config.RGBA_F16
-                    && config != android.graphics.Bitmap.Config.RGBA_1010102) {
+                    && (Build.VERSION.SDK_INT < 33
+                        || config != android.graphics.Bitmap.Config.RGBA_1010102)) {
                 return decoded;  // HARDWARE or exotic: a software bitmap is fine for the editor path
             }
             if (config == android.graphics.Bitmap.Config.ARGB_8888

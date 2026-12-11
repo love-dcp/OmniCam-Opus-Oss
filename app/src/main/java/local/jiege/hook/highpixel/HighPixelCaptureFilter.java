@@ -47,8 +47,18 @@ final class HighPixelCaptureFilter {
     private static volatile Map<String, Integer> ids;
     private static final Set<String> seen =
         Collections.synchronizedSet(new HashSet<String>());
+    private static final int SEEN_LIMIT = 64;
 
     private HighPixelCaptureFilter() {}
+
+    /** Diagnostics are capped: filter IDs may be imported without a fixed upper bound. */
+    private static boolean note(String value) {
+        synchronized (seen) {
+            if (seen.contains(value)) return false;
+            if (seen.size() >= SEEN_LIMIT) return false;
+            return seen.add(value);
+        }
+    }
 
     static void install(ClassLoader classLoader) throws Throwable {
         loader = classLoader;
@@ -80,7 +90,7 @@ final class HighPixelCaptureFilter {
                 try {
                     if (!on(param.args[0])) return;
                     addNode(param.getResult(), algorithmKey);
-                    if (seen.add("meta:" + typeOf(param.args[0]))) {
+                    if (note("meta:" + typeOf(param.args[0]))) {
                         Log.i(TAG, "capture request: " + typeOf(param.args[0]) + " on "
                             + (param.getResult() == null ? "no meta" : param.getResult().getClass().getName()));
                     }
@@ -127,9 +137,9 @@ final class HighPixelCaptureFilter {
                 try { XposedHelpers.setBooleanField(aps, "mbFilterOpen", true); } catch (Throwable ignored) { }
                 try { XposedHelpers.setObjectField(aps, "mFilterType", type); } catch (Throwable ignored) { }
             }
-            if (seen.add("stamp:" + type)) Log.i(TAG, "request carries the filter: " + type);
+            if (note("stamp:" + type)) Log.i(TAG, "request carries the filter: " + type);
         } catch (Throwable error) {
-            if (seen.add("stampFail")) Log.e(TAG, "stamp", error);
+            if (note("stampFail")) Log.e(TAG, "stamp", error);
         }
     }
 
@@ -142,7 +152,7 @@ final class HighPixelCaptureFilter {
         try {
             Object value = XposedHelpers.callMethod(meta, "get", algorithmKey);
             if (!(value instanceof String[])) {
-                if (seen.add("metaType")) {
+                if (note("metaType")) {
                     Log.i(TAG, "algorithm list is " + (value == null ? "null" : value.getClass().getName()));
                 }
                 return;
@@ -160,7 +170,7 @@ final class HighPixelCaptureFilter {
                 for (String setter : setters) {
                     try {
                         XposedHelpers.callMethod(meta, setter, new Object[] { algorithmKey, candidate });
-                        if (seen.add("node")) {
+                        if (note("node")) {
                             Log.i(TAG, "filter stage added via " + setter + ": "
                                 + Arrays.toString(current) + " + " + NODE);
                         }
@@ -170,7 +180,7 @@ final class HighPixelCaptureFilter {
                     }
                 }
             }
-            if (seen.add("nodeFail")) Log.i(TAG, "no setter took the filter stage: " + last);
+            if (note("nodeFail")) Log.i(TAG, "no setter took the filter stage: " + last);
         } catch (Throwable error) {
             Log.e(TAG, "node", error);
         }
@@ -210,11 +220,11 @@ final class HighPixelCaptureFilter {
                 ids = found;
             }
         } catch (Throwable error) {
-            if (seen.add("idLookup")) Log.i(TAG, "capture ID lookup failed: " + error);
+            if (note("idLookup")) Log.i(TAG, "capture ID lookup failed: " + error);
             return true;
         }
         if (map != null && map.get(type) != null) return true;
-        if (seen.add("noId:" + type)) Log.i(TAG, "no capture ID for " + type + ", kept to the preview");
+        if (note("noId:" + type)) Log.i(TAG, "no capture ID for " + type + ", kept to the preview");
         return false;
     }
 }

@@ -59,7 +59,7 @@ final class GrSoftLightEntry {
 
     private static void open(final Symbols symbols) {
         try {
-            Activity activity = (Activity) GrModeHooks.modeActivity(GrState.currentMode);
+            Activity activity = (Activity) GrModeHooks.modeActivity(GrState.currentMode());
             if (activity == null) return;
             Object features = symbols.call("FeatureManager.of", null, activity);
             final Object presenter = features == null ? null : symbols.call("FeatureManager.filter", features);
@@ -90,7 +90,7 @@ final class GrSoftLightEntry {
                     String state = String.valueOf(param.args[0]);
                     if (!"FADING_OUT".equals(state) && !"HIDDEN".equals(state)) return;
                     try {
-                        Activity activity = (Activity) GrModeHooks.modeActivity(GrState.currentMode);
+                        Activity activity = (Activity) GrModeHooks.modeActivity(GrState.currentMode());
                         Object features = activity == null ? null : symbols.call("FeatureManager.of", null, activity);
                         Object presenter = features == null ? null : symbols.call("FeatureManager.filter", features);
                         if (presenter == null || Reflection.findFieldByType(menuOf(symbols, presenter), CONTAINER) != param.thisObject) return;

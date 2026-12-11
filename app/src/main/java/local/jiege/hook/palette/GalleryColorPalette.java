@@ -1,13 +1,16 @@
 package local.jiege.hook.palette;
 
+import android.app.Activity;
 import android.opengl.EGL14;
 import android.opengl.EGLContext;
+import android.os.Build;
 import dalvik.system.BaseDexClassLoader;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XC_MethodReplacement;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import java.io.File;
+import local.jiege.hook.common.ImageBudget;
 import local.jiege.hook.common.Log;
 import local.jiege.hook.common.Symbols;
 
@@ -81,6 +84,15 @@ public final class GalleryColorPalette {
 
     /** Before anything in the gallery touches the camera unit SDK. */
     public static void installGallery(ClassLoader classLoader) {
+        Log.guard(TAG, "editor cleanup", () -> XposedHelpers.findAndHookMethod(
+            Activity.class, "onDestroy", new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    Activity activity = (Activity) param.thisObject;
+                    if (!"com.coloros.gallery3d".equals(activity.getPackageName())) return;
+                    dropSessionTextures();
+                    GalleryPaletteScope.closeEditor();
+                }
+            }));
         // What works on this firmware is the gallery's own palette: the system SDK, untouched, with the
         // module doing nothing but answering the feature flag (measured 2026-12-07: stock and other
         // filters drag correctly). Both of the module's own pipelines broke it - the hooks on the
@@ -423,6 +435,8 @@ public final class GalleryColorPalette {
     /** The src.image block as last re-encoded (in/out pair), so a repeated read is free. */
     private static byte[] lastSrcIn;
     private static byte[] lastSrcOut;
+    /** Never retain a whole second image in process-wide byte arrays. */
+    private static final int MAX_SRC_CACHE_BYTES = 16 * 1024 * 1024;
 
     /**
      * X8U captures store src.image sideways — the block's own EXIF says orientation 6, but the
@@ -464,10 +478,15 @@ public final class GalleryColorPalette {
             shape.inJustDecodeBounds = true;
             android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, shape);
             if (shape.outWidth <= 0) return data;
+            if (!ImageBudget.permits(shape.outWidth, shape.outHeight, 2)) {
+                clearSrcCache();
+                Log.i(TAG, "src block too large to rotate safely: "
+                    + shape.outWidth + "x" + shape.outHeight);
+                return data;
+            }
             int degrees = srcUprightDegrees(data, shape.outWidth, shape.outHeight);
             if (degrees == 0) {
-                lastSrcIn = data;
-                lastSrcOut = data;
+                rememberSrc(data, data);
                 return data;
             }
             android.graphics.Bitmap decoded = android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length);
@@ -479,8 +498,7 @@ public final class GalleryColorPalette {
             upright.recycle();
             if (!ok) return data;
             byte[] out = encoded.toByteArray();
-            lastSrcIn = data;
-            lastSrcOut = out;
+            rememberSrc(data, out);
             GalleryPaletteScope.containerRotated = true;
             if (SRC_LOGGED.compareAndSet(false, true)) {
                 Log.i(TAG, "src block re-encoded upright: " + shape.outWidth + "x" + shape.outHeight
@@ -493,6 +511,26 @@ public final class GalleryColorPalette {
             }
             return data;
         }
+    }
+
+    private static void rememberSrc(byte[] input, byte[] output) {
+        long retained = (long) input.length + output.length;
+        if (retained > MAX_SRC_CACHE_BYTES) {
+            clearSrcCache();
+            return;
+        }
+        lastSrcIn = input;
+        lastSrcOut = output;
+    }
+
+    private static void clearSrcCache() {
+        lastSrcIn = null;
+        lastSrcOut = null;
+    }
+
+    /** Drops session-scoped image bytes when the editor window closes. */
+    static void releaseSession() {
+        clearSrcCache();
     }
 
     /**
@@ -921,7 +959,8 @@ public final class GalleryColorPalette {
             android.graphics.Bitmap.Config config = source.getConfig();
             if (config != android.graphics.Bitmap.Config.ARGB_8888
                     && config != android.graphics.Bitmap.Config.RGBA_F16
-                    && config != android.graphics.Bitmap.Config.RGBA_1010102) {
+                    && (Build.VERSION.SDK_INT < 33
+                        || config != android.graphics.Bitmap.Config.RGBA_1010102)) {
                 config = android.graphics.Bitmap.Config.ARGB_8888;
             }
             android.graphics.Bitmap out = android.graphics.Bitmap.createBitmap(
@@ -1007,8 +1046,12 @@ public final class GalleryColorPalette {
                             // Dump what the palette actually asks for, once per distinct key: this is
                             // how the tone/saturation the SDK grades with were found (and how the next
                             // one will be if these two turn out not to be the whole story).
-                            if (DUMPED_KEYS.add(key) && DUMPED_KEYS.size() <= 60) {
-                                Log.i(TAG, "palette key " + key + " = " + param.getResult());
+                            if (DUMPED_KEYS.size() < 60) {
+                                synchronized (DUMPED_KEYS) {
+                                    if (DUMPED_KEYS.size() < 60 && DUMPED_KEYS.add(key)) {
+                                        Log.i(TAG, "palette key " + key + " = " + param.getResult());
+                                    }
+                                }
                             }
                             // Opt-in (persist.omnicam.palettezero=1). Measured 2026-12-07: zeroing them
                             // changed nothing on either render path, so the SDK's colour is not driven
@@ -1054,7 +1097,8 @@ public final class GalleryColorPalette {
         android.graphics.Bitmap.Config config = input.getConfig();
         if (config != android.graphics.Bitmap.Config.ARGB_8888
                 && config != android.graphics.Bitmap.Config.RGBA_F16
-                && config != android.graphics.Bitmap.Config.RGBA_1010102) return null;
+                && (Build.VERSION.SDK_INT < 33
+                    || config != android.graphics.Bitmap.Config.RGBA_1010102)) return null;
         int w = input.getWidth(), h = input.getHeight();
         if (w <= 0 || h <= 0) return null;
         android.graphics.Bitmap flat;

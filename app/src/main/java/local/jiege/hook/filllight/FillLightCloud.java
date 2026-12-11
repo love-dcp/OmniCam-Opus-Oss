@@ -75,6 +75,8 @@ final class FillLightCloud {
      * baking the draft costs a whole decode and encode that the next write throws away.
      */
     private static final long TRAILER_MS = 12_000L;
+    /** Burst photos may wait for one upload, but never build an unbounded list of file references. */
+    private static final int QUEUE_LIMIT = 3;
 
     private static final AtomicBoolean copyFailLogged = new AtomicBoolean(false);
 
@@ -121,24 +123,32 @@ final class FillLightCloud {
      */
     static void enqueue(Context context, java.io.File photo) {
         if (context == null || photo == null) return;
-        fills().execute(() -> {
-            try {
-                fillFile(context, photo);
-            } catch (Throwable error) {
-                Log.e(TAG, "fill failed for " + photo.getName(), error);
-            }
-        });
+        try {
+            fills().execute(() -> {
+                try {
+                    fillFile(context, photo);
+                } catch (Throwable error) {
+                    Log.e(TAG, "fill failed for " + photo.getName(), error);
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException full) {
+            Log.i(TAG, "fill queue full, skipped " + photo.getName());
+        }
     }
 
     private static java.util.concurrent.ExecutorService service;
 
     private static synchronized java.util.concurrent.ExecutorService fills() {
         if (service == null) {
-            service = java.util.concurrent.Executors.newSingleThreadExecutor(runnable -> {
-                Thread thread = new Thread(runnable, "omnicam-fill");
-                thread.setDaemon(true);
-                return thread;
-            });
+            service = new java.util.concurrent.ThreadPoolExecutor(
+                1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
+                new java.util.concurrent.ArrayBlockingQueue<>(QUEUE_LIMIT),
+                runnable -> {
+                    Thread thread = new Thread(runnable, "omnicam-fill");
+                    thread.setDaemon(true);
+                    return thread;
+                },
+                new java.util.concurrent.ThreadPoolExecutor.AbortPolicy());
         }
         return service;
     }
@@ -155,7 +165,9 @@ final class FillLightCloud {
             return;
         }
         if (!ensure(context)) return;
-        Bitmap source = decode(jpeg);
+        // A 32 MP camera JPEG is ~128 MB as ARGB_8888. Decode only enough pixels for the
+        // 2048-pixel upload instead of allocating the full still and immediately shrinking it.
+        Bitmap source = decodeForUpload(jpeg);
         if (source == null) return;
         Bitmap small = scale(source);
         if (small == null) {
@@ -296,6 +308,26 @@ final class FillLightCloud {
             return BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, options);
         } catch (Throwable error) {
             Log.e(TAG, "decode failed", error);
+            return null;
+        }
+    }
+
+    private static Bitmap decodeForUpload(byte[] jpeg) {
+        if (jpeg == null || jpeg.length == 0) return null;
+        try {
+            BitmapFactory.Options probe = new BitmapFactory.Options();
+            probe.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, probe);
+            if (probe.outWidth <= 0 || probe.outHeight <= 0) return null;
+            int longest = Math.max(probe.outWidth, probe.outHeight);
+            int sample = 1;
+            while (longest / (sample * 2) >= SEND_LONG_SIDE) sample *= 2;
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inSampleSize = sample;
+            options.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            return BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, options);
+        } catch (Throwable error) {
+            Log.e(TAG, "upload decode failed", error);
             return null;
         }
     }

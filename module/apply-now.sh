@@ -50,7 +50,15 @@ fi
 
 # Same probe as post-fs-data.sh / post-mount.sh -- keep the three in step.
 detect_profile() {
-    for P in ro.product.vendor.model ro.product.model ro.product.odm.model ro.product.system.model; do
+    for P in ro.product.vendor.model ro.product.vendor.name \
+             ro.product.model ro.product.name \
+             ro.product.odm.model ro.product.odm.name \
+             ro.product.bootimage.model \
+             ro.build.product \
+             ro.build.display.id \
+             ro.oplus.version.my_manifest \
+             ro.product.vendor.device ro.product.device ro.product.odm.device \
+             ro.product.odm.vendor.device ro.vendor.oplus.device; do
         V=$(getprop "$P" 2>/dev/null)
         case "$V" in
             *PKJ110*) echo PKJ110; return ;;
@@ -197,10 +205,12 @@ done
 
 echo ""
 echo "== replaying post-fs-data.sh =="
+APPLY_FAILED=0
 if sh "$MODDIR/post-fs-data.sh"; then
     echo "  ok"
 else
     echo "  FAILED (exit $?)" >&2
+    APPLY_FAILED=1
 fi
 [ -f "$MODDIR/bind.log" ] && tail -8 "$MODDIR/bind.log"
 
@@ -211,18 +221,29 @@ fi
 # BasicTonePaletteProcessNext, the stock X8U one does not.
 PALETTE_SRC="$MODDIR/payload/lib64/libBasicTonePhotoX10.so"
 PALETTE_TGT=/odm/lib64/libBasicTonePhoto.so
+BAD=0
 echo ""
 echo "== palette backend (PKJ110) =="
 if [ "$PROFILE" = PKJ110 ]; then
-    if [ "$(getprop persist.omnicam.palettebt 2>/dev/null)" = "1" ] && [ -f "$PALETTE_SRC" ]; then
-        chown root:root "$PALETTE_SRC"
-        chmod 0644 "$PALETTE_SRC"
-        chcon u:object_r:same_process_hal_file:s0 "$PALETTE_SRC"
-        umount -l "$PALETTE_TGT" 2>/dev/null
-        if mount --bind "$PALETTE_SRC" "$PALETTE_TGT"; then
-            echo "  X10 palette backend bound ($(md5sum "$PALETTE_TGT" | cut -d' ' -f1))"
+    if [ "$(getprop persist.omnicam.palettebt 2>/dev/null)" = "1" ]; then
+        if [ ! -f "$PALETTE_SRC" ] || [ ! -f "$PALETTE_TGT" ]; then
+            echo "  palette backend FAILED: source or target missing" >&2
+            BAD=1
         else
-            echo "  BIND FAILED on $PALETTE_TGT" >&2
+            chown root:root "$PALETTE_SRC"
+            chmod 0644 "$PALETTE_SRC"
+            if chcon u:object_r:same_process_hal_file:s0 "$PALETTE_SRC" 2>/dev/null; then
+                umount -l "$PALETTE_TGT" 2>/dev/null
+                if mount --bind "$PALETTE_SRC" "$PALETTE_TGT"; then
+                    echo "  X10 palette backend bound ($(md5sum "$PALETTE_TGT" | cut -d' ' -f1))"
+                else
+                    echo "  BIND FAILED on $PALETTE_TGT" >&2
+                    BAD=1
+                fi
+            else
+                echo "  palette backend FAILED: SELinux label" >&2
+                BAD=1
+            fi
         fi
     else
         umount -l "$PALETTE_TGT" 2>/dev/null
@@ -239,21 +260,36 @@ report
 # deleted inode of a previous build.
 echo ""
 echo "== fingerprints =="
-BAD=0
-pairs | while IFS='	' read -r T S; do
+PAIR_LIST="$MODDIR/.apply-now-pairs"
+pairs > "$PAIR_LIST"
+while IFS='	' read -r T S; do
     LIVE=$(md5sum "$T" 2>/dev/null | cut -d' ' -f1)
     WANT=$(md5sum "$S" 2>/dev/null | cut -d' ' -f1)
     if [ -z "$WANT" ]; then
-        echo "skip  ${T##*/} (payload missing: $S)"
+        echo "MISSING ${T##*/} (payload missing: $S)" >&2
+        BAD=1
     elif [ "$LIVE" = "$WANT" ]; then
         echo "ok    ${T##*/}"
     else
         echo "STALE ${T##*/}  live=${LIVE:-none} payload=$WANT"
+        BAD=1
     fi
-done
+done < "$PAIR_LIST"
+rm -f "$PAIR_LIST"
+
+if [ "$APPLY_FAILED" != "0" ] || [ "$BAD" != "0" ]; then
+    echo "" >&2
+    echo "apply-now: one or more payload binds are stale; keep the camera closed" >&2
+    exit 1
+fi
 
 if [ "$STOPPED" = "1" ]; then
-    start "$PROVIDER_SVC" 2>/dev/null && echo "" && echo "  $PROVIDER_SVC started"
+    if ! start "$PROVIDER_SVC" 2>/dev/null; then
+        echo "apply-now: failed to restart $PROVIDER_SVC; keep the camera closed" >&2
+        exit 1
+    fi
+    echo ""
+    echo "  $PROVIDER_SVC started"
 fi
 
 echo ""

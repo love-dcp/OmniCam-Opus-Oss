@@ -98,7 +98,8 @@ public final class PopFisheyeSupport {
     private static final java.util.Set<String> answeredOnce =
         java.util.Collections.synchronizedSet(new java.util.HashSet<>());
     private static final java.util.Set<String> traced =
-        java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+        java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+    private static final int MAX_TRACED = 600;
     private static volatile boolean on;
     /** Last known state of the POP lens toggle (the presenter's f1), kept for the capture hook. */
     private static volatile boolean lensOn;
@@ -139,14 +140,14 @@ public final class PopFisheyeSupport {
                 if (isPanelKey(param)) {
                     // The stock mode tile, never wanted: X8U has no fisheye_case and no renderer
                     // for it, so tapping it blocks the session for ~28 s.
-                    if (answeredOnce.add("panel:" + param.args[0])) {
+                    if (remember(answeredOnce, "panel:" + param.args[0], 64)) {
                         Log.i(TAG, "answering " + param.args[0] + " = false (stock fish-eye mode tile stays out)");
                     }
                     param.setResult(Boolean.FALSE);
                     return;
                 }
                 if (!isFishKey(param)) return;
-                if (answeredOnce.add((lens ? "on:" : "off:") + param.args[0])) {
+                if (remember(answeredOnce, (lens ? "on:" : "off:") + param.args[0], 64)) {
                     Log.i(TAG, "answering " + param.args[0] + " = " + lens);
                 }
                 param.setResult(lens ? Boolean.TRUE : Boolean.FALSE);
@@ -242,7 +243,7 @@ public final class PopFisheyeSupport {
                     if (!lensRequested()) return;
                     Object was = param.args[0];
                     param.args[0] = Boolean.TRUE;
-                    if (traced.add("stillFlag:" + was)) {
+                    if (remember(traced, "stillFlag:" + was, MAX_TRACED)) {
                         Log.i(TAG, "IPU still fish-eye flag " + was + " -> true");
                     }
                 }
@@ -302,7 +303,7 @@ public final class PopFisheyeSupport {
                     if (!(param.args[0] instanceof String)) return;
                     String key = (String) param.args[0];
                     if (!key.contains("fisheye") && !key.contains("retro")) return;
-                    if (traced.add("meta:" + key + '=' + param.args[1])) {
+                    if (remember(traced, "meta:" + key + '=' + param.args[1], MAX_TRACED)) {
                         Log.i(TAG, "meta " + key + " = " + param.args[1]);
                     }
                     if (key.contains("fisheye") && lensRequested()) {
@@ -341,18 +342,18 @@ public final class PopFisheyeSupport {
                     Object map = param.args[0];
                     if (!parameters.isInstance(map)) return;
                     int size = mapSize(map);
-                    if (traced.add("before:" + size)) {
+                    if (remember(traced, "before:" + size, MAX_TRACED)) {
                         Log.i(TAG, "APS beforeCapture, " + size + " parameters, lens="
                             + lensRequested());
                     }
                     if (!lensRequested()) return;
                     try {
                         XposedHelpers.callMethod(map, "set", ENGINE_FLAG, "1");
-                        if (traced.add("apsFlag")) {
+                        if (remember(traced, "apsFlag", MAX_TRACED)) {
                             Log.i(TAG, "APS parameter " + ENGINE_FLAG + " = 1");
                         }
                     } catch (Throwable error) {
-                        if (traced.add("apsFlagError")) {
+                        if (remember(traced, "apsFlagError", MAX_TRACED)) {
                             Log.i(TAG, "APS parameter failed: " + error);
                         }
                     }
@@ -418,7 +419,7 @@ public final class PopFisheyeSupport {
      */
     private static void installRendererProbe(ClassLoader classLoader, Class<?> utils) {
         if (!debug()) return;
-        if (!traced.add("probe")) return;
+        if (!remember(traced, "probe", MAX_TRACED)) return;
         try {
             StringBuilder names = new StringBuilder();
             int count = 0;
@@ -453,11 +454,10 @@ public final class PopFisheyeSupport {
         XC_MethodHook log = new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
                 if (param.args == null || param.args.length < 2) return;
-                if (traced.size() > 600) return;
                 String key = param.method.getName().replace("MsSetEffect", "")
                     + ':' + param.args[0] + '=' + param.args[1]
                     + '@' + Integer.toHexString(System.identityHashCode(param.thisObject));
-                if (traced.add(key)) Log.i(TAG, "SDK " + key);
+                if (remember(traced, key, MAX_TRACED)) Log.i(TAG, "SDK " + key);
             }
         };
         for (java.lang.reflect.Method method : utils.getDeclaredMethods()) {
@@ -481,10 +481,10 @@ public final class PopFisheyeSupport {
                     Boolean.TRUE);
                 if (Boolean.TRUE.equals(result)) applied++;
             } catch (Throwable error) {
-                if (traced.add("effectError")) Log.i(TAG, "renderer fish-eye failed: " + error);
+                if (remember(traced, "effectError", MAX_TRACED)) Log.i(TAG, "renderer fish-eye failed: " + error);
             }
         }
-        if (traced.add("effect")) {
+        if (remember(traced, "effect", MAX_TRACED)) {
             Log.i(TAG, "renderer fish-eye -> " + applied + "/" + effectContexts.size() + " contexts");
         }
     }
@@ -508,11 +508,11 @@ public final class PopFisheyeSupport {
                         XposedHelpers.setBooleanField(tag, "mRetroFilterFishEyeEnable", true);
                         XposedHelpers.setBooleanField(tag, "mbFishEyeEnable", true);
                         writeCaptureStamp();
-                        if (traced.add("tagEarly")) {
+                        if (remember(traced, "tagEarly", MAX_TRACED)) {
                             Log.i(TAG, "request tag fish-eye flags set at createRequestTag");
                         }
                     } catch (Throwable error) {
-                        if (traced.add("tagEarlyError")) Log.i(TAG, "early tag failed: " + error);
+                        if (remember(traced, "tagEarlyError", MAX_TRACED)) Log.i(TAG, "early tag failed: " + error);
                     }
                 }
             });
@@ -532,11 +532,11 @@ public final class PopFisheyeSupport {
                             XposedHelpers.setBooleanField(tag, "mbFishEyeEnable", true);
                             // The renderer is the half that actually draws the frame.
                             applyEffectFishEye();
-                            if (traced.add("tag")) {
+                            if (remember(traced, "tag", MAX_TRACED)) {
                                 Log.i(TAG, "capture tag carries mRetroFilterFishEyeEnable/mbFishEyeEnable");
                             }
                         } catch (Throwable error) {
-                            if (traced.add("tagError")) Log.i(TAG, "capture tag flag failed: " + error);
+                            if (remember(traced, "tagError", MAX_TRACED)) Log.i(TAG, "capture tag flag failed: " + error);
                         }
                     }
 
@@ -547,7 +547,7 @@ public final class PopFisheyeSupport {
                             Object request = XposedHelpers.getObjectField(tag, "mApsRequestTag");
                             if (request == null) return;
                             Object mode = XposedHelpers.getObjectField(request, "mModeName");
-                            if (traced.add("mode:" + mode)) Log.i(TAG, "capture mode=" + mode);
+                            if (remember(traced, "mode:" + mode, MAX_TRACED)) Log.i(TAG, "capture mode=" + mode);
                             // POP captures through the common config, so the request is not named
                             // retroCamera; the lens signal is what makes this a POP fish-eye shot.
                             if (!lensOn && !lensFromPreference()) return;
@@ -575,19 +575,19 @@ public final class PopFisheyeSupport {
                                         + ".FilterProcessKeySDK", classLoader),
                                     "RETRO_CCD_FISHEYE_OPEN");
                                 XposedHelpers.callMethod(request, "setParameter", ccdKey, Boolean.TRUE);
-                                if (traced.add("ccd:" + mode)) {
+                                if (remember(traced, "ccd:" + mode, MAX_TRACED)) {
                                     Log.i(TAG, "capture request carries RETRO_CCD_FISHEYE_OPEN = true");
                                 }
                             } catch (Throwable ccdError) {
-                                if (traced.add("ccdError")) {
+                                if (remember(traced, "ccdError", MAX_TRACED)) {
                                     Log.i(TAG, "ccd fisheye key failed: " + ccdError);
                                 }
                             }
-                            if (traced.add("capture:" + mode)) {
+                            if (remember(traced, "capture:" + mode, MAX_TRACED)) {
                                 Log.i(TAG, "capture metadata carries " + FISH_KEY + " = true");
                             }
                         } catch (Throwable error) {
-                            if (traced.add("captureError")) Log.i(TAG, "capture flag failed: " + error);
+                            if (remember(traced, "captureError", MAX_TRACED)) Log.i(TAG, "capture flag failed: " + error);
                         }
                     }
                 });
@@ -726,7 +726,21 @@ public final class PopFisheyeSupport {
         String text = (String) key;
         String lower = text.toLowerCase(java.util.Locale.ROOT);
         if (!lower.contains("fish") && !lower.contains("lens") && !lower.contains("retro")) return;
-        if (traced.add(text)) Log.i(TAG, "asked " + text + " = " + param.getResult());
+        if (remember(traced, text, MAX_TRACED)) Log.i(TAG, "asked " + text + " = " + param.getResult());
+    }
+
+    /** Debug-only deduplication with a hard cap, including a stream of vendor-generated keys. */
+    private static boolean remember(java.util.Set<String> values, String value, int limit) {
+        synchronized (values) {
+            if (!values.add(value)) return false;
+            while (values.size() > limit) {
+                java.util.Iterator<String> iterator = values.iterator();
+                if (!iterator.hasNext()) break;
+                iterator.next();
+                iterator.remove();
+            }
+            return true;
+        }
     }
 
     /** The stock mode-panel gate: the tile it turns on is never shown. */

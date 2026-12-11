@@ -34,18 +34,6 @@ if [ "$(id -u)" != "0" ]; then
     exit 1
 fi
 
-# The 卸载 button in the manager marks the module with this file. With it up, the 执行 press
-# means "finish the uninstall" -- MUSE's two-press flow (first press prepares, the second one
-# wipes everything): run the full cleanup instead of replaying the binds. Without the file the
-# 执行 button stays the everyday replay, which is what it is for.
-if [ -f "$MODDIR/remove" ]; then
-    echo "检测到模块已标记卸载 —— 第二次按压，执行完全清理"
-    in_init sh "$MODDIR/uninstall.sh" || exit 1
-    echo "清理完成：绑定已卸载，相机/相册数据已复原，设置应用已卸载"
-    echo "模块目录由 KernelSU 在下次重启删除；临时 root 设备可手动删除或直接重刷模块覆盖"
-    exit 0
-fi
-
 # The binds have to land in pid 1's mount namespace, otherwise only this shell sees them.
 in_init() {
     if command -v nsenter > /dev/null 2>&1 && [ -d /proc/1/ns/mnt ]; then
@@ -55,9 +43,32 @@ in_init() {
     fi
 }
 
+# The 卸载 button in the manager marks the module with this file. With it up, the 执行 press
+# means "finish the uninstall" -- MUSE's two-press flow (first press prepares, the second one
+# wipes everything): run the full cleanup instead of replaying the binds. Without the file the
+# 执行 button stays the everyday replay, which is what it is for.
+if [ -f "$MODDIR/remove" ]; then
+    echo "检测到模块已标记卸载 —— 第二次按压，执行完全清理"
+    if ! in_init sh "$MODDIR/uninstall.sh"; then
+        echo "完全清理解绑失败" >&2
+        exit 1
+    fi
+    echo "清理完成：绑定已卸载，相机/相册数据已复原"
+    if [ "${OMNICAM_PURGE_APP:-0}" = "1" ]; then
+        echo "设置应用已卸载（OMNICAM_PURGE_APP=1）"
+    else
+        echo "设置应用已保留，仅清空其数据（默认策略，保住 LSPosed 登记）"
+    fi
+    echo "模块目录由 KernelSU 在下次重启删除；临时 root 设备可手动删除或直接重刷模块覆盖"
+    exit 0
+fi
+
 if [ "$RELEASE" = 1 ]; then
     echo "releasing bindings"
-    in_init sh "$MODDIR/uninstall.sh"
+    if ! in_init sh "$MODDIR/uninstall.sh"; then
+        echo "解绑失败，模块未标记删除" >&2
+        exit 1
+    fi
     # Mark for removal so KernelSU finishes the job on the next start.
     : > "$MODDIR/remove"
     echo "module marked for removal; nothing is rebooted by this script"

@@ -36,6 +36,8 @@ public final class LeicaEngine {
 
     public static final String GALLERY_ASSET_DIR = "/data/user/0/com.coloros.gallery3d/files/watermark_master/leica";
     public static final String CAMERA_ASSET_DIR = "/data/user/0/com.oplus.camera/files/jiege/leica";
+    private static final int MAX_BITMAP_CACHE_ENTRIES = 12;
+    private static final long MAX_BITMAP_CACHE_BYTES = 32L * 1024 * 1024;
 
     private static final int GRAVITY_NONE = 0;
     private static final int GRAVITY_TOP = 1;
@@ -54,8 +56,11 @@ public final class LeicaEngine {
 
     private static final Map<String, StyleConfig> CONFIG_CACHE = new ConcurrentHashMap<>();
     private static final Map<String, Typeface> FONT_CACHE = new ConcurrentHashMap<>();
-    /** The Leica typeface (Leica Gothic), shared under the asset dir's fonts. */
-    private static final Map<String, Bitmap> BITMAP_CACHE = new ConcurrentHashMap<>();
+    private static final int MAX_CONFIG_CACHE_ENTRIES = 24;
+    private static final int MAX_FONT_CACHE_ENTRIES = 24;
+    /** Decoded overlay assets, bounded by both entries and decoded pixel bytes. */
+    private static final Map<String, Bitmap> BITMAP_CACHE =
+            new java.util.LinkedHashMap<>(16, 0.75f, true);
 
     private LeicaEngine() {}
 
@@ -546,6 +551,7 @@ public final class LeicaEngine {
 
             StyleConfig cfg = new StyleConfig(styleDir, raw, i18n, bgs, groups);
             CONFIG_CACHE.putIfAbsent(key, cfg);
+            trimCache(CONFIG_CACHE, MAX_CONFIG_CACHE_ENTRIES);
             return cfg;
         } catch (Throwable error) {
             Log.e(TAG, "failed loading style " + styleId, error);
@@ -1830,6 +1836,7 @@ public final class LeicaEngine {
                     : Typeface.createFromFile(file);
             if (built != null) {
                 FONT_CACHE.putIfAbsent(cacheKey, built);
+                trimCache(FONT_CACHE, MAX_FONT_CACHE_ENTRIES);
                 return built;
             }
         } catch (Throwable error) {
@@ -1840,23 +1847,45 @@ public final class LeicaEngine {
 
     private static Bitmap loadBitmap(File file) {
         String key = file.getAbsolutePath();
-        Bitmap cached = BITMAP_CACHE.get(key);
-        if (cached != null && !cached.isRecycled()) return cached;
-        try {
-            BitmapFactory.Options opts = new BitmapFactory.Options();
-            opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
-            Bitmap bmp = BitmapFactory.decodeFile(key, opts);
-            if (bmp != null) {
-                Bitmap prev = BITMAP_CACHE.putIfAbsent(key, bmp);
-                if (prev != null && !prev.isRecycled()) {
-                    bmp.recycle();
-                    return prev;
+        synchronized (BITMAP_CACHE) {
+            Bitmap cached = BITMAP_CACHE.get(key);
+            if (cached != null && !cached.isRecycled()) return cached;
+            BITMAP_CACHE.remove(key);
+            try {
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                Bitmap bmp = BitmapFactory.decodeFile(key, opts);
+                if (bmp != null) {
+                    BITMAP_CACHE.put(key, bmp);
+                    long bytes = 0;
+                    Iterator<Bitmap> values = BITMAP_CACHE.values().iterator();
+                    while (values.hasNext()) bytes += values.next().getByteCount();
+                    Iterator<Map.Entry<String, Bitmap>> entries =
+                            BITMAP_CACHE.entrySet().iterator();
+                    while (BITMAP_CACHE.size() > 1
+                            && (BITMAP_CACHE.size() > MAX_BITMAP_CACHE_ENTRIES
+                                || bytes > MAX_BITMAP_CACHE_BYTES)) {
+                        Map.Entry<String, Bitmap> eldest = entries.next();
+                        bytes -= eldest.getValue().getByteCount();
+                        entries.remove();
+                    }
+                    return bmp;
                 }
-                return bmp;
+            } catch (Throwable error) {
+                Log.e(TAG, "bitmap load failed: " + key, error);
             }
-        } catch (Throwable error) {
-            Log.e(TAG, "bitmap load failed: " + key, error);
+            return null;
         }
-        return null;
+    }
+
+    /** Bounds metadata caches keyed by user-selectable style directories and font files. */
+    private static void trimCache(Map<String, ?> cache, int limit) {
+        int excess = cache.size() - limit;
+        if (excess <= 0) return;
+        Iterator<?> keys = cache.keySet().iterator();
+        while (excess-- > 0 && keys.hasNext()) {
+            keys.next();
+            keys.remove();
+        }
     }
 }

@@ -28,8 +28,16 @@ namespace {
 
 constexpr char kTag[] = "LeicaCapture";
 constexpr int kM9 = 1, kM240 = 2, kM10r = 3;
-// How far the M9 firmware AWB's illuminant may sit from the frame's own before the frame's white is used.
-constexpr double kMaxAwbDeviation = 800.0;
+// How far a firmware AWB's illuminant may sit from the frame's own before the frame's point is used. This is also the
+// sensor-in-zoom guard: the crop / fused stream changes the window level, and a 494 K shift already renders this desk
+// silver / pale at 2X. The old 800 K limit let that frame through.
+constexpr double kMaxAwbDeviation = 400.0;
+// ProProc metadata and its pass can differ by one step of the ISP's CCM grid. The AWB gains are the stronger identifier
+// here: every zoom step gets its own frame statistics even when a digital crop keeps the output size unchanged.
+constexpr float kGainAbsTolerance = 0.02f;
+constexpr float kGainRelTolerance = 0.0075f;
+constexpr int kLuxTolerance = 8;
+constexpr auto kPassMaxAge = std::chrono::seconds(15);
 constexpr int kM9Windows = 19 * 29;     // the firmware lattice inside its 20 x 30 block grid
 constexpr int kM240Windows = 30 * 30;
 constexpr int kM10rWindows = 64 * 64;
@@ -104,7 +112,8 @@ struct Pass {
     std::array<float, 3> gain;
     float ispGain;
     bool luxBlend;
-    int model, width, height;
+    int model, width, height, luxIndex;
+    std::chrono::steady_clock::time_point at;
     std::vector<float> windows;
 };
 
@@ -279,6 +288,24 @@ const M10rData &m10rData() {
     return data;
 }
 
+const char *modelName(int model) {
+    return model == kM9 ? "M9" : model == kM240 ? "M240" : model == kM10r ? "M10-R" : "Leica";
+}
+
+// A crop can make the firmware AWB lock onto a warm object filling the frame even though the camera's own metadata CCT
+// has not changed. Do not replace that bad result with another plane point: the M240 / M10-R Kelvin points are not the
+// frame's profile white and render the desk silver at telephoto crop stops. Reject the point instead; the Leica style
+// then follows the frame's own white, exactly as an unbaked preview does.
+bool acceptSolvedPoint(int model, const mastercolor::Key &key, const leicawb::Vec3 &white) {
+    double solvedCct = 0, solvedDuv = 0;
+    leicawb::cctDuv(white, solvedCct, solvedDuv);
+    if (!(key.cct > 0) || std::fabs(solvedCct - key.cct) <= kMaxAwbDeviation) return true;
+    __android_log_print(ANDROID_LOG_WARN, kTag,
+                        "%s AWB %.0fK is %.0fK from the frame's %dK: rejecting the plane point and following the frame white",
+                        modelName(model), solvedCct, std::fabs(solvedCct - key.cct), key.cct);
+    return false;
+}
+
 // The model's AWB on scene-referred sensor RGB windows (the frame's 18 % grey at 0.18), run once on the windows bridged under the scene
 // light: the frame's own white (its AWB gains on the sensor RGB, as the "frame" mode). bv: the frame's AEC BV (aecFrameBv).
 bool solve(int model, const leicawb::Profile &src, const float *windows, const mastercolor::Key &key, double bv,
@@ -294,19 +321,7 @@ bool solve(int model, const leicawb::Profile &src, const float *windows, const m
         leicawb::M9Result r = leicawb::m9Auto(src, m9.profile, m9.awb, windows, windows + size_t(kM9Windows) * 3, scene, k, bvQ8, true,
                                               leicawb::kM9ReferenceBody, 0, hsmRounds);
         white = m9.profile.whiteOfNeutral({1.0 / r.gain[0], 1.0 / r.gain[1], 1.0 / r.gain[2]}), x = r.x, y = r.y;
-        // The M9's AWB is level sensitive and on this build can land far from the frame's own white; that renders
-        // cold. Past kMaxAwbDeviation the frame's own white is used as the plane point (leicawb::m9Camera).
-        double solvedCct = 0, solvedDuv = 0;
-        leicawb::cctDuv(white, solvedCct, solvedDuv);
-        if (key.cct > 0 && std::fabs(solvedCct - key.cct) > kMaxAwbDeviation) {
-            const leicawb::M9Result own = leicawb::m9Camera(src, m9.profile, m9.awb,
-                                                            {double(frameGain[1]) / frameGain[0], 1.0, double(frameGain[1]) / frameGain[2]},
-                                                            leicawb::kM9ReferenceBody);
-            __android_log_print(ANDROID_LOG_INFO, kTag, "M9 AWB %.0fK is %.0fK from the frame's %dK: using the frame's white (plane %d,%d)",
-                                solvedCct, std::fabs(solvedCct - key.cct), key.cct, own.x, own.y);
-            white = own.white, x = own.x, y = own.y;
-        }
-        return true;
+        return acceptSolvedPoint(model, key, white);
     }
     if (model == kM240) {
         const M240Data &m240 = m240Data();
@@ -315,7 +330,7 @@ bool solve(int model, const leicawb::Profile &src, const float *windows, const m
         const leicawb::M240AwbResult r = leicawb::m240Auto(src, m240.profile, m240.awb, windows, scene, k, bvQ8, hsmRounds);
         if (r.gains[0] <= 0 || r.gains[2] <= 0) return false;
         white = m240.profile.whiteOfNeutral(r.neutral), x = r.x, y = r.y;
-        return true;
+        return acceptSolvedPoint(model, key, white);
     }
     if (model == kM10r) {
         const M10rData &m10r = m10rData();
@@ -324,7 +339,7 @@ bool solve(int model, const leicawb::Profile &src, const float *windows, const m
         const leicawb::M10rAwbResult r = leicawb::m10rAuto(src, m10r.profile, m10r.fw, m10r.awb, windows, scene, k, bvQ8, hsmRounds);
         if (r.gains[0] <= 0 || r.gains[2] <= 0) return false;
         white = r.white, x = r.x, y = r.y;
-        return true;
+        return acceptSolvedPoint(model, key, white);
     }
     return false;
 }
@@ -387,10 +402,12 @@ void leicaCaptureProProc(void *engine, const CaptureKernelArgs &builder, const s
     Api api(engine);
     void *queue = field<void *>(engine, 0x50);
     Pass pass{};
+    pass.at = std::chrono::steady_clock::now();
     if (!clOk(api.read(queue, scalar<void *>(args[17]), 1, 0, sizeof(float) * 9, pass.ccm.data(), 0, nullptr, nullptr), "leica read CCM")) return;
     // The gains ProProc applies to this source (redGain, 1, blueGain): the frame's white balance on the sensor RGB.
     pass.gain = {scalar<float>(args[12]), 1.0f, scalar<float>(args[13])};
     pass.ispGain = scalar<float>(args[15]);
+    pass.luxIndex = scalar<int>(args[16]);
     pass.luxBlend = scalar<int>(args[16]) > 280;
     pass.model = leicaAwbModel(look, params);
     pass.width = int(global[0]), pass.height = scalar<int>(args[layout.height]);
@@ -495,85 +512,139 @@ double aecFrameBv(const uint8_t *info, size_t size) {
     return std::isfinite(bv) ? double(bv) : NAN;
 }
 
-bool leicaCaptureFrame(const mastercolor::Key &frameKey, double bv, LeicaFrame &out) {
+bool leicaCaptureFrame(const mastercolor::Key &frameKey, double bv, int width, int height, int luxIndex, bool hasPreviewPoint,
+                       int previewX, int previewY, LeicaFrame &out) {
+    out.ccm = frameKey.ccm;
+    out.gain = frameKey.cameraGain;
+    out.hasPoint = false;
+    const int model = leicaAwbModel(frameKey.look, frameKey.params);
+
     Pass pass;
+    bool havePass = false;
     {
         std::lock_guard<std::mutex> lock(mutex);
         const Pass *found = nullptr;
-        for (size_t i = passes.size(); i-- > 0 && !found;) {
-            bool near = true;
-            for (int c = 0; c < 9 && near; c++) near = std::fabs(passes[i].ccm[c] - frameKey.ccm[c]) <= kCcmStep * 1.01f;
-            if (near) found = &passes[i];
+        double bestScore = 0;
+        const auto now = std::chrono::steady_clock::now();
+        const bool validFrameGain = frameKey.cameraGain[0] > 0 && frameKey.cameraGain[1] > 0 && frameKey.cameraGain[2] > 0;
+        for (size_t i = passes.size(); i-- > 0;) {
+            const Pass &candidate = passes[i];
+            // ProProc works on its own intermediate size, while the final main image is always normalised to the
+            // capture size. Their dimensions therefore cannot identify a frame. The model, AWB gains, CCM and
+            // exposure level can: they change with the physical source and with every zoom/crop decision.
+            if (candidate.model != model ||
+                std::abs(candidate.luxIndex - luxIndex) > kLuxTolerance || now - candidate.at > kPassMaxAge || !validFrameGain)
+                continue;
+            bool ccmNear = true;
+            for (int c = 0; c < 9 && ccmNear; c++)
+                ccmNear = std::fabs(candidate.ccm[c] - frameKey.ccm[c]) <= kCcmStep * 1.01f;
+            if (!ccmNear) continue;
+            bool gainNear = true;
+            for (int c = 0; c < 3 && gainNear; c++) {
+                const float tolerance = std::max(kGainAbsTolerance, std::fabs(frameKey.cameraGain[c]) * kGainRelTolerance);
+                gainNear = std::fabs(candidate.gain[c] - frameKey.cameraGain[c]) <= tolerance;
+            }
+            if (!gainNear) continue;
+            double score = 0;
+            for (int c = 0; c < 9; c++) score += std::fabs(candidate.ccm[c] - frameKey.ccm[c]) / kCcmStep;
+            for (int c = 0; c < 3; c++) {
+                const float tolerance = std::max(kGainAbsTolerance, std::fabs(frameKey.cameraGain[c]) * kGainRelTolerance);
+                score += std::fabs(candidate.gain[c] - frameKey.cameraGain[c]) / tolerance;
+            }
+            score += double(std::abs(candidate.luxIndex - luxIndex)) / kLuxTolerance;
+            if (candidate.luxBlend != frameKey.luxBlend) score += 0.25;
+            // Walking backwards keeps the newest pass when two candidates score exactly the same.
+            if (!found || score < bestScore) found = &candidate, bestScore = score;
         }
-        if (!found) return false;
-        pass = *found;
+        if (found) pass = *found, havePass = true;
     }
-    out.ccm = pass.ccm;
-    out.gain = pass.gain;
-    out.hasPoint = false;
-    const int model = leicaAwbModel(frameKey.look, frameKey.params);
+    if (havePass) {
+        out.ccm = pass.ccm;
+        out.gain = pass.gain;
+        __android_log_print(ANDROID_LOG_INFO, kTag,
+                            "%s ProProc pass accepted for %dx%d lux %d: frame gain (%.4f, %.4f), pass %dx%d lux %d gain (%.4f, %.4f)",
+                            modelName(model), width, height, luxIndex, frameKey.cameraGain[0], frameKey.cameraGain[2], pass.width,
+                            pass.height, pass.luxIndex, pass.gain[0], pass.gain[2]);
+    } else if (model) {
+        __android_log_print(ANDROID_LOG_WARN, kTag,
+                            "%s ProProc pass rejected for %dx%d lux %d: frame gain (%.4f, %.4f), using this frame's metadata and point",
+                            modelName(model), width, height, luxIndex, frameKey.cameraGain[0], frameKey.cameraGain[2]);
+    }
     if (!model) return true;
-    if (pass.model != model || pass.windows.empty()) {
-        __android_log_print(ANDROID_LOG_ERROR, kTag, "ProProc pass of the capture has no %s windows",
-                            model == kM9 ? "M9" : model == kM240 ? "M240" : "M10-R");
-        return true;
-    }
+
     // Exposure: ProProc's linear light is CCM * AWB * (source * ISP gain); the master engine puts the frame's 18 % grey at 0.18 through its
     // front stage, so the source times ispGain * 0.18 / greyY is the scene-referred sensor RGB of the dual-DCP bridge.
     mastercolor::Key key = frameKey;
     key.path = mastercolor::Path::Main;
-    key.ccm = pass.ccm;
-    key.luxBlend = pass.luxBlend;
-    double greyY = 0;
+    key.ccm = out.ccm;
+    key.cameraGain = out.gain;
+    if (havePass) key.luxBlend = pass.luxBlend;
     leicawb::Profile src;
-    if (!mastercolor::sceneGreyLuminance(key, greyY) || !(greyY > 0) || !mastercolor::sceneLensProfile(key.lens, src)) {
-        __android_log_print(ANDROID_LOG_ERROR, kTag, "capture AWB: no scene profile for lens '%s'", key.lens.c_str());
-        return true;
-    }
-    const double toScene = double(pass.ispGain) * 0.18 / greyY;
-    std::vector<float> windows(pass.windows.size());
-    for (size_t i = 0; i < windows.size(); i++) windows[i] = float(pass.windows[i] * toScene);
-    {
-        // Diagnostic: the windows as the solver gets them, and a coarse map of the R/G lattice.
-        static std::chrono::steady_clock::time_point lastLog{};
-        const auto nowTp = std::chrono::steady_clock::now();
-        if (nowTp - lastLog > std::chrono::seconds(2)) {
-            lastLog = nowTp;
-            const size_t count = windows.size() / 3;
-            double mean[3] = {0, 0, 0};
-            for (size_t w = 0; w < count; w++)
-                for (int c = 0; c < 3; c++) mean[c] += windows[3 * w + size_t(c)];
-            for (int c = 0; c < 3; c++) mean[c] /= double(count ? count : 1);
-            __android_log_print(ANDROID_LOG_INFO, kTag, "windows=%zu mean=%.4f/%.4f/%.4f max=%.4f", count, mean[0], mean[1], mean[2],
-                                *std::max_element(windows.begin(), windows.end()));
-            if (model == kM9) {
-                static const char *ramp = " .:-=+*#%@";
-                for (int row = 0; row < 19; row += 2) {
-                    char line[32];
-                    int at = 0;
-                    for (int col = 0; col < 29; col += 2) {
-                        const size_t w = size_t(row) * 58 + size_t(col);
-                        const double lum = 0.299 * windows[3 * w] + 0.587 * windows[3 * w + 1] + 0.114 * windows[3 * w + 2];
-                        int level = int(lum * 9.99);
-                        line[at++] = ramp[level < 0 ? 0 : level > 9 ? 9 : level];
+    const bool haveLens = mastercolor::sceneLensProfile(key.lens, src);
+    bool havePoint = false;
+    double greyY = 0;
+    if (havePass && !pass.windows.empty() && haveLens &&
+        mastercolor::sceneGreyLuminance(key, greyY) && greyY > 0) {
+        const double toScene = double(pass.ispGain) * 0.18 / greyY;
+        std::vector<float> windows(pass.windows.size());
+        for (size_t i = 0; i < windows.size(); i++) windows[i] = float(pass.windows[i] * toScene);
+        {
+            // Diagnostic: the windows as the solver gets them, and a coarse map of the R/G lattice.
+            static std::chrono::steady_clock::time_point lastLog{};
+            const auto nowTp = std::chrono::steady_clock::now();
+            if (nowTp - lastLog > std::chrono::seconds(2)) {
+                lastLog = nowTp;
+                const size_t count = windows.size() / 3;
+                double mean[3] = {0, 0, 0};
+                for (size_t w = 0; w < count; w++)
+                    for (int c = 0; c < 3; c++) mean[c] += windows[3 * w + size_t(c)];
+                for (int c = 0; c < 3; c++) mean[c] /= double(count ? count : 1);
+                __android_log_print(ANDROID_LOG_INFO, kTag, "windows=%zu mean=%.4f/%.4f/%.4f max=%.4f", count, mean[0], mean[1],
+                                    mean[2], *std::max_element(windows.begin(), windows.end()));
+                if (model == kM9) {
+                    static const char *ramp = " .:-=+*#%@";
+                    for (int row = 0; row < 19; row += 2) {
+                        char line[32];
+                        int at = 0;
+                        for (int col = 0; col < 29; col += 2) {
+                            const size_t w = size_t(row) * 58 + size_t(col);
+                            const double lum = 0.299 * windows[3 * w] + 0.587 * windows[3 * w + 1] + 0.114 * windows[3 * w + 2];
+                            int level = int(lum * 9.99);
+                            line[at++] = ramp[level < 0 ? 0 : level > 9 ? 9 : level];
+                        }
+                        line[at] = 0;
+                        __android_log_print(ANDROID_LOG_INFO, kTag, "cap map %s", line);
                     }
-                    line[at] = 0;
-                    __android_log_print(ANDROID_LOG_INFO, kTag, "cap map %s", line);
                 }
             }
         }
+        const auto start = std::chrono::steady_clock::now();
+        leicawb::Vec3 white{};
+        havePoint = solve(model, src, windows.data(), key, bv, false, out.gain, white, out.x, out.y);
+        if (havePoint) {
+            out.hasPoint = true;
+            double cct, duv;
+            leicawb::cctDuv(white, cct, duv);
+            __android_log_print(ANDROID_LOG_INFO, kTag,
+                                "%s AWB %dx%d lens=%s frame %dK gain (%.4f, %.4f) BV %.2f toScene %.3f -> plane (%d,%d) %.0fK Duv %+.4f, %lld ms",
+                                modelName(model), pass.width, pass.height, key.lens.c_str(), key.cct, out.gain[0], out.gain[2], bv,
+                                toScene, out.x, out.y, cct, duv,
+                                (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+        }
     }
-    const auto start = std::chrono::steady_clock::now();
-    leicawb::Vec3 white{};
-    if (!solve(model, src, windows.data(), key, bv, false, pass.gain, white, out.x, out.y)) return true;
-    out.hasPoint = true;
-    double cct, duv;
-    leicawb::cctDuv(white, cct, duv);
-    __android_log_print(ANDROID_LOG_INFO, kTag,
-                        "%s AWB %dx%d lens=%s frame %dK gain (%.4f, %.4f) BV %.2f toScene %.3f -> plane (%d,%d) %.0fK Duv %+.4f, %lld ms",
-                        model == kM9 ? "M9" : model == kM240 ? "M240" : "M10-R", pass.width, pass.height, key.lens.c_str(), key.cct, pass.gain[0], pass.gain[2], bv, toScene,
-                        out.x, out.y, cct, duv,
-                        (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+    if (!havePoint) {
+        if (hasPreviewPoint) {
+            out.x = previewX, out.y = previewY, out.hasPoint = true;
+            __android_log_print(ANDROID_LOG_INFO, kTag,
+                                "%s preview point %dx%d lens=%s frame %dK gain (%.4f, %.4f) -> plane (%d,%d)",
+                                modelName(model), width, height, key.lens.c_str(), key.cct, out.gain[0], out.gain[2], previewX,
+                                previewY);
+        } else {
+            __android_log_print(ANDROID_LOG_INFO, kTag,
+                                "%s frame white %dx%d lens=%s frame %dK gain (%.4f, %.4f): no firmware plane point",
+                                modelName(model), width, height, key.lens.c_str(), key.cct, out.gain[0], out.gain[2]);
+        }
+    }
     return true;
 }
 

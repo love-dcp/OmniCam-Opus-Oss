@@ -10,11 +10,13 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.lang.ref.WeakReference;
 import java.util.WeakHashMap;
-import java.util.concurrent.ConcurrentHashMap;
 import local.jiege.hook.common.Log;
 
 /**
@@ -64,15 +66,22 @@ public final class GrEffectValues {
     private static int refusals;
     private static volatile boolean watching;
     private static volatile String lastSet;
+    private static final android.os.Handler POLLER =
+        new android.os.Handler(android.os.Looper.getMainLooper());
 
     /** parameter name (the row's label resource) -> the panel that carries it. */
-    private static final Map<String, Panel> named = new ConcurrentHashMap<>();
+    private static final Map<String, WeakReference<Panel>> named =
+        Collections.synchronizedMap(new java.util.concurrent.ConcurrentHashMap<>());
     // Keyed by vendor objects (the panel and its listener). Those hold the row table, which holds
     // views, which hold the activity: strong keys kept one whole GR page alive for every rebind.
     // Weak keys let the panel go with its activity; the values only ever point back into the same
     // graph, so nothing keeps a collected key's Panel reachable.
-    private static final Map<Object, Panel> panels = Collections.synchronizedMap(new WeakHashMap<>());
-    private static final Map<Object, Panel> listeners = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<Object, WeakReference<Panel>> panels = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<Object, WeakReference<Panel>> listeners =
+        Collections.synchronizedMap(new WeakHashMap<>());
+    /** The listener method is shared by every panel; hook it once instead of stacking callbacks. */
+    private static final Set<Method> dragHooked =
+        Collections.synchronizedSet(new HashSet<Method>());
     private static int drags;
 
     private GrEffectValues() {}
@@ -128,7 +137,8 @@ public final class GrEffectValues {
             if (++refusals <= 12) Log.i(TAG, "no row table on " + listener.getClass().getName());
             return;
         }
-        if (panels.containsKey(panel)) return;
+        if (bound(panels.get(panel)) != null) return;
+        panels.remove(panel);
 
         Class<?> rowType = rows.get(0).getClass();
         Field keyField = fieldOfType(rowType, DATA_KEY);
@@ -165,8 +175,8 @@ public final class GrEffectValues {
         Method drag = intCallback(listener.getClass());
         Panel wiring = new Panel(panel, rows, intFields(rowType), keyField, valueField, owners,
             listener, drag, rowList, holders, holderRow, onClick, labelField, resources);
-        panels.put(panel, wiring);
-        listeners.put(listener, wiring);
+        panels.put(panel, new WeakReference<>(wiring));
+        listeners.put(listener, new WeakReference<>(wiring));
         watchDrag(wiring);
         Log.i(TAG, "gr panel bound: " + rows.size() + " rows, value=" + name(valueField)
             + ", row list=" + (rowList == null ? "no" : rowList.getClass().getSimpleName()
@@ -181,7 +191,7 @@ public final class GrEffectValues {
             // index, and driving it switches styles and drags the style list up over the picture.
             // Styles are chosen on the camera's own strip, so this row stays out of the list.
             if (STYLE_ROW.equals(parameter)) continue;
-            named.put(parameter, wiring);
+            named.put(parameter, new WeakReference<>(wiring));
             wiring.rows.put(parameter, entry.getKey());
             wiring.order.put(entry.getKey(), parameter);
             Log.i(TAG, "  " + entry.getKey() + " " + parameter + " = "
@@ -199,22 +209,34 @@ public final class GrEffectValues {
     private static void watchSet() {
         if (watching) return;
         watching = true;
-        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
-            GrEffectValues::pollSet, 1000);
+        Runnable update = () -> {
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                checkSet();
+            } else {
+                POLLER.post(GrEffectValues::checkSet);
+            }
+        };
+        checkSet();
+        if (!local.jiege.hook.common.Props.addChangeCallback(update)) {
+            POLLER.postDelayed(GrEffectValues::pollSet, 2000);
+        }
     }
 
-    private static void pollSet() {
+    private static void checkSet() {
         try {
             String raw = readProp(SET_PROP);
-            if (raw != null && !raw.isEmpty() && !raw.equals(lastSet) && !named.isEmpty()) {
+            if (raw != null && !raw.isEmpty() && !raw.equals(lastSet) && available()) {
                 lastSet = raw;
                 applySet();
             }
         } catch (Throwable error) {
             Log.e(TAG, "poll failed", error);
         }
-        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
-            GrEffectValues::pollSet, 1000);
+    }
+
+    private static void pollSet() {
+        checkSet();
+        POLLER.postDelayed(GrEffectValues::pollSet, 2000);
     }
 
     /**
@@ -222,21 +244,24 @@ public final class GrEffectValues {
      * the scale comes from the camera rather than from a guess. Read-only: the gesture is untouched.
      */
     private static void watchDrag(final Panel wiring) {
-        if (wiring.drag == null) return;
+        if (wiring.drag == null || !dragHooked.add(wiring.drag)) return;
         try {
             XposedBridge.hookMethod(wiring.drag, new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
-                    wiring.before = snapshotTable(wiring);
+                    Panel current = bound(listeners.get(param.thisObject));
+                    if (current != null) current.before = snapshotTable(current);
                 }
 
                 @Override protected void afterHookedMethod(MethodHookParam param) {
                     try {
-                        Object[] before = wiring.before;
-                        Object[] after = snapshotTable(wiring);
+                        Panel current = bound(listeners.get(param.thisObject));
+                        if (current == null) return;
+                        Object[] before = current.before;
+                        Object[] after = snapshotTable(current);
                         if (before == null || ++drags > 150) return;
                         int arg = param.args.length == 1 && param.args[0] instanceof Integer
                             ? (Integer) param.args[0] : Integer.MIN_VALUE;
-                        Log.i(TAG, "drag arg=" + arg + " " + diff(wiring, before, after));
+                        Log.i(TAG, "drag arg=" + arg + " " + diff(current, before, after));
                     } catch (Throwable ignored) {
                         // never let a diagnostic break the gesture
                     }
@@ -286,7 +311,8 @@ public final class GrEffectValues {
         } catch (Throwable error) {
             return;
         }
-        if (!named.containsKey(parameter)) {
+        Panel wiring = panel(parameter);
+        if (wiring == null) {
             Log.i(TAG, "prop set waiting for " + parameter + "; known: " + named.keySet());
             return;
         }
@@ -348,7 +374,7 @@ public final class GrEffectValues {
         }
         String parameter = readProp(PARAM_PROP);
         if (parameter == null || parameter.isEmpty()) parameter = "camera_gr_saturation";
-        Panel wiring = named.get(parameter);
+        Panel wiring = panel(parameter);
         if (wiring == null) {
             Log.i(TAG, "test waiting for " + parameter + "; known: " + named.keySet());
             return;
@@ -362,12 +388,12 @@ public final class GrEffectValues {
             Log.i(TAG, "test drive gave up on " + parameter);
             return;
         }
-        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
-            GrEffectValues::applyTest, 250);
+        POLLER.postDelayed(GrEffectValues::applyTest, 250);
     }
 
     /** True once the GR panel has been built and its parameters are known. */
     public static boolean available() {
+        prune();
         return !named.isEmpty();
     }
 
@@ -425,9 +451,33 @@ public final class GrEffectValues {
         return Math.max(0, view.getWidth()) * Math.max(0, view.getHeight());
     }
 
+    private static Panel bound(WeakReference<Panel> reference) {
+        return reference == null ? null : reference.get();
+    }
+
+    private static Panel panel(String parameter) {
+        WeakReference<Panel> reference = named.get(parameter);
+        Panel wiring = bound(reference);
+        if (reference != null && wiring == null) named.remove(parameter, reference);
+        return wiring;
+    }
+
+    /** Drops parameter entries whose panel and activity have gone away. */
+    private static void prune() {
+        List<String> stale = new ArrayList<>();
+        synchronized (named) {
+            for (Map.Entry<String, WeakReference<Panel>> entry : named.entrySet()) {
+                if (entry.getValue().get() == null) stale.add(entry.getKey());
+            }
+        }
+        for (String key : stale) named.remove(key);
+    }
+
     private static Panel latest() {
         Panel best = null;
-        for (Panel wiring : named.values()) {
+        prune();
+        for (WeakReference<Panel> reference : named.values()) {
+            Panel wiring = bound(reference);
             if (wiring == null || wiring.table.isEmpty()) continue;
             if (best == null || wiring.table.size() > best.table.size()) best = wiring;
         }
@@ -451,7 +501,12 @@ public final class GrEffectValues {
     }
 
     public static Map<String, Object> parameters() {
-        return new LinkedHashMap<>(named);
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (Map.Entry<String, WeakReference<Panel>> entry : named.entrySet()) {
+            Panel wiring = bound(entry.getValue());
+            if (wiring != null) out.put(entry.getKey(), wiring);
+        }
+        return out;
     }
 
     /**
@@ -460,7 +515,7 @@ public final class GrEffectValues {
      * row list is not usable.
      */
     public static boolean set(String parameter, int value) {
-        Panel wiring = named.get(parameter);
+        Panel wiring = panel(parameter);
         Integer index = wiring == null ? null : wiring.rows.get(parameter);
         if (wiring == null || index == null) return false;
         if (wiring.drag != null && select(wiring, index)) {
@@ -574,7 +629,7 @@ public final class GrEffectValues {
 
     /** The parameter's current value, or Integer.MIN_VALUE while it is not known yet. */
     public static int get(String parameter) {
-        Panel wiring = named.get(parameter);
+        Panel wiring = panel(parameter);
         Integer index = wiring == null ? null : wiring.rows.get(parameter);
         if (wiring == null || wiring.value == null || index == null) return Integer.MIN_VALUE;
         Object row = wiring.table.get(index);

@@ -5,6 +5,7 @@ import android.os.Looper;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import local.jiege.hook.common.Log;
 import local.jiege.hook.common.Props;
@@ -41,8 +42,11 @@ public final class GrToneParams {
     private static final String ENABLE = "persist.omnicam.grtone";
     private static final String SATURATION = "persist.omnicam.grsat";
     private static final String HUE = "persist.omnicam.grhue";
+    /** Diagnostic escape hatch: 0 skips only the APS master-key publish, not local LUT stages. */
+    private static final String MASTER_KEYS = "persist.omnicam.grkeys";
     private static final int UNSET = Integer.MIN_VALUE;
-    private static final long POLL_MS = 400;
+    /** Only used if this ColorOS build does not expose the property-change callback. */
+    private static final long FALLBACK_POLL_MS = 2000;
 
     private static ClassLoader loader;
     /** Lut3dDataManager holds the combined-LUT inputs (x, y, saturation, hue, ...). */
@@ -53,7 +57,7 @@ public final class GrToneParams {
     private static Object hueKey;
     private static boolean keysMissing;
     /** The GR mode the rows last arrived on: what the property poller drives. */
-    private static volatile Object mode;
+    private static volatile WeakReference<Object> mode = new WeakReference<>(null);
     private static int polledSaturation = UNSET;
     private static int polledHue = UNSET;
     /** The combined preview table as the camera built it, before the GR saturation stage. */
@@ -61,6 +65,7 @@ public final class GrToneParams {
     /** Fingerprint of the table this class last produced, so a no-op rebuild is recognised. */
     private static int lastOutput;
     private static volatile boolean wasGr;
+    private static volatile boolean watchingProperties;
 
     /** Measurement switch: skips the module's own saturation stage so the camera's row can be measured alone. */
     private static boolean stageOff() {
@@ -94,8 +99,32 @@ public final class GrToneParams {
         hook("x2", "A", true, true);
         hook("e6", "u", false, false);
         hookRebuild();
-        poll();
+        watchProperties();
         Log.i(TAG, "GR saturation/hue transport installed");
+    }
+
+    private static void watchProperties() {
+        if (watchingProperties) return;
+        watchingProperties = true;
+        final Handler main = new Handler(Looper.getMainLooper());
+        Runnable check = () -> {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                checkProperties();
+            } else {
+                main.post(GrToneParams::checkProperties);
+            }
+        };
+        checkProperties();
+        if (!Props.addChangeCallback(check)) poll();
+    }
+
+    private static void checkProperties() {
+        try {
+            step(SATURATION, "x2", true);
+            step(HUE, "e6", false);
+        } catch (Throwable error) {
+            Log.e(TAG, "property update failed", error);
+        }
     }
 
     private static void hook(String method, final String apply, final boolean withReload,
@@ -108,7 +137,7 @@ public final class GrToneParams {
                     try {
                         Object current = param.thisObject;
                         if (!isGr(current)) return;
-                        mode = current;
+                        mode = new WeakReference<>(current);
                         int value = (Integer) param.args[0];
                         // The GR tone tree's Sat axis only moves the SC table's luminance curve, so the
                         // picture needs a colour stage of our own: MasterLutSlots applies one to the
@@ -119,9 +148,15 @@ public final class GrToneParams {
                             if (withReload) XposedHelpers.callMethod(manager, apply, value, true);
                             else XposedHelpers.callMethod(manager, apply, value);
                         }
-                        publish(current, saturation ? key(true) : key(false), value);
-                        Log.i(TAG, (saturation ? "saturation" : "hue") + " = " + value
-                            + " -> lut=" + (manager != null) + probe(manager));
+                        if (masterKeysOff()) {
+                            Log.i(TAG, (saturation ? "saturation" : "hue") + " = " + value
+                                + " -> lut=" + (manager != null) + probe(manager)
+                                + ", master key skipped by grkeys=0");
+                        } else {
+                            publish(current, saturation ? key(true) : key(false), value);
+                            Log.i(TAG, (saturation ? "saturation" : "hue") + " = " + value
+                                + " -> lut=" + (manager != null) + probe(manager));
+                        }
                     } catch (Throwable error) {
                         Log.e(TAG, "GR " + apply + " dispatch failed", error);
                     }
@@ -228,15 +263,10 @@ public final class GrToneParams {
         final Handler handler = new Handler(Looper.getMainLooper());
         handler.postDelayed(new Runnable() {
             @Override public void run() {
-                try {
-                    step(SATURATION, "x2", true);
-                    step(HUE, "e6", false);
-                } catch (Throwable error) {
-                    Log.e(TAG, "property poll failed", error);
-                }
-                handler.postDelayed(this, POLL_MS);
+                checkProperties();
+                handler.postDelayed(this, FALLBACK_POLL_MS);
             }
-        }, POLL_MS);
+        }, FALLBACK_POLL_MS);
     }
 
     private static void step(String property, String method, boolean saturation) {
@@ -248,7 +278,8 @@ public final class GrToneParams {
             wanted = 0;
         }
         if (saturation ? wanted == polledSaturation : wanted == polledHue) return;
-        Object current = mode;
+        WeakReference<Object> reference = mode;
+        Object current = reference == null ? null : reference.get();
         if (current == null || !isGr(current)) return;
         if (saturation) polledSaturation = wanted; else polledHue = wanted;
         try {
@@ -303,6 +334,10 @@ public final class GrToneParams {
             Log.e(TAG, "master keys unavailable", error);
         }
         return saturation ? saturationKey : hueKey;
+    }
+
+    private static boolean masterKeysOff() {
+        return "0".equals(Props.get(MASTER_KEYS, "1"));
     }
 
     /** The same preview-key write the vibe branch does, on the mode's own data manager. */

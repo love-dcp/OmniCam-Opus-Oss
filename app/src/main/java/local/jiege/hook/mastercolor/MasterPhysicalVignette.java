@@ -118,6 +118,7 @@ public final class MasterPhysicalVignette {
 
     private static volatile ShortBuffer vigLutHalf;
     private static final Map<Long, Integer> vigTexByContext = new ConcurrentHashMap<>();
+    private static final java.util.ArrayDeque<Long> vigContexts = new java.util.ArrayDeque<>();
 
     private static volatile Object photoRatioKey;
     private static volatile boolean photoRatioLookupFailed;
@@ -127,6 +128,8 @@ public final class MasterPhysicalVignette {
     private static volatile boolean loggedState;
 
     private static final Map<Long, Map<Integer, Uniforms>> uniformsByContext = new ConcurrentHashMap<>();
+    private static final java.util.ArrayDeque<Long> uniformContexts = new java.util.ArrayDeque<>();
+    private static final int MAX_GL_CONTEXTS = 8;
 
     private MasterPhysicalVignette() {}
 
@@ -241,6 +244,7 @@ public final class MasterPhysicalVignette {
                 long ctx = currentContextHandle();
                 if (program <= 0 || ctx == 0L) return;
                 Map<Integer, Uniforms> byProg = uniformsByContext.computeIfAbsent(ctx, k -> new ConcurrentHashMap<>());
+                rememberContext(uniformsByContext, uniformContexts, ctx);
                 Uniforms u = byProg.get(program);
                 if (u == null) {
                     u = new Uniforms(program);
@@ -272,7 +276,10 @@ public final class MasterPhysicalVignette {
                         long ctx = currentContextHandle();
                         if (boxed != null && boxed > 0 && ctx != 0L) {
                             Map<Integer, Uniforms> byProg = uniformsByContext.get(ctx);
-                            if (byProg != null) byProg.remove(boxed);
+                            if (byProg != null) {
+                                byProg.remove(boxed);
+                                if (byProg.isEmpty()) uniformsByContext.remove(ctx, byProg);
+                            }
                         }
                     } catch (Throwable ignored) {
                     }
@@ -377,6 +384,7 @@ public final class MasterPhysicalVignette {
 
     private static int bindVigTexture(long ctx) {
         if (ctx == 0L) return 0;
+        rememberContext(vigTexByContext, vigContexts, ctx);
         Integer existing = vigTexByContext.get(ctx);
         if (existing != null && existing > 0) {
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + VIG_TEX_UNIT);
@@ -405,6 +413,18 @@ public final class MasterPhysicalVignette {
         }
         GLES20.glActiveTexture(prevActive[0]);
         return texId;
+    }
+
+    /**
+     * Context handles are recycled by EGL. The maps only cache bookkeeping whose GL objects belong to that
+     * context, so bounding them prevents a long-running camera session from retaining one entry per old context.
+     */
+    private static void rememberContext(Map<Long, ?> contexts, java.util.ArrayDeque<Long> order, long ctx) {
+        synchronized (order) {
+            order.remove(ctx);
+            order.addLast(ctx);
+            while (order.size() > MAX_GL_CONTEXTS) contexts.remove(order.removeFirst());
+        }
     }
 
     private static void applyUniforms(Uniforms u, long ctx, ClassLoader classLoader) {

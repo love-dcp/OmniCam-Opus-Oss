@@ -122,10 +122,15 @@ public final class SoftLight {
     }
 
     private static volatile float lastFocalMm = -1f;
+    private static volatile float lastReportedZoom = -1f;
 
     private static void reportZoom(Symbols symbols, float zoom) throws Throwable {
         if (!(zoom > 0f)) return;
         float focal = ZoomFocal.millimetres(symbols, zoom);
+        if (Math.abs(zoom - lastReportedZoom) >= 0.005f) {
+            lastReportedZoom = zoom;
+            Log.i(TAG, String.format(java.util.Locale.US, "zoom %.3fx, focal %.1fmm", zoom, focal));
+        }
         if (Math.abs(focal - lastFocalMm) < 0.05f) return;
         lastFocalMm = focal;
         MasterPhysicalVignette.setFocalMm(focal);
@@ -143,6 +148,7 @@ public final class SoftLight {
                         Settings.get(ModuleSettings.SOFT_LIGHT_MEDIUM_BLACK_MIST),
                         Settings.get(ModuleSettings.SOFT_LIGHT_STRONG_WHITE_MIST));
                     lastFocalMm = -1f;
+                    lastReportedZoom = -1f;
                     reportZoom(symbols, 1.0f);
                     nativeSetNoLocalContrast(Settings.get(ModuleSettings.SOFT_LIGHT_NO_LOCAL_CONTRAST));
                     syncHncsGrain(MasterColor.inMaster());

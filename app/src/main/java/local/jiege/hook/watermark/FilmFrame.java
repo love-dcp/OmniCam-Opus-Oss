@@ -185,17 +185,20 @@ public final class FilmFrame {
                     Bitmap shadow = board();
                     if (shadow == null || photoWidth <= 0 || photoHeight <= 0) return;
                     Bitmap scaled = Bitmap.createScaledBitmap(shadow, photoWidth, photoHeight, true);
-                    Object params = XposedHelpers.newInstance(composition);
-                    XposedHelpers.setIntField(params, "mSrcImageWidth", state.width);
-                    XposedHelpers.setIntField(params, "mSrcImageHeight", state.height);
-                    XposedHelpers.setIntField(params, "mDisplayMetricsWidth", Resources.getSystem().getDisplayMetrics().widthPixels);
-                    XposedHelpers.setIntField(params, "mDisplayMetricsHeight", Resources.getSystem().getDisplayMetrics().heightPixels);
-                    XposedHelpers.setIntField(params, "mOrientation", 0);
-                    XposedHelpers.setIntField(params, "mBorderX", state.photoX);
-                    XposedHelpers.setIntField(params, "mBorderY", state.photoY);
-                    XposedHelpers.setIntField(params, "mRefWidth", photoWidth);
-                    XposedHelpers.callStaticMethod(renderer, "watermarkCompositeRGBA", (Long) param.args[0], scaled, params);
-                    scaled.recycle();
+                    try {
+                        Object params = XposedHelpers.newInstance(composition);
+                        XposedHelpers.setIntField(params, "mSrcImageWidth", state.width);
+                        XposedHelpers.setIntField(params, "mSrcImageHeight", state.height);
+                        XposedHelpers.setIntField(params, "mDisplayMetricsWidth", Resources.getSystem().getDisplayMetrics().widthPixels);
+                        XposedHelpers.setIntField(params, "mDisplayMetricsHeight", Resources.getSystem().getDisplayMetrics().heightPixels);
+                        XposedHelpers.setIntField(params, "mOrientation", 0);
+                        XposedHelpers.setIntField(params, "mBorderX", state.photoX);
+                        XposedHelpers.setIntField(params, "mBorderY", state.photoY);
+                        XposedHelpers.setIntField(params, "mRefWidth", photoWidth);
+                        XposedHelpers.callStaticMethod(renderer, "watermarkCompositeRGBA", (Long) param.args[0], scaled, params);
+                    } finally {
+                        if (scaled != shadow && !scaled.isRecycled()) scaled.recycle();
+                    }
                 } catch (Throwable error) {
                     Log.e(TAG, "board over the picture failed", error);
                 }
@@ -226,19 +229,34 @@ public final class FilmFrame {
         return board;
     }
 
+    private static volatile File[] textureFiles;
+    private static final java.util.Map<String, Double> textureRatios = new java.util.concurrent.ConcurrentHashMap<>();
+
     /** The paper texture whose shape is closest to the finished picture's. */
     private static File textureFor(int width, int height) {
-        File[] files = directory.listFiles((dir, name) -> name.startsWith("background_") && name.endsWith(".jpg") && !name.endsWith("_p3.jpg"));
+        File[] files = textureFiles;
+        if (files == null) {
+            files = directory.listFiles((dir, name) -> name.startsWith("background_") && name.endsWith(".jpg")
+                && !name.endsWith("_p3.jpg"));
+            if (files == null) return null;
+            textureFiles = files;
+        }
         if (files == null || height == 0) return null;
         double wanted = Math.log((double) width / height);
         File best = null;
         double bestGap = Double.MAX_VALUE;
-        BitmapFactory.Options bounds = new BitmapFactory.Options();
-        bounds.inJustDecodeBounds = true;
         for (File file : files) {
-            BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
-            if (bounds.outHeight == 0) continue;
-            double gap = Math.abs(Math.log((double) bounds.outWidth / bounds.outHeight) - wanted);
+            String path = file.getAbsolutePath();
+            Double ratio = textureRatios.get(path);
+            if (ratio == null) {
+                BitmapFactory.Options bounds = new BitmapFactory.Options();
+                bounds.inJustDecodeBounds = true;
+                BitmapFactory.decodeFile(path, bounds);
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) continue;
+                ratio = Math.log((double) bounds.outWidth / bounds.outHeight);
+                textureRatios.put(path, ratio);
+            }
+            double gap = Math.abs(ratio - wanted);
             if (gap < bestGap) {
                 bestGap = gap;
                 best = file;

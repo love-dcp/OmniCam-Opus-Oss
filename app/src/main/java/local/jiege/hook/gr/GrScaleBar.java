@@ -22,7 +22,7 @@ import local.jiege.hook.common.Props;
  * touched, and {@code setUiState(1)} leaves the geometry untouched ({@code state} stays 2). So this
  * class stays a probe, and the numbers it prints are what a fix would have to work from.
  *
- * <p>{@code persist.omnicam.grbar}: 0 = off, 1 = measure only (default), 2 = measure, then ask the
+ * <p>{@code persist.omnicam.grbar}: 0 = off (default), 1 = measure only, 2 = measure, then ask the
  * bar for {@code setUiState(1)} and measure again (kept: that answer is the proof the state does not
  * drive the geometry).
  *
@@ -59,6 +59,13 @@ final class GrScaleBar {
 
     static void install(final ClassLoader classLoader) {
         if (installed) return;
+        boolean measure = "1".equals(Props.get(PROP, "0")) || "2".equals(Props.get(PROP, "0"));
+        boolean geometry = Props.getInt(MODE_PROP, 0) > 0;
+        boolean touch = "1".equals(Props.get(TOUCH_PROP, "0"));
+        if (!measure && !geometry && !touch) {
+            Log.i(TAG, "GR scale bar probe off");
+            return;
+        }
         installed = true;
         hookGeometry(classLoader);
         handler = new Handler(Looper.getMainLooper());
@@ -169,11 +176,11 @@ final class GrScaleBar {
 
     private static void look() throws Throwable {
         if (!GrState.isGrMode()) return;
-        Activity activity = (Activity) GrModeHooks.modeActivity(GrState.currentMode);
+        Activity activity = (Activity) GrModeHooks.modeActivity(GrState.currentMode());
         if (activity == null || activity.isFinishing()) return;
         View decor = activity.getWindow().getDecorView();
         if (!(decor instanceof ViewGroup)) return;
-        // Resolved once: this runs every 600 ms on the main thread for the life of the process.
+        // Resolved once while the diagnostic probe is enabled.
         int id = barId;
         if (id == 0) barId = id = activity.getResources().getIdentifier(BAR_ID, "id", activity.getPackageName());
         if (id == 0) return;

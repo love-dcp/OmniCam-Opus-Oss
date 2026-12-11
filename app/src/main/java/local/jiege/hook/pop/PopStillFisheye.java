@@ -19,6 +19,9 @@ import java.io.FileOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import local.jiege.hook.common.ImageBudget;
 import local.jiege.hook.common.JpegExif;
 import local.jiege.hook.common.Log;
 
@@ -60,6 +63,14 @@ public final class PopStillFisheye {
      * (measured 2026-11-30 21:38). 300 KB still excludes the ~25 KB thumbnail.
      */
     private static final int MIN_REGION_BYTES = 300 * 1024;
+    /** A corrupt or unrelated file must not turn one sweep into an unbounded memory allocation. */
+    private static final int MAX_FILE_BYTES = 96 * 1024 * 1024;
+    /** The measured container has four large JPEG regions; keep a fixed ceiling for malformed input. */
+    private static final int MAX_REGIONS = 8;
+    /** Bound work done by one sweep when a camera burst leaves many new files. */
+    private static final int MAX_CANDIDATES_PER_SWEEP = 8;
+    /** Remember rejected or completed file versions so the two-second poller does not decode them again. */
+    private static final int MAX_REMEMBERED_FILES = 64;
     /** Mesh resolution; V4 uses 48 and it is smooth enough at 50 MP without costing seconds. */
     private static final int MESH = 48;
     /** COM-segment prefix stamped on warped output; any version means "already warped". */
@@ -77,6 +88,7 @@ public final class PopStillFisheye {
     private static volatile long windowFrom;
     private static volatile long windowUntil;
     private static Thread scanner;
+    private static final Map<String, Signature> REMEMBERED = new LinkedHashMap<>();
 
     private PopStillFisheye() {}
 
@@ -167,6 +179,7 @@ public final class PopStillFisheye {
                             if (PopFisheyeSupport.lensRequested()) {
                                 File[] files = dir.listFiles();
                                 if (files != null) {
+                                    int candidates = 0;
                                     for (File file : files) {
                                         String name = file.getName();
                                         if (name.startsWith(".") || !name.toLowerCase().endsWith(SUFFIX)) continue;
@@ -175,6 +188,7 @@ public final class PopStillFisheye {
                                         // container; skipping the last two seconds avoids burning
                                         // a full 15 MB read per sweep during the write window.
                                         if (System.currentTimeMillis() - file.lastModified() < 1_500) continue;
+                                        if (++candidates > MAX_CANDIDATES_PER_SWEEP) break;
                                         handleFileAfterClose(file);
                                     }
                                 }
@@ -195,12 +209,24 @@ public final class PopStillFisheye {
 
     /** Runs after the saver closed a file: warp it, in place, once. */
     private static void handleFileAfterClose(File file) {
-        if (file.length() < MIN_STILL_BYTES) return;
+        long length = file.length();
+        if (length < MIN_STILL_BYTES || length > MAX_FILE_BYTES) return;
         if (!PopFisheyeSupport.lensRequested()) return;
+        if (hasMarkOnDisk(file)) {
+            remember(file);
+            return;
+        }
+        Signature before = remember(file);
+        if (before == null) return;
         byte[] jpeg = readAll(file);
         if (jpeg == null || !isStillJpeg(jpeg) || hasMark(jpeg)) return;
         byte[] out = isContainer(jpeg) ? warpContainer(jpeg) : render(jpeg);
         if (out == null || out.length == 0) return;
+        if (file.length() != before.length || file.lastModified() != before.modified) {
+            Log.i(TAG, "still changed while warping, leaving it for the next sweep: "
+                + file.getName());
+            return;
+        }
         if (replaceInPlace(file, out)) {
             Log.i(TAG, "still warped at close: " + file.getName()
                 + " " + jpeg.length + " -> " + out.length);
@@ -214,11 +240,23 @@ public final class PopStillFisheye {
         if (name.startsWith(".")) return;
         if (!PopFisheyeSupport.lensRequested()) return;
         if (!source.isFile() || !name.toLowerCase().endsWith(SUFFIX)) return;
-        if (source.length() < MIN_STILL_BYTES) return;
+        long length = source.length();
+        if (length < MIN_STILL_BYTES || length > MAX_FILE_BYTES) return;
+        if (hasMarkOnDisk(source)) {
+            remember(source);
+            return;
+        }
+        Signature before = remember(source);
+        if (before == null) return;
         byte[] jpeg = readAll(source);
         if (jpeg == null || !isStillJpeg(jpeg) || hasMark(jpeg)) return;
         byte[] out = render(jpeg);
         if (out == null || out.length == 0) return;
+        if (!source.isFile() || source.length() != before.length
+            || source.lastModified() != before.modified) {
+            Log.i(TAG, "published still changed while warping: " + name);
+            return;
+        }
         if (replaceInPlace(source, out)) {
             Log.i(TAG, "still warped at " + via + ": " + name
                 + " " + jpeg.length + " -> " + out.length);
@@ -248,7 +286,14 @@ public final class PopStillFisheye {
             if (soi < 0) break;
             int end = jpegEnd(data, soi);
             if (end < 0) { at = soi + 3; continue; }
-            if (end - soi >= MIN_REGION_BYTES) regions.add(new int[] {soi, end});
+            if (end - soi >= MIN_REGION_BYTES) {
+                if (regions.size() >= MAX_REGIONS) {
+                    Log.i(TAG, "container has more than " + MAX_REGIONS
+                        + " large JPEG regions, ignoring the rest");
+                    break;
+                }
+                regions.add(new int[] {soi, end});
+            }
             at = end;
         }
         if (regions.isEmpty()) return null;
@@ -260,12 +305,9 @@ public final class PopStillFisheye {
                 out.write(data, cursor, region[0] - cursor);          // gap bytes stay as-is
                 byte[] seg = new byte[length];
                 System.arraycopy(data, region[0], seg, 0, length);
-                byte[] warped = null;
-                for (int quality : new int[] {96, 90, 85, 80, 75}) {
-                    byte[] candidate = render(seg, quality);
-                    if (candidate == null) break;                     // undecodable: keep original
-                    if (candidate.length <= length - 64) { warped = candidate; break; }
-                }
+                // Decode and mesh-warp once, then try the quality ladder on that same bitmap. The
+                // previous loop decoded the full region again for every quality that did not fit.
+                byte[] warped = renderToFit(seg, length - 64);
                 if (warped != null) {
                     out.write(warped, 0, warped.length);
                     padWithCom(out, length - warped.length);
@@ -323,12 +365,18 @@ public final class PopStillFisheye {
      * payload region and broke the container index (2026-11-30 21:14, +80 bytes over 20 segments).
      */
     private static void padWithCom(ByteArrayOutputStream out, int fill) throws Throwable {
+        byte[] zeros = new byte[8192];
         while (fill >= 4 + 2) {
             int seg = Math.min(fill - 4, 65535 - 2);
             out.write(0xFF); out.write(0xFE);
             int len = seg + 2;
             out.write((len >> 8) & 0xFF); out.write(len & 0xFF);
-            for (int k = 0; k < seg; k++) out.write(0);
+            int left = seg;
+            while (left > 0) {
+                int count = Math.min(left, zeros.length);
+                out.write(zeros, 0, count);
+                left -= count;
+            }
             fill -= seg + 4;
         }
         for (; fill > 0; fill--) out.write(0);
@@ -356,7 +404,8 @@ public final class PopStillFisheye {
         FileInputStream in = null;
         try {
             in = new FileInputStream(file);
-            ByteArrayOutputStream out = new ByteArrayOutputStream((int) Math.min(file.length(), Integer.MAX_VALUE - 8));
+            ByteArrayOutputStream out = new ByteArrayOutputStream(
+                (int) Math.min(file.length(), MAX_FILE_BYTES));
             byte[] chunk = new byte[64 * 1024];
             int read;
             while ((read = in.read(chunk)) > 0) out.write(chunk, 0, read);
@@ -415,6 +464,24 @@ public final class PopStillFisheye {
         return false;
     }
 
+    /** Checks the marker without loading a 15-90 MB container into memory again. */
+    private static boolean hasMarkOnDisk(File file) {
+        try (FileInputStream in = new FileInputStream(file)) {
+            byte[] head = new byte[4096];
+            int count = 0;
+            while (count < head.length) {
+                int read = in.read(head, count, head.length - count);
+                if (read <= 0) break;
+                count += read;
+            }
+            if (count < 2) return false;
+            byte[] data = count == head.length ? head : java.util.Arrays.copyOf(head, count);
+            return hasMark(data);
+        } catch (Throwable error) {
+            return false;
+        }
+    }
+
     /** Inserts the {@link #MARK} as a JPEG COM segment right after the SOI marker. */
     private static byte[] insertMark(byte[] jpeg) {
         if (hasMark(jpeg)) return jpeg;
@@ -434,23 +501,82 @@ public final class PopStillFisheye {
 
     /** Decode, warp, re-encode at {@code quality} with the original Exif segment put back on top. */
     private static byte[] render(byte[] jpeg) {
-        return render(jpeg, 96);
+        return render(jpeg, new int[] {96}, Integer.MAX_VALUE);
     }
 
-    private static byte[] render(byte[] jpeg, int quality) {
+    private static byte[] renderToFit(byte[] jpeg, int maxLength) {
+        return render(jpeg, new int[] {96, 90, 85, 80, 75}, maxLength);
+    }
+
+    private static byte[] render(byte[] jpeg, int[] qualities, int maxLength) {
+        BitmapFactory.Options probe = new BitmapFactory.Options();
+        probe.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, probe);
+        if (!ImageBudget.permits(probe.outWidth, probe.outHeight, 2)) {
+            Log.i(TAG, "region " + probe.outWidth + "x" + probe.outHeight
+                + " is too large for the fish-eye pass");
+            return null;
+        }
         BitmapFactory.Options options = new BitmapFactory.Options();
         options.inPreferredConfig = Bitmap.Config.ARGB_8888;
-        Bitmap source = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, options);
-        if (source == null) return null;
+        Bitmap source = null;
         Bitmap warped = null;
         try {
+            source = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, options);
+            if (source == null) return null;
             warped = circular(source);
-            ByteArrayOutputStream out = new ByteArrayOutputStream(jpeg.length);
-            if (!warped.compress(Bitmap.CompressFormat.JPEG, quality, out)) return null;
-            return insertMark(JpegExif.splice(jpeg, out.toByteArray()));
+            for (int quality : qualities) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream(jpeg.length);
+                if (!warped.compress(Bitmap.CompressFormat.JPEG, quality, out)) return null;
+                byte[] candidate = insertMark(JpegExif.splice(jpeg, out.toByteArray()));
+                if (candidate.length <= maxLength) return candidate;
+            }
+            return null;
+        } catch (OutOfMemoryError memoryError) {
+            Log.e(TAG, "not enough memory to warp the still", memoryError);
+            return null;
         } finally {
             if (warped != null && warped != source) warped.recycle();
-            source.recycle();
+            if (source != null) source.recycle();
+        }
+    }
+
+    /**
+     * Records the file version before doing expensive work and returns the snapshot, or null when
+     * that exact size/timestamp was already handled. A later camera write changes the signature and
+     * is therefore eligible again.
+     */
+    private static Signature remember(File file) {
+        Signature current = new Signature(file.length(), file.lastModified());
+        synchronized (REMEMBERED) {
+            String path = file.getAbsolutePath();
+            Signature previous = REMEMBERED.get(path);
+            if (current.equals(previous)) return null;
+            REMEMBERED.put(path, current);
+            while (REMEMBERED.size() > MAX_REMEMBERED_FILES) {
+                REMEMBERED.remove(REMEMBERED.keySet().iterator().next());
+            }
+            return current;
+        }
+    }
+
+    private static final class Signature {
+        final long length;
+        final long modified;
+
+        Signature(long length, long modified) {
+            this.length = length;
+            this.modified = modified;
+        }
+
+        @Override public boolean equals(Object other) {
+            if (!(other instanceof Signature)) return false;
+            Signature signature = (Signature) other;
+            return length == signature.length && modified == signature.modified;
+        }
+
+        @Override public int hashCode() {
+            return 31 * Long.hashCode(length) + Long.hashCode(modified);
         }
     }
 

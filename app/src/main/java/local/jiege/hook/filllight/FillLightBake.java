@@ -3,13 +3,19 @@ package local.jiege.hook.filllight;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.media.MediaScannerConnection;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import local.jiege.hook.common.DeferredPhotoWatch;
+import local.jiege.hook.common.ImageBudget;
 import local.jiege.hook.common.JpegFile;
 import local.jiege.hook.common.Log;
+import local.jiege.hook.common.PhotoFile;
 
 /**
  * Puts the cloud's lighting back onto the photo the camera actually saved.
@@ -59,12 +65,12 @@ final class FillLightBake {
      * sized to the measurement rather than padded.
      */
     private static final long WATCH_MS = 4 * 60 * 1000L;
-    /** A stat every two seconds is enough to notice a write that takes minutes. */
-    private static final long WATCH_POLL_MS = 2_000L;
     /** A size has to hold still this long before it counts as the camera being done with it. */
     private static final long WATCH_QUIET_MS = 1_200L;
     /** Rewrites allowed per photo: the draft, the full one, and one for an hdr merge after it. */
     private static final int WATCH_REPAIRS = 3;
+    /** Deferred repairs are full-size decodes; keep a short fixed queue behind the single worker. */
+    private static final int MAX_PENDING_REPAIRS = 2;
     /** Below this the saved still and the uploaded frame are not the same picture. */
     private static final float MATCH = 0.90f;
 
@@ -117,7 +123,16 @@ final class FillLightBake {
             Log.i(TAG, photo.getName() + " is " + original.length + " B and not whole, not baking yet");
             return -1;
         }
+        BitmapFactory.Options probe = new BitmapFactory.Options();
+        probe.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(original, 0, original.length, probe);
+        if (!ImageBudget.permits(probe.outWidth, probe.outHeight, 1)) {
+            Log.i(TAG, "frame " + probe.outWidth + "x" + probe.outHeight
+                + " is too large for the fill rewrite");
+            return -1;
+        }
         long start = System.currentTimeMillis();
+        long sourceModified = photo.lastModified();
         byte[] baked = render(original, gain);
         if (baked == null) {
             Log.i(TAG, "render failed for " + photo.getName());
@@ -128,115 +143,66 @@ final class FillLightBake {
             return -1;
         }
         long now = photo.length();
-        if (now != original.length) {
+        if (now != original.length || photo.lastModified() != sourceModified) {
             Log.i(TAG, photo.getName() + " grew from " + original.length + " to " + now
                 + " B while baking, not writing over a file still being saved");
             return -1;
         }
         if (debug()) backup(photo);
-        try (OutputStream out = new FileOutputStream(photo)) {
-            out.write(baked);
-        }
-        MediaScannerConnection.scanFile(context, new String[]{photo.getAbsolutePath()},
-            new String[]{"image/jpeg"}, null);
+        PhotoFile.replace(photo, baked);
+        PhotoFile.refresh(context, photo);
         Log.i(TAG, "baked " + photo.getName() + " " + baked.length + " B in "
             + (System.currentTimeMillis() - start) + " ms, peak gain " + gain.max());
         return baked.length;
     }
 
-    /** A filled photo the camera may still overwrite, and what to put back when it does. */
-    private static final class Watch {
-        final Context context;
-        final File photo;
-        final byte[] sent;
-        final Gain gain;
-        long written;
-        long deadline;
-        int repairs;
-
-        Watch(Context context, File photo, byte[] sent, Gain gain, long written) {
-            this.context = context;
-            this.photo = photo;
-            this.sent = sent;
-            this.gain = gain;
-            this.written = written;
-            this.deadline = System.currentTimeMillis() + WATCH_MS;
-        }
-    }
-
-    /**
-     * Where watches live. One entry per filled photo, drained by a single thread: a photo taken a
-     * second after another still gets its own watch, and neither blocks an upload, because nothing
-     * here waits on a file - the loop only stats it every couple of seconds.
-     */
-    private static final java.util.List<Watch> watching = new java.util.ArrayList<>();
-    private static Thread keeper;
+    private static volatile ExecutorService watchWorker;
 
     private static void keepWatching(Context context, File photo, byte[] sent, Gain gain,
         long written) {
-        Watch watch = new Watch(context, photo, sent, gain, written);
-        synchronized (watching) {
-            watching.add(watch);
-            if (keeper == null) {
-                keeper = new Thread(FillLightBake::keepAll, "omnicam-watch");
-                keeper.setDaemon(true);
-                keeper.start();
-            }
-            watching.notifyAll();
-        }
+        final Context app = context.getApplicationContext() != null
+            ? context.getApplicationContext() : context;
+        long[] state = {written};
+        long retained = sent.length + (long) gain.v.length * Float.BYTES;
+        DeferredPhotoWatch.watch(photo, watchWorker(), WATCH_MS, WATCH_REPAIRS,
+            1024L * 1024L, retained, deferred -> {
+                long size = deferred.length();
+                if (size == state[0]) return DeferredPhotoWatch.Result.IGNORED;
+                if (!settled(deferred, size, WATCH_QUIET_MS)) {
+                    return DeferredPhotoWatch.Result.RETRY;
+                }
+                size = deferred.length();
+                if (size == state[0]) return DeferredPhotoWatch.Result.IGNORED;
+                Log.i(TAG, deferred.getName() + " changed on disk (" + state[0] + " -> "
+                    + size + " B), the camera finished saving it, filling again");
+                long again = apply(app, deferred, sent, gain);
+                if (again > 0) {
+                    state[0] = again;
+                    return DeferredPhotoWatch.Result.REPAIRED;
+                }
+                // A busy or unmatched file is now the state that was observed. Wait for the camera
+                // to write a new version instead of repeatedly decoding the same bytes.
+                state[0] = deferred.length();
+                return DeferredPhotoWatch.Result.IGNORED;
+            });
     }
 
-    /** Stats every watched photo, and puts the lighting back into the ones that changed. */
-    private static void keepAll() {
-        while (true) {
-            Watch[] batch;
-            synchronized (watching) {
-                if (watching.isEmpty()) {
-                    try {
-                        watching.wait();
-                    } catch (InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
-                        return;
-                    }
-                    continue;
-                }
-                batch = watching.toArray(new Watch[0]);
+    private static ExecutorService watchWorker() {
+        ExecutorService current = watchWorker;
+        if (current != null) return current;
+        synchronized (FillLightBake.class) {
+            if (watchWorker == null) {
+                watchWorker = new ThreadPoolExecutor(
+                    1, 1, 0L, TimeUnit.MILLISECONDS,
+                    new ArrayBlockingQueue<>(MAX_PENDING_REPAIRS),
+                    runnable -> {
+                        Thread thread = new Thread(runnable, "omnicam-fill-watch");
+                        thread.setDaemon(true);
+                        return thread;
+                    },
+                    new ThreadPoolExecutor.AbortPolicy());
             }
-            long now = System.currentTimeMillis();
-            for (Watch watch : batch) {
-                if (now > watch.deadline) {
-                    synchronized (watching) {
-                        watching.remove(watch);
-                    }
-                    Log.i(TAG, "stopped watching " + watch.photo.getName() + ", "
-                        + watch.repairs + " rewrite(s) after the fill");
-                    continue;
-                }
-                long size = watch.photo.length();
-                if (size == watch.written || size < 1024 * 1024) continue;
-                if (!settled(watch.photo, size, WATCH_QUIET_MS)) continue;
-                if (watch.repairs >= WATCH_REPAIRS) continue;
-                size = watch.photo.length();
-                if (size == watch.written) continue;
-                Log.i(TAG, watch.photo.getName() + " changed on disk (" + watch.written + " -> "
-                    + size + " B), the camera finished saving it, filling again");
-                try {
-                    long again = apply(watch.context, watch.photo, watch.sent, watch.gain);
-                    if (again > 0) {
-                        watch.written = again;
-                        watch.repairs++;
-                    } else {
-                        // Nothing written, so the file was busy or not the picture we measured.
-                        // The size just seen counts as handled: the next attempt waits for the
-                        // camera to write again instead of hammering a file it is still saving.
-                        watch.written = watch.photo.length();
-                    }
-                } catch (Throwable error) {
-                    Log.e(TAG, "refill failed for " + watch.photo.getName(), error);
-                    watch.written = watch.photo.length();
-                }
-            }
-            sleep(WATCH_POLL_MS);
+            return watchWorker;
         }
     }
 
@@ -413,8 +379,16 @@ final class FillLightBake {
             byte[] encoded = out.toByteArray();
             // this byte array is about to replace a photo, so it gets checked before it is written
             byte[] result = JpegFile.keepEverything(original, encoded);
-            if (!JpegFile.verify(result, full.getWidth(), full.getHeight())) return null;
+            int sourceEnd = JpegFile.mainEnd(original);
+            boolean keptTrailing = sourceEnd > 0 && sourceEnd < original.length;
+            boolean valid = keptTrailing
+                ? JpegFile.verifyMain(result, full.getWidth(), full.getHeight())
+                : JpegFile.verify(result, full.getWidth(), full.getHeight());
+            if (!valid) return null;
             return result;
+        } catch (OutOfMemoryError memoryError) {
+            Log.e(TAG, "not enough memory to render the fill", memoryError);
+            return null;
         } catch (Throwable error) {
             Log.e(TAG, "render failed", error);
             return null;

@@ -99,6 +99,9 @@ struct MasterColorCapture {
     std::string lens;        // its scene front stage profile
     int luxIndex = -1;
     bool luxBlend = false;
+    // The zoom bar's 35 mm equivalent focal length when the frame was read. The capture path may process a cropped or
+    // fused frame at an intermediate size, so this is part of the frame identity rather than the output size.
+    float focalMm = 0;
     std::string look = "hncs";
     float toneWeight = 1;    // blend mode weights 0..1; 1 / 1 = replacement
     float colourWeight = 1;

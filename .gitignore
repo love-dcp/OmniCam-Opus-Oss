@@ -29,3 +29,19 @@ __pycache__/
 # built straight into the module payload by CMake
 /module/payload/monopan/monopan_helper
 /module/payload/master_color/film_cache/
+
+# device debugging scratch (2026-12 session): pulled UI dumps, logcat captures,
+# smali/apk disassembly, AB-test photos and crash dumps. Re-extractable or
+# disposable; never part of the module.
+.tmp_*
+/device-artifacts/
+/null/
+/PowerShell 7.7.0/
+/*.log
+/*.xml
+/hs_err_pid*.log
+/common-front-*.log
+/pop-*
+/selfie-*
+/gr368-startup.log
+/tools/FindDexMembers.class

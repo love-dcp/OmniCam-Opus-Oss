@@ -109,6 +109,7 @@ public final class LegacyFilterPanel {
     private static boolean shown;
     /** Things already logged once (presenters per mode, ...). */
     private static final java.util.Set<String> answered = Collections.synchronizedSet(new java.util.HashSet<>());
+    private static final int ANSWER_LOG_LIMIT = 96;
     /** Custom preset items of the current strip, named by their preset names. */
     private static final java.util.Set<Object> ownItems = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private static final Handler main = new Handler(Looper.getMainLooper());
@@ -121,6 +122,7 @@ public final class LegacyFilterPanel {
     public static void installCamera(ClassLoader classLoader) {
         final Symbols symbols = Symbols.get();
         Log.guard(TAG, "instances", () -> trackInstances(symbols));
+        Log.guard(TAG, "activity cleanup", LegacyFilterPanel::hookActivityCleanup);
         Log.guard(TAG, "expanded menu", () -> ExpandedFilterMenu.install(symbols));
         Log.guard(TAG, "long press", () -> hookButton(classLoader));
         Log.guard(TAG, "strip only", () -> hookStripOnly(symbols, classLoader));
@@ -163,11 +165,59 @@ public final class LegacyFilterPanel {
                 if (param.args.length > 0 && param.args[0] instanceof Integer) {
                     cameraIds.put(param.thisObject, (Integer) param.args[0]);
                 }
-                if (answered.add("built=" + param.args[param.args.length - 1])) {
+                if (note("built=" + param.args[param.args.length - 1])) {
                     Log.i(TAG, "filter presenter built for " + param.args[param.args.length - 1]);
                 }
             }
         });
+    }
+
+    /**
+     * The two or three presenters kept for the mode-entry path hold their camera Activity. Keep that cache alive only
+     * while the Activity is alive: after its final destroy, no presenter from it can be selected again.
+     */
+    private static void hookActivityCleanup() {
+        XposedHelpers.findAndHookMethod(Activity.class, "onDestroy", new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                Activity activity = (Activity) param.thisObject;
+                if (!CAMERA.equals(activity.getPackageName())) return;
+                presenters.remove(activity);
+                beautyUis.remove(activity);
+                synchronized (lastPresenters) {
+                    lastPresenters.removeIf(presenter -> holdsActivity(
+                        presenter, activity, new java.util.IdentityHashMap<>(), 0));
+                }
+                Object active = open;
+                if (active != null && holdsActivity(active, activity, new java.util.IdentityHashMap<>(), 0)) {
+                    open = null;
+                    highPixelEntryMode = null;
+                    masterPages = null;
+                    pendingPage = -1;
+                }
+            }
+        });
+    }
+
+    /** A bounded graph walk from a presenter to the camera Activity it keeps. */
+    private static boolean holdsActivity(Object value, Activity wanted, java.util.IdentityHashMap<Object, Boolean> seen,
+                                         int depth) {
+        if (value == null || depth > 5 || seen.put(value, Boolean.TRUE) != null) return false;
+        if (value == wanted) return true;
+        Class<?> type = value.getClass();
+        if (type.isPrimitive() || value instanceof String || value instanceof Number || value instanceof Class
+            || type.isArray() || value instanceof java.util.Collection || value instanceof Map) return false;
+        for (Class<?> owner = type; owner != null && owner != Object.class; owner = owner.getSuperclass()) {
+            for (Field field : owner.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers()) || field.getType().isPrimitive()) continue;
+                try {
+                    field.setAccessible(true);
+                    if (holdsActivity(field.get(value), wanted, seen, depth + 1)) return true;
+                } catch (Throwable ignored) {
+                    // inaccessible vendor internals are not part of the ownership check
+                }
+            }
+        }
+        return false;
     }
 
     private static void trackByActivity(Class<?> type, final Map<Object, WeakReference<Object>> instances) {
@@ -333,14 +383,14 @@ public final class LegacyFilterPanel {
                 if (param.args.length != 1) return;
                 Object presenter = open;
                 try {
-                    if (presenter != null && answered.add("softLightCall=" + param.args[0])) {
+                    if (presenter != null && note("softLightCall=" + param.args[0])) {
                         Log.i(TAG, "soft light page called with " + param.args[0]);
                     }
                     if (presenter == null || !Settings.get(ModuleSettings.HIGH_PIXEL_EFFECTS)) return;
                     if (!MODE.equalsIgnoreCase((String) Symbols.get().get("FeaturePresenter.modeName", presenter))) return;
                     if (!Boolean.TRUE.equals(param.args[0])) return;
                     param.args[0] = Boolean.FALSE;
-                    if (answered.add("softLightPageOff")) Log.i(TAG, "soft light page: kept off for the filter tap");
+                    if (note("softLightPageOff")) Log.i(TAG, "soft light page: kept off for the filter tap");
                 } catch (Throwable ignored) {
                     // leave the call as it is
                 }
@@ -353,14 +403,14 @@ public final class LegacyFilterPanel {
                 if (param.args.length != 1) return;
                 Object presenter = open;
                 try {
-                    if (presenter != null && answered.add("paletteCall=" + param.args[0])) {
+                    if (presenter != null && note("paletteCall=" + param.args[0])) {
                         Log.i(TAG, "palette page called with " + param.args[0]);
                     }
                     if (presenter == null || !Settings.get(ModuleSettings.HIGH_PIXEL_EFFECTS)) return;
                     if (!MODE.equalsIgnoreCase((String) Symbols.get().get("FeaturePresenter.modeName", presenter))) return;
                     if (!Boolean.TRUE.equals(param.args[0])) return;
                     param.args[0] = Boolean.FALSE;
-                    if (answered.add("palettePageOff")) Log.i(TAG, "palette page: kept off for the filter tap");
+                    if (note("palettePageOff")) Log.i(TAG, "palette page: kept off for the filter tap");
                 } catch (Throwable ignored) {
                     // leave the call as it is
                 }
@@ -418,7 +468,7 @@ public final class LegacyFilterPanel {
                         || !MODE.equals(symbols.get("FeaturePresenter.modeName", active))
                         || Boolean.TRUE.equals(symbols.get("FilterPresenter.softLightMenu", active))) return;
                     boolean wasReady = gate.getBoolean(active);
-                    if (answered.add("highPixelImageReady=" + wasReady)) {
+                    if (note("highPixelImageReady=" + wasReady)) {
                         Log.i(TAG, "highPixel imageReady: X=" + wasReady + ", branch=normal, fromSurface="
                             + XposedHelpers.callMethod(param.args[0], "isFromSurfaceTexture"));
                     }
@@ -432,7 +482,7 @@ public final class LegacyFilterPanel {
                     if (active != null) gate.setBoolean(active, false);
                 }
             });
-            answered.add("highPixelImageHook");
+            note("highPixelImageHook");
             Log.guard(TAG, "highPixel renderer observation", () -> {
                 Class<?> horizontal = XposedHelpers.findClass("com.oplus.camera.filter.GLProducerRender2DHorizontal", loader);
                 XposedHelpers.findAndHookMethod(horizontal, "createTextures", modelType, boolean.class, new XC_MethodHook() {
@@ -441,7 +491,7 @@ public final class LegacyFilterPanel {
                         // The renderer builds its textures on the first frame after the panel shows; the model the
                         // presenter pushed before that never reaches it, so the first tap shows the empty page. The
                         // reload below is what fills the strip on that first tap.
-                        if (active != null && highPixelEntryMode != null && lastDrawn == 0 && answered.add("rendererRetry")) {
+                        if (active != null && highPixelEntryMode != null && lastDrawn == 0 && note("rendererRetry")) {
                             final Object retry = active;
                             main.post(() -> {
                                 if (open != retry) return;
@@ -459,14 +509,14 @@ public final class LegacyFilterPanel {
                             Object model = param.args[0];
                             if (param.thisObject != Reflection.findFieldByType(strip, horizontal.getName())
                                 || !MODE.equals(XposedHelpers.callMethod(model, "getCameraModeName"))) return;
-                            if (answered.add("highPixelRenderer")) {
+                            if (note("highPixelRenderer")) {
                                 Log.i(TAG, "highPixel renderer: model=" + (model == XposedHelpers.getObjectField(param.thisObject, "mGLModelParam"))
                                     + ", surfaceChanged=" + XposedHelpers.getBooleanField(param.thisObject, "mbSurfaceChanged")
                                     + ", texture=" + (XposedHelpers.getObjectField(param.thisObject, "mFilterTexture") != null)
                                     + ", failed=" + param.hasThrowable());
                             }
                         } catch (Throwable error) {
-                            if (answered.add("highPixelRendererError")) Log.e(TAG, "highPixel renderer observation", error);
+                            if (note("highPixelRendererError")) Log.e(TAG, "highPixel renderer observation", error);
                         }
                     }
                 });
@@ -523,7 +573,7 @@ public final class LegacyFilterPanel {
                     Object list = XposedHelpers.callMethod(lists, "k",
                         param.args[0], param.args[1], mode, param.args[2], param.args[3]);
                     param.setResult(list);
-                    if (answered.add("filterList")) Log.i(TAG, "list source: normal filters -> " + typesOf(list));
+                    if (note("filterList")) Log.i(TAG, "list source: normal filters -> " + typesOf(list));
                 } catch (Throwable error) {
                     Log.e(TAG, "list source", error);
                 }
@@ -565,7 +615,8 @@ public final class LegacyFilterPanel {
         XposedHelpers.findAndHookMethod("com.oplus.camera.ui.effectcontainer.MenuRightButton", classLoader, "onAttachedToWindow", new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 View button = (View) param.thisObject;
-                if (button.getId() <= 0 || !"camera_menu_right_enter_button".equals(button.getResources().getResourceEntryName(button.getId()))) return;
+                if (button.getId() == View.NO_ID
+                        || !"camera_menu_right_enter_button".equals(button.getResources().getResourceEntryName(button.getId()))) return;
                 button.setOnLongClickListener(view -> trigger() == ModuleSettings.FILTER_PANEL_LONG_PRESS && open(view));
                 button.setOnTouchListener(new SwipeUp());
             }
@@ -883,7 +934,7 @@ public final class LegacyFilterPanel {
                     lastDrawn = android.os.SystemClock.uptimeMillis();
                     try {
                         int size = ((List<?>) param.args[0]).size();
-                        if (answered.add("drawWindow")) Log.i(TAG, "strip draw window called, " + size + " items");
+                        if (note("drawWindow")) Log.i(TAG, "strip draw window called, " + size + " items");
                         if (size <= 2 * DRAWN_AROUND_CENTRE + 1) return;
                         Object strip = symbols.get("FilterMenu.strip", menuOf(symbols, presenter));
                         int centre = Math.max(0, Math.min(size - 1, (Integer) symbols.call("FilterStrip.indexAt", strip, param.args[4])));
@@ -963,6 +1014,7 @@ public final class LegacyFilterPanel {
         open = null;
         masterPages = null;
         pendingPage = -1;
+        ownItems.clear();
         ExpandedFilterMenu.collapse(Symbols.get());
         Log.i(TAG, "strip closed");
     }
@@ -1001,12 +1053,12 @@ public final class LegacyFilterPanel {
                         pages = new ArrayList<>(items);
                     }
                     cardNames(pages, openMaster ? FilterScope.MASTER : FilterScope.NORMAL, (android.content.res.Resources) param.args[0], classLoader);
-                    if (answered.add("stripItems")) {
+                    if (note("stripItems")) {
                         StringBuilder line = new StringBuilder("strip items (" + pages.size() + "):");
                         for (int i = 0; i < Math.min(6, pages.size()); i++) line.append(' ').append(pages.get(i));
                         Log.i(TAG, line.toString());
                     }
-                    if (pages.size() < 12 && answered.add("stripWho")) {
+                    if (pages.size() < 12 && note("stripWho")) {
                         StringBuilder who = new StringBuilder("strip caller:");
                         StackTraceElement[] frames = new Throwable().getStackTrace();
                         for (int i = 1; i < Math.min(8, frames.length); i++) who.append(' ').append(frames[i].getClassName()).append('.').append(frames[i].getMethodName());
@@ -1156,6 +1208,15 @@ public final class LegacyFilterPanel {
                 keys.put(name, key);
             }
             return key;
+        }
+    }
+
+    /** One-time diagnostics must not become an unbounded process-lifetime string cache. */
+    private static boolean note(String value) {
+        synchronized (answered) {
+            if (answered.contains(value)) return false;
+            if (answered.size() >= ANSWER_LOG_LIMIT) return false;
+            return answered.add(value);
         }
     }
 

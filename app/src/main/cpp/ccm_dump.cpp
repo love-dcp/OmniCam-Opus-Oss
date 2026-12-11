@@ -73,6 +73,8 @@ struct Frame {
 std::mutex captureMutex;
 std::unordered_map<void *, std::unique_ptr<Program>> programs;
 std::unordered_map<void *, std::unique_ptr<Frame>> frames;
+constexpr size_t kMaxPrograms = 8;
+constexpr size_t kMaxFrames = 4;
 
 std::string metadata(const Arg *args, int width, int height, const std::array<float, 9> &ccm, const std::string &kernel) {
     std::ostringstream text;
@@ -116,15 +118,28 @@ void capture(void *engine, const Args &builder, unsigned dim, const size_t *offs
     void *queue = field<void *>(engine, 0x50), *context = nullptr, *device = nullptr;
     if (!clOk(api.queueInfo(queue, 0x1090, sizeof(context), &context, nullptr), "queue context") ||
         !clOk(api.queueInfo(queue, 0x1091, sizeof(device), &device, nullptr), "queue device")) return;
-    auto &program = programs[context];
-    if (!program) {
+    auto programIt = programs.find(context);
+    if (programIt == programs.end()) {
+        if (programs.size() >= kMaxPrograms) programs.erase(programs.begin());
         auto candidate = std::make_unique<Program>(api);
         if (!candidate->build(context, device)) return;
-        program = std::move(candidate);
+        programIt = programs.emplace(context, std::move(candidate)).first;
     }
+    auto &program = programIt->second;
     void *key = scalar<void *>(args[28]);
-    auto &slot = frames[key];
-    if (!slot || slot->width != width || slot->height != height) {
+    auto frameIt = frames.find(key);
+    if (frameIt != frames.end() &&
+            (frameIt->second->width != width || frameIt->second->height != height)) {
+        frames.erase(frameIt);
+        frameIt = frames.end();
+    }
+    if (frameIt == frames.end()) {
+        if (frames.size() >= kMaxFrames) {
+            auto oldest = frames.begin();
+            __android_log_print(ANDROID_LOG_WARN, TAG, "drop incomplete frame: %s",
+                                oldest->second->directory.c_str());
+            frames.erase(oldest);
+        }
         auto frame = std::make_unique<Frame>(api, width, height);
         frame->directory = captureDumpDirectory("ccm");
         if (frame->directory.empty()) return;
@@ -136,9 +151,9 @@ void capture(void *engine, const Args &builder, unsigned dim, const size_t *offs
         std::array<float, 9> ccm{};
         if (!clOk(api.read(queue, scalar<void *>(args[17]), 1, 0, sizeof(ccm), ccm.data(), 0, nullptr, nullptr), "read CCM")) return;
         frame->metadata = metadata(args, width, height, ccm, name);
-        slot = std::move(frame);
+        frameIt = frames.emplace(key, std::move(frame)).first;
     }
-    Frame &frame = *slot;
+    Frame &frame = *frameIt->second;
     // Store one submission's rows on the GPU; the file receives the full-resolution image.
     size_t tileBytes = size_t(rows) * width * 12;
     if (frame.bufferBytes < tileBytes) {

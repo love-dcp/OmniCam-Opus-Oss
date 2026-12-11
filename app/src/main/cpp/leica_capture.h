@@ -41,8 +41,13 @@ struct LeicaFrame {
 constexpr const char *kAecFrameInfoTag = "com.qti.stats.internal.perFrame.frameControl.AECFrameInfo";
 // The BV in an AECFrameInfo blob; NaN when the blob is missing or too short.
 double aecFrameBv(const uint8_t *info, size_t size);
-// The ProProc pass of the frame of `frameKey` (its metadata CCM, lens, CCT, luxBlend, look and settings) and its AEC BV, the firmware AWB
-// solved when the look asks for it (an error is logged when it cannot be). False when no pass is recorded for the frame.
-bool leicaCaptureFrame(const mastercolor::Key &frameKey, double bv, LeicaFrame &out);
+// The ProProc pass of the frame of `frameKey` (its metadata CCM, lens, CCT, size, lux index, look and settings) and its AEC BV,
+// the firmware AWB solved when the look asks for it. A pass is used only when its CCM, gains, model and exposure level agree
+// with this frame; ProProc's intermediate dimensions differ from the final image and are diagnostics, not a frame identifier.
+// A same-lens / focal / CCT preview point is the fallback. If the solved capture AWB disagrees with the frame's metadata, no point
+// is emitted and the style follows the frame's own white; that is the same path an unbaked preview uses and avoids substituting an
+// unrelated firmware Kelvin point at telephoto crops.
+bool leicaCaptureFrame(const mastercolor::Key &frameKey, double bv, int width, int height, int luxIndex, bool hasPreviewPoint,
+                       int previewX, int previewY, LeicaFrame &out);
 // Preview AWB of the key's look from GPU-sampled LMT-input codes in [0, 1] (leicaAwbPreviewWindows triples).
 bool leicaPreviewAwb(const mastercolor::Key &key, const float *samples, size_t count, double bv, int &outX, int &outY);

@@ -915,23 +915,37 @@ struct Frame {
 
 std::mutex mutex;
 std::unordered_map<void *, std::unique_ptr<Program>> programs;
-    std::deque<void *> programOrder;
-    // Contexts are few in practice; the cap only stops the map from keeping one entry per context forever.
-    static constexpr size_t kMaxClContexts = 4;
+std::deque<void *> programOrder;
+// Contexts are few in practice; the cap only stops the map from keeping one entry per context forever.
+static constexpr size_t kMaxClContexts = 4;
 
-    // Drops the oldest entry without destroying it: releasing kernels of a context that may already be gone is
-    // undefined for the driver, so the objects are left to it and only the bookkeeping goes.
-    void trim() {
-        while (programOrder.size() > kMaxClContexts) {
-            auto found = programs.find(programOrder.front());
-            if (found != programs.end()) {
-                found->second.release();
-                programs.erase(found);
-            }
-            programOrder.pop_front();
-        }
+// An OpenCL program and each kernel created from it retain their context. Once neither is needed, dropping the
+// owning object releases every child object and lets the context go too. Leaving the unique_ptr in the map while
+// releasing only the bookkeeping leaked all shader programs after enough queue contexts had been created.
+void trimPrograms() {
+    while (programOrder.size() > kMaxClContexts) {
+        programs.erase(programOrder.front());
+        programOrder.pop_front();
     }
+}
+
+void touchProgram(void *context) {
+    auto found = std::find(programOrder.begin(), programOrder.end(), context);
+    if (found != programOrder.end()) programOrder.erase(found);
+    programOrder.push_back(context);
+    trimPrograms();
+}
 std::unordered_map<void *, std::unique_ptr<LiteProgram>> litePrograms;
+std::deque<void *> liteProgramOrder;
+void touchLiteProgram(void *context) {
+    auto found = std::find(liteProgramOrder.begin(), liteProgramOrder.end(), context);
+    if (found != liteProgramOrder.end()) liteProgramOrder.erase(found);
+    liteProgramOrder.push_back(context);
+    while (liteProgramOrder.size() > kMaxClContexts) {
+        litePrograms.erase(liteProgramOrder.front());
+        liteProgramOrder.pop_front();
+    }
+}
 bool programFailed = false;
 bool liteProgramFailed = false;
 std::shared_ptr<const Plan> lastPlan;
@@ -1361,11 +1375,15 @@ static bool filmProProcRunLite(void *engine, const CaptureKernelArgs &builder, u
     if (liteProgramFailed) return false;
     void *context = nullptr;
     if (!clOk(api.queueInfo(queue, 0x1090, sizeof(context), &context, nullptr), "lite queue context")) return false;
+    touchLiteProgram(context);
     auto &program = litePrograms[context];
     if (!program) {
         program = buildLiteProgram(api, context, queue);
         if (!program) {
             litePrograms.erase(context);
+            liteProgramOrder.erase(
+                std::remove(liteProgramOrder.begin(), liteProgramOrder.end(), context),
+                liteProgramOrder.end());
             liteProgramFailed = true;
             return false;
         }
@@ -1429,17 +1447,15 @@ bool filmProProcRun(void *engine, const std::string &name, const CaptureKernelAr
     if (programFailed) return false;
     void *context = nullptr;
     if (!clOk(api.queueInfo(queue, 0x1090, sizeof(context), &context, nullptr), "queue context")) return false;
+    touchProgram(context);
     auto &program = programs[context];
-    if (programOrder.empty() || programOrder.back() != context) {
-        bool known = false;
-        for (void *key : programOrder) known = known || key == context;
-        if (!known) programOrder.push_back(context);
-        trim();
-    }
     if (!program) {
         program = buildProgram(api, context, queue);
         if (!program) {
             programs.erase(context);
+            programOrder.erase(
+                std::remove(programOrder.begin(), programOrder.end(), context),
+                programOrder.end());
             programFailed = true;
             return false;
         }

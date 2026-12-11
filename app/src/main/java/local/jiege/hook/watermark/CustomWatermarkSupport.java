@@ -14,6 +14,7 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -37,6 +38,7 @@ final class CustomWatermarkSupport {
     static final int WATERMARK_TYPE_AI_MASTER = 9;
     static final int DEFAULT_GAINMAP_FORMAT = 3;
     private static final int MAX_LIVE_GL_RETAINED = 4;
+    private static final int MAX_HOLD_ENTRIES = 8;
     private static final String EXTRA_ORIG_JSON = "custom.wm.origJson";
     private static final String EXTRA_JSON_SAVED = "custom.wm.jsonSaved";
     private static final String EXTRA_PREV_SUB_CTX = "custom.wm.prevSubCtx";
@@ -51,10 +53,10 @@ final class CustomWatermarkSupport {
     private static volatile Field deferParamJsonField;
     private static volatile boolean deferParamJsonProbed;
 
-    private static final Map<Object, HoldEntry> HOLD_ENTRIES =
+    private static final Map<Object, HoldEntry> HOLD_ENTRIES = new IdentityHashMap<>();
+    private static final ArrayDeque<HoldEntry> RECENT_HOLD_ENTRIES = new ArrayDeque<>();
+    private static final Map<Bitmap[], WeakReference<HoldEntry>> ARRAY_ENTRIES =
             Collections.synchronizedMap(new WeakHashMap<>());
-    private static final Map<Bitmap[], HoldEntry> ARRAY_ENTRIES =
-            Collections.synchronizedMap(new IdentityHashMap<>());
     private static final ArrayDeque<LiveGlLayers> RETAINED_LIVE_GL = new ArrayDeque<>();
 
     private static final ThreadLocal<Boolean> IN_LIVE_PHOTO_UPDATE = new ThreadLocal<>();
@@ -66,6 +68,8 @@ final class CustomWatermarkSupport {
 
     interface HoldAdapter {
         int[] computeSubVideoPads(int uprightSubW, int uprightSubH);
+
+        long liveGlVersion();
 
         LiveGlLayers renderLiveGlLayers();
     }
@@ -88,6 +92,7 @@ final class CustomWatermarkSupport {
         final Bitmap[] probeB;
         final HoldAdapter adapter;
         volatile LiveGlLayers cachedGlLayers;
+        long cachedGlVersion = Long.MIN_VALUE;
 
         HoldEntry(Object hold, Bitmap[] probeA, Bitmap[] probeB, HoldAdapter adapter) {
             this.hold = hold;
@@ -96,14 +101,26 @@ final class CustomWatermarkSupport {
             this.adapter = adapter;
         }
 
-        LiveGlLayers getOrRenderLiveGlLayers() {
+        synchronized LiveGlLayers getOrRenderLiveGlLayers() {
+            long version = adapter.liveGlVersion();
             LiveGlLayers layers = cachedGlLayers;
-            if (layers == null) {
+            if (layers == null || cachedGlVersion != version) {
                 layers = adapter.renderLiveGlLayers();
                 cachedGlLayers = layers;
+                cachedGlVersion = version;
                 retainLiveGlLayers(layers);
             }
             return layers;
+        }
+
+        synchronized void releaseRetention() {
+            if (cachedGlLayers != null) {
+                synchronized (RETAINED_LIVE_GL) {
+                    RETAINED_LIVE_GL.remove(cachedGlLayers);
+                }
+                cachedGlLayers = null;
+                cachedGlVersion = Long.MIN_VALUE;
+            }
         }
     }
 
@@ -138,11 +155,24 @@ final class CustomWatermarkSupport {
             Object hold, Bitmap[] probeA, Bitmap[] probeB, HoldAdapter adapter) {
         if (hold == null || adapter == null) return;
         HoldEntry entry = new HoldEntry(hold, probeA, probeB, adapter);
-        HOLD_ENTRIES.put(hold, entry);
+        HoldEntry previous;
+        ArrayDeque<HoldEntry> evicted = new ArrayDeque<>();
+        synchronized (HOLD_ENTRIES) {
+            previous = HOLD_ENTRIES.put(hold, entry);
+            if (previous != null) RECENT_HOLD_ENTRIES.remove(previous);
+            RECENT_HOLD_ENTRIES.addFirst(entry);
+            while (RECENT_HOLD_ENTRIES.size() > MAX_HOLD_ENTRIES) {
+                HoldEntry eldest = RECENT_HOLD_ENTRIES.removeLast();
+                HOLD_ENTRIES.remove(eldest.hold);
+                evicted.addLast(eldest);
+            }
+        }
+        if (previous != null) previous.releaseRetention();
+        while (!evicted.isEmpty()) evicted.removeFirst().releaseRetention();
         synchronized (ARRAY_ENTRIES) {
             trimArrayEntriesLocked();
-            if (probeA != null) ARRAY_ENTRIES.put(probeA, entry);
-            if (probeB != null) ARRAY_ENTRIES.put(probeB, entry);
+            if (probeA != null) ARRAY_ENTRIES.put(probeA, new WeakReference<>(entry));
+            if (probeB != null) ARRAY_ENTRIES.put(probeB, new WeakReference<>(entry));
         }
     }
 
@@ -150,18 +180,35 @@ final class CustomWatermarkSupport {
         if (array == null || entry == null) return;
         synchronized (ARRAY_ENTRIES) {
             trimArrayEntriesLocked();
-            ARRAY_ENTRIES.put(array, entry);
+            ARRAY_ENTRIES.put(array, new WeakReference<>(entry));
         }
     }
 
     private static void trimArrayEntriesLocked() {
         if (ARRAY_ENTRIES.size() <= 64) return;
-        Iterator<HoldEntry> it = ARRAY_ENTRIES.values().iterator();
-        while (it.hasNext() && ARRAY_ENTRIES.size() > 32) {
-            HoldEntry e = it.next();
-            if (!HOLD_ENTRIES.containsKey(e.hold)) {
+        Iterator<Map.Entry<Bitmap[], WeakReference<HoldEntry>>> it =
+                ARRAY_ENTRIES.entrySet().iterator();
+        while (it.hasNext()) {
+            HoldEntry e = entryOf(it.next().getValue());
+            if (e == null || holdEntry(e.hold) == null) {
                 it.remove();
             }
+        }
+        it = ARRAY_ENTRIES.entrySet().iterator();
+        while (it.hasNext() && ARRAY_ENTRIES.size() > 32) {
+            it.next();
+            it.remove();
+        }
+    }
+
+    private static HoldEntry entryOf(WeakReference<HoldEntry> reference) {
+        return reference == null ? null : reference.get();
+    }
+
+    private static HoldEntry holdEntry(Object hold) {
+        if (hold == null) return null;
+        synchronized (HOLD_ENTRIES) {
+            return HOLD_ENTRIES.get(hold);
         }
     }
 
@@ -245,7 +292,7 @@ final class CustomWatermarkSupport {
                             : null;
                     HoldEntry entry;
                     synchronized (ARRAY_ENTRIES) {
-                        entry = argArr != null ? ARRAY_ENTRIES.get(argArr) : null;
+                        entry = argArr != null ? entryOf(ARRAY_ENTRIES.get(argArr)) : null;
                     }
                     if (entry == null && phase == 1) {
                         entry = ctx.entry;
@@ -320,7 +367,7 @@ final class CustomWatermarkSupport {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     Object hold = param.args.length > 1 ? param.args[1] : null;
-                    HoldEntry entry = hold != null ? HOLD_ENTRIES.get(hold) : null;
+                    HoldEntry entry = holdEntry(hold);
                     if (entry == null) return;
 
                     SubRectCtx prev = SUB_RECT_CTX.get();
@@ -424,7 +471,7 @@ final class CustomWatermarkSupport {
         if (args == null) return null;
         for (Object arg : args) {
             if (arg == null) continue;
-            HoldEntry entry = HOLD_ENTRIES.get(arg);
+            HoldEntry entry = holdEntry(arg);
             if (entry != null) return entry;
         }
         return null;

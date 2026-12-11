@@ -40,7 +40,7 @@
               "APS_CAPMODE_REAR_NORMAL"
             ],
             "not_eq":[
-              "paramsHolder->tilt_shift_type",
+              "paramsHolder->tiltshift_open",
               0
             ]
           }
@@ -3409,26 +3409,10 @@
       {
         "mode":"ALGO_HYBRIDRAW_MASTER_MODE",
         "condition":{
-          "and":{
-            "eq":[
-              "captureMode",
-              "APS_CAPMODE_MASTER"
-            ],
-            "or":{
-              "eq":[
-                "turboRawNightLimiter",
-                true
-              ],
-              "not_eq":[
-                "paramsHolder->exposure_time_from_app->-1->int64",
-                -1
-              ],
-              "not_eq1":[
-                "paramsHolder->iso_value_from_app",
-                -1
-              ]
-            }
-          }
+          "eq":[
+            "captureMode",
+            "APS_CAPMODE_MASTER"
+          ]
         },
         "algoResult":[
           {
@@ -3611,9 +3595,9 @@
                   }
                 },
                 "planResult":{
-                  "featureType":"APS_FEATURE_HYBRIDRAW_IZOOM_2EXP_QBC",
-                  "sensorMode":"APS_SENSOR_MODE_IZOOM_2DOL_QBC",
-                  "bracketMode":"APS_BRACKET_IZOOM"
+                  "featureType":"APS_FEATURE_HYBRIDRAW_2EXP",
+                  "sensorMode":"APS_SENSOR_MODE_2DOL",
+                  "bracketMode":"APS_BRACKET_NONE"
                 }
               },
               {

@@ -37,6 +37,7 @@ final class FillLightSave {
     private static final String[] MODES = {"portrait", "common"};
     /** Same photo announced twice (quick and final) must cost one cloud call. */
     private static final Map<String, Long> requested = new LinkedHashMap<>();
+    private static final int REQUESTED_LIMIT = 64;
 
     private FillLightSave() {}
 
@@ -99,6 +100,9 @@ final class FillLightSave {
             String key = photo.getAbsolutePath();
             if (requested.containsKey(key)) return false;
             requested.put(key, now);
+            while (requested.size() > REQUESTED_LIMIT) {
+                requested.remove(requested.keySet().iterator().next());
+            }
             return true;
         }
     }

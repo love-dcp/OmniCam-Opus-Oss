@@ -125,7 +125,8 @@ public final class FilterCards {
             if (view == null) continue;
             boolean isTitle = false;
             try {
-                isTitle = view.getId() > 0 && "effect_style_filter_hint".equals(view.getResources().getResourceEntryName(view.getId()));
+                isTitle = view.getId() != View.NO_ID
+                        && "effect_style_filter_hint".equals(view.getResources().getResourceEntryName(view.getId()));
             } catch (Resources.NotFoundException notNamed) {
                 // a view without a resource name is the label
             }

@@ -144,8 +144,8 @@ public final class JpegFile {
 
     /**
      * {@code keepTrailing == false} writes a plain SDR still: the marker segments in front of the
-     * image are carried over, the frames behind it (the Ultra HDR gain map) and the multi-picture
-     * block that points at them are not.
+     * image are carried over, the frames behind it (the Ultra HDR gain map), the multi-picture
+     * block that points at them, and the XMP container declaration that advertises them are not.
      *
      * <p>A gain map describes the camera's own pixels. Once the picture is re-encoded - blurred,
      * softened, redrawn - it no longer matches, and the gallery still applies it on top: measured on
@@ -167,8 +167,9 @@ public final class JpegFile {
      * and the vendor blocks (OPPO writes two APP4 "QTI Debug Metadata" segments, and a live photo
      * hangs its multi-picture MPF block on APP2). Null if the file carries none.
      *
-     * <p>With {@code keepTrailing == false} the multi-picture block is left behind as well: it points
-     * at frames that are not being carried over.
+     * <p>With {@code keepTrailing == false} the multi-picture block and the XMP container directory
+     * are left behind as well: both point at frames that are not being carried over. Keeping only
+     * the MPF removed leaves a file whose XMP still claims an HDR gain map is present.
      */
     private static Meta metadata(byte[] original, boolean keepTrailing) {
         try {
@@ -199,7 +200,9 @@ public final class JpegFile {
                     boolean mpf = !keepTrailing && marker == 0xE2 && end - at > 8
                         && original[at + 4] == 'M' && original[at + 5] == 'P'
                         && original[at + 6] == 'F' && original[at + 7] == 0;
-                    if (!icc && !mpf) {
+                    boolean xmpContainer = !keepTrailing && marker == 0xE1
+                        && contains(original, at + 4, end, "Container:Directory");
+                    if (!icc && !mpf && !xmpContainer) {
                         out.write(original, at, end - at);
                         count++;
                     }
@@ -423,6 +426,18 @@ public final class JpegFile {
             int octet = big ? (value >>> (8 * (size - 1 - i))) & 0xFF : (value >>> (8 * i)) & 0xFF;
             data[at + i] = (byte) octet;
         }
+    }
+
+    private static boolean contains(byte[] data, int from, int to, String text) {
+        int limit = to - text.length();
+        outer:
+        for (int at = Math.max(0, from); at <= limit; at++) {
+            for (int i = 0; i < text.length(); i++) {
+                if ((data[at + i] & 0xFF) != text.charAt(i)) continue outer;
+            }
+            return true;
+        }
+        return false;
     }
 
     /**

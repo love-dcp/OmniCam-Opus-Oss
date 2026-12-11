@@ -25,7 +25,7 @@ public final class MasterStylesOfflineTest {
 
     public static void main(String[] args) {
         // Persisted master_look values stay with their styles.
-        int[] persisted = {0, 10, 1, 2, 3, 4, 7, 8, 11, 12, 13, 14, 15};
+        int[] persisted = {0, 10, 1, 2, 3, 4, 7, 8, 17, 18, 11, 13, 14, 15, 16, 19};
         check(MasterStyles.ALL.length == persisted.length, "style count");
         Set<Integer> indices = new HashSet<>();
         for (int i = 0; i < persisted.length; i++) {
@@ -33,9 +33,10 @@ public final class MasterStylesOfflineTest {
             check(indices.add(persisted[i]), "unique index");
             check(MasterStyles.byIndex(persisted[i]) == MasterStyles.ALL[i], "lookup by index " + i);
         }
-        check(MasterStyles.ALL[0].label.equals("OPPO") && !MasterStyles.ALL[0].blendable(), "stock look is listed first and not blendable");
+        check(MasterStyles.ALL[0].index == 0 && MasterStyles.ALL[0].label.length() > 0 && !MasterStyles.ALL[0].blendable(),
+            "stock look is listed first and not blendable");
         check(MasterStyles.byIndex(6) == MasterStyles.DEFAULT && MasterStyles.byIndex(9) == MasterStyles.DEFAULT, "unknown index is the default style");
-        check(ModuleSettings.defaultInt(ModuleSettings.MASTER_LOOK) == style("X2D").index, "default style is X2D");
+        check(ModuleSettings.defaultInt(ModuleSettings.MASTER_LOOK) == MasterStyles.DEFAULT.index, "default style is the stock look");
 
         // Every option card has labels for its ids, summaries line up, and the first option is the default.
         for (MasterStyle s : MasterStyles.ALL) {
@@ -55,7 +56,7 @@ public final class MasterStylesOfflineTest {
         Map<String, Integer> none = new HashMap<>();
         check(style("X2D").lookId(selections(none)).equals("hncs"), "X2D default look");
         MasterStyle.Choice hncsChoice = style("X2D").choices()[0];
-        check(hncsChoice.ids.length == 7, "HNCS choice count");
+        check(hncsChoice.ids.length == 6, "HNCS choice count");
         Set<String> hncs = new HashSet<>();
         for (int i = 0; i < hncsChoice.ids.length; i++) {
             Map<String, Integer> m = new HashMap<>();
@@ -64,7 +65,7 @@ public final class MasterStylesOfflineTest {
             check(id.equals(i == 0 ? "hncs" : "hncs_" + hncsChoice.ids[i]), "HNCS look id " + i);
             hncs.add(id);
         }
-        check(hncs.size() == 7, "HNCS look coverage");
+        check(hncs.size() == 6, "HNCS look coverage");
         // HNCS Phocus film grain presets and blend/style activation isolation.
         MasterStyle hncsStyle = style("X2D");
         check(!HncsStyle.isGrainActive(hncsStyle, false, 100, 100, selections(none)), "HNCS grain default off");
@@ -92,10 +93,10 @@ public final class MasterStylesOfflineTest {
         check(style("M9").lookId(selections(none)).equals("leica_m9"), "M9 selection");
         check(style("X100VI").choices()[0].ids.length == 20, "X100VI coverage");
         check(style("X100VI").lookId(selections(none)).equals("x100vi_provia"), "X100VI default look");
-        check(MasterStyles.byIndex(12).choices()[0].ids.length == 20, "Adobe Fuji coverage");
-        check(MasterStyles.byIndex(13).choices()[0].ids.length == 12, "Adobe Sigma coverage");
-        check(MasterStyles.byIndex(14).choices()[0].ids.length == 8, "Adobe OM System coverage");
-        check(MasterStyles.byIndex(15).choices()[0].ids.length == 9, "Adobe Sony coverage");
+        check(style("适马").choices()[0].ids.length == 12, "Adobe Sigma coverage");
+        check(style("奥之心").choices()[0].ids.length == 8, "Adobe OM System coverage");
+        check(style("索尼").choices()[0].ids.length == 9, "Adobe Sony coverage");
+        check(style("尼康").choices()[0].ids.length == 23, "Adobe Nikon coverage");
         Map<String, Integer> darktable = new HashMap<>();
         darktable.put("master_look_darktable", 2);
         check(style("Darktable").lookId(selections(darktable)).equals("agx"), "Darktable AgX selection");
@@ -116,7 +117,7 @@ public final class MasterStylesOfflineTest {
 
         // Film: the look id is the film; the finish is offered per kind of film, and a stale choice falls back to the film's own.
         MasterStyle film = style("胶片");
-        MasterStyle.Choice films = film.choices()[0], finishes = film.choices()[1];
+        MasterStyle.Choice films = film.choices()[0], finishes = film.choices()[2];
         int positive = 0;
         for (int f = 0; f < films.ids.length; f++) {
             Map<String, Integer> base = new HashMap<>();
@@ -127,7 +128,7 @@ public final class MasterStylesOfflineTest {
             // A normal reversal film offers match + 2 positive papers; a reflection-print one (instant film) only match
             // (positive paper is for projected slides); a negative offers everything up to the positive papers.
             boolean isPositive = offered == 3 || offered == 1;
-            check(isPositive || offered == 12, "finishes offered for film " + f);
+            check(isPositive || offered == 11, "finishes offered for film " + f + ": " + offered);
             if (isPositive) positive++;
             Map<String, Integer> stale = new HashMap<>(base);
             stale.put("master_look_finish", isPositive ? 2 : 12);  // never offered to a positive film either way

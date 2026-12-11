@@ -150,3 +150,81 @@ Native 峰值 101 MB → 空闲 48 MB。
   `natural.srkeep` / `filmtrace` 开着都会逐帧打日志或写文件，用户当场能感觉到卡。
   `work/natural/clear_props.sh` 一次清完（空值必须写成设备上的脚本再 `su -c sh`，adb 多层转义会吃掉空串）。
 - 不要在拍摄中的设备上跑全盘 `find`：这次把 `com.heytap.accessory` 拖进了系统 ANR。
+
+## 六、2026-12-10，3.6.6 全面复审
+
+这一轮在 3.6.5 的 POP 自拍、普通照片自拍颜色和 25MP 修复稳定后，重新检查了静态缓存、图片与
+HardwareBuffer 临时对象、线程池队列、OpenCL/GL 上下文缓存、活动销毁清理，以及每帧日志路径。
+结论按验证程度分开记录：
+
+- **代码审计确认**：下列对象有明确增长条件或生命周期缺口，已经修改。
+- **编译验证**：Java、Kotlin、Lint、离线测试通过，只代表代码可构建、既有逻辑测试通过。
+- **设备实测**：只记录手机上实际拍照或连续操作得到的结论；未重测的项目不写成已通过。
+
+### 1. 已修的对象增长与生命周期问题
+
+1. `AiCompositionCloud.wrapHardwareBuffer()` 在硬件位图回退路径中保留了临时 Bitmap。
+   现在临时对象在 `finally` 中回收，异常路径也不会漏。
+2. `MasterColor` 的异步写队列原来是无界单线程队列。预览连续刷新时，待写状态会越积越多；
+   现在改为容量 1 的“保留最新状态”队列，旧状态被合并，不会积压。
+3. `film_proproc.cpp` 的 OpenCL program / kernel 表只按 context 增长。现在只保留最近 4 个
+   context，淘汰时由拥有对象调用 `clReleaseProgram` / `clReleaseKernel`，同时从两张索引表移除，
+   不再只删书签而漏掉底层对象。
+4. `LeicaEngine` 的样式、字体和贴图缓存原来没有硬上限。现在样式与字体各 24 项，贴图同时受
+   条目数和解码字节数限制；命中失效 Bitmap 时先移除再重建。
+5. `PhocusEngine` 的字体与贴图缓存已限制为 16 / 12 项，贴图另有 32 MB 解码预算。
+6. `GalleryColorPalette` 在旋转输入图片前增加整图像素预算；静态字节缓存限制 16 MB；
+   `GalleryPaletteScope.closeEditor()` 退出编辑会话时释放输入、输出字节缓存，减少从相册反复进入
+   编辑页后的常驻内存。
+7. `PopDeferDiagnostics.LAST_LOG` 不再依赖过期清理才缩小，硬上限为 128 项；
+   `PopFisheyeSupport` 的一次性回答与追踪表改为严格限长去重表，防止厂商动态日志键无限增长。
+8. `LegacyFilterPanel` 的 presenter / beauty UI 改为弱键，并在相机 Activity 销毁时清理持有该
+   Activity 的 presenter、当前页面和页面映射；`MasterContrast` 同样在 Activity 销毁时释放菜单引用。
+9. `ShutterSound` 对一直未完成加载的播放等待和未收到 stop 的替身流增加过期清理，避免长会话中
+   SoundPool stream id 对应的表持续增长。
+10. `HighPixelCaptureFilter` 的诊断去重键改为最多 64 项。导入滤镜的 ID 不是封闭集合，不能把
+    诊断字符串当作永久键。
+
+### 2. 复审计、确认有界或生命周期正确的对象
+
+- `FrontSelfieSkin`、`NaturalSoftenSave`、`TiltShiftSave` 的照片路径去重表已有 32 项上限。
+- `FillLightSave` 的照片请求表按 5 分钟过期，并且最多 64 项。
+- `PhotoIzoom` 的请求键、会话键、已接受值、追踪键和 shape 键只来自固定标签表或已有上限。
+- `MasterPhysicalVignette` 的 GL context 表通过 `rememberContext()` 限制数量，并在 context 被淘汰时
+  同时删除纹理与 uniform 书签。
+- `CustomWatermarkSupport` 的 hold 表最多 8 项，实时 GL 图层最多保留 4 份；被替换的 hold 会先释放
+  自己持有的图层。
+- `PopStillFisheye` 的 JPEG 签名去重表、`PopFrontDeferGuard` 的前摄身份表、POP 诊断活动表都有
+  硬上限；POP 前摄延迟路径没有回退成无界旁路。
+- 固定常量表（滤镜 ID、机型、字段名、样式表）不会以拍摄次数为维度增长，保留静态强引用不会造成
+  慢漏。
+
+### 3. 本轮验证结果
+
+- `tools/offline_tests/run.ps1`：`PASS: 67 checks`、`PASS: 24 store checks`、
+  `PASS MasterStyles`，Java 烘焙器与 Python 烘焙器逐字节一致。
+- `:app:compileDebugJavaWithJavac`：通过。
+- `:app:lintDebug`：任务通过；报告仍有 213 条既有非阻断提示，不能代替设备性能验证。
+- `tools/zip_module.py` 与 `tools/check_pkj110_25mp_config.py`：Python 语法检查通过。
+- 发布前设备基线只记录已由用户实际确认的项目：3.6.5 上普通照片前置连续拍摄颜色正常，
+  后摄 25MP 正常。3.6.6 新包的覆盖安装、完整卸载、前置 25MP、POP 连续自拍和 POP 高像素仍需
+  在新包安装后单独回归，不能引用旧包结论。
+
+## 七、2026-12-11，3.6.8 稳定版打包验证
+
+3.6.8（versionCode 680）在 GR 偏绿修复并经真机确认后作为稳定版打包。发布前检查：
+
+- `tools/offline_tests/run.ps1`：`PASS: 67 checks`、Java/Python 烘焙器逐字节一致（0 字节差）、
+  `PASS: 24 store checks`、`PASS MasterStyles`。
+- 模块全部 8 个 shell 脚本 `bash -n` 语法通过，且无 CRLF 行尾。
+- `tools/zip_module.py` 强制校验通过：PKJ110 25MP 配置 46 个决策点一致、36 张 GR LUT 全部中性
+  （R=G=B，最大差值 0）、APK 签名/版本（Opus 3.6.8 / 680）与 module.prop 一致、ZIP 完整性与
+  脚本 0755 权限校验通过。
+- 产物：`module/omnicam-opus-stable-3.6.8.zip`（约 183 MB，含 `omnicam-muse-Opus-3.6.8.apk`）。
+- 安装/卸载脚本复查：`customize.sh` 按版本号取 APK 并在失败时中止刷入；`uninstall.sh` 用
+  更新标记区分覆盖更新与真卸载；`uninstall_full.sh` 的删除均经 `allowed_data_path` 白名单校验，
+  不触碰 /odm/lib64 共享覆盖层。
+- 临时 root 热更新：`customize.sh` 在设备已完成开机时，刷入结束即把模块复制到正式目录并自动
+  回放挂载（`apply-now.sh --keep-camera` -> `post-mount.sh` -> `service.sh`），停相机/相册与
+  相机 provider 后重挂，全程不重启；失败只提示、不中止刷入，正常开机路径仍然兜底。
+  `post-mount.sh` 的库绑定改为先摘旧绑定再挂，保证回放可重复、不会叠加旧 inode。

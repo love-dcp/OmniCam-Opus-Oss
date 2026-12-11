@@ -5,7 +5,6 @@ import android.database.Cursor;
 import android.media.ExifInterface;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.media.MediaScannerConnection;
 import android.net.Uri;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XC_MethodHook.MethodHookParam;
@@ -14,14 +13,18 @@ import de.robv.android.xposed.XposedHelpers;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileOutputStream;
-import java.io.OutputStream;
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import local.jiege.hook.common.DeferredPhotoWatch;
+import local.jiege.hook.common.ImageBudget;
 import local.jiege.hook.common.JpegFile;
 import local.jiege.hook.common.Log;
+import local.jiege.hook.common.PhotoFile;
 import local.jiege.hook.common.Settings;
 import local.jiege.settings.ModuleSettings;
 
@@ -51,8 +54,6 @@ public final class NaturalSoftenSave {
     private static final String PROP_OFF = "persist.omnicam.natural.soften";
     /** q97 keeps 32 MP detail; anything lower is visible as blocking on its own. */
     private static final int QUALITY = 97;
-    /** A frame beyond this would need a 120 MB int[]; a phone photo never does. */
-    private static final int MAX_PIXELS = 30_000_000;
     /** How long to wait for the camera to finish writing the still. */
     private static final long WAIT_MS = 25_000L;
     /** A size that has held this long is not still being written. */
@@ -61,6 +62,8 @@ public final class NaturalSoftenSave {
     private static final long WATCH_MS = 120_000L;
     /** Rewrites allowed per photo: the draft, the full one, and one for an hdr merge after it. */
     private static final int WATCH_REPAIRS = 2;
+    /** One heavy rewrite at a time, with a fixed burst limit shared by the save and deferred paths. */
+    private static final int MAX_PENDING_REWRITES = 2;
     /** bake() answer: the file changed under us, bake the settled one (see {@link #rewrite}). */
     private static final long RETRY = -2L;
 
@@ -143,13 +146,20 @@ public final class NaturalSoftenSave {
             if (handled.size() > 32) handled.remove(handled.iterator().next());
         }
         Log.i(TAG, "photo " + photo.getName() + " queued for " + plan);
-        worker().submit(() -> {
-            try {
-                rewrite(photo, plan);
-            } catch (Throwable error) {
-                Log.e(TAG, "rewrite failed for " + photo.getName(), error);
+        try {
+            worker().submit(() -> {
+                try {
+                    rewrite(photo, plan);
+                } catch (Throwable error) {
+                    Log.e(TAG, "rewrite failed for " + photo.getName(), error);
+                }
+            });
+        } catch (RejectedExecutionException full) {
+            synchronized (handled) {
+                handled.remove(photo.getAbsolutePath());
             }
-        });
+            Log.i(TAG, "soften queue full, skipped " + photo.getName());
+        }
     }
 
     private static void rewrite(File photo, Plan plan) {
@@ -198,6 +208,7 @@ public final class NaturalSoftenSave {
 
     /** Applies the plan to the file and writes it back; returns the size written, or -1 untouched. */
     private static long bake(File photo, byte[] original, Plan plan) {
+        long sourceModified = photo.lastModified();
         BitmapFactory.Options probe = new BitmapFactory.Options();
         probe.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(original, 0, original.length, probe);
@@ -205,7 +216,7 @@ public final class NaturalSoftenSave {
             Log.i(TAG, "cannot read the still's size, no rewrite");
             return -1;
         }
-        if ((long) probe.outWidth * probe.outHeight > MAX_PIXELS) {
+        if (!ImageBudget.permits(probe.outWidth, probe.outHeight, 1)) {
             Log.i(TAG, "frame " + probe.outWidth + "x" + probe.outHeight + " too large");
             return -1;
         }
@@ -271,21 +282,18 @@ public final class NaturalSoftenSave {
                 Log.i(TAG, "rewritten still has a broken multi-picture block, keeping the camera's file");
                 return -1;
             }
-            if (photo.length() != original.length) {
+            if (photo.length() != original.length || photo.lastModified() != sourceModified) {
                 Log.i(TAG, photo.getName() + " changed while softening (" + original.length + " -> "
                     + photo.length() + " B), re-baking the settled file");
                 return RETRY;
             }
-            try (OutputStream stream = new FileOutputStream(photo)) {
-                stream.write(result);
-            }
-            Context context = context();
-            if (context != null) {
-                MediaScannerConnection.scanFile(context, new String[]{photo.getAbsolutePath()},
-                    new String[]{"image/jpeg"}, null);
-            }
+            PhotoFile.replace(photo, result);
+            PhotoFile.refresh(context(), photo);
             Log.i(TAG, "rewrote " + photo.getName() + " (" + effective + "), " + result.length + " B");
             return result.length;
+        } catch (OutOfMemoryError memoryError) {
+            Log.e(TAG, "not enough memory for " + photo.getName(), memoryError);
+            return -1;
         } catch (Throwable error) {
             Log.e(TAG, "bake failed for " + photo.getName(), error);
             return -1;
@@ -299,40 +307,33 @@ public final class NaturalSoftenSave {
      * writes the full picture over it later, which would drop the softening with it.
      */
     private static void watch(File photo, long written, Plan plan) {
-        Thread thread = new Thread(() -> {
-            long deadline = System.currentTimeMillis() + WATCH_MS;
-            long expected = written;
-            int repairs = 0;
-            while (System.currentTimeMillis() < deadline) {
-                try {
-                    Thread.sleep(2_000L);
-                } catch (InterruptedException stopped) {
-                    return;
-                }
-                long now = photo.length();
-                if (now <= expected) continue;
-                // Only growth is the camera writing its full-size picture over the draft. A shrink,
-                // or a change of a few bytes, is metadata being corrected.
-                if (now - expected < Math.max(4096L, expected / 50)) continue;
-                if (repairs >= WATCH_REPAIRS) {
-                    Log.i(TAG, photo.getName() + " rewritten again after softening, giving up");
-                    return;
-                }
-                Log.i(TAG, photo.getName() + " was replaced by the camera (" + expected + " -> "
-                    + now + " B), softening again");
-                byte[] fresh = JpegFile.readAll(photo);
-                if (fresh == null || !JpegFile.complete(fresh)) continue;
-                long result = bake(photo, fresh, plan);
-                // Only a write counts against the repair budget: a bake that found the file changing
-                // again (RETRY) or failed leaves the next pass of this loop to try once more.
-                if (result > 0) {
-                    repairs++;
-                    expected = result;
-                }
+        long[] expected = {written};
+        DeferredPhotoWatch.watch(photo, worker(), WATCH_MS, WATCH_REPAIRS, 4096L, deferred -> {
+            long now = deferred.length();
+            if (now <= expected[0]) {
+                expected[0] = now;
+                return DeferredPhotoWatch.Result.IGNORED;
             }
-        }, "omnicam-natural-watch");
-        thread.setDaemon(true);
-        thread.start();
+            // Only growth is the camera writing its full-size picture over the draft. A shrink, or
+            // a tiny metadata correction, must not blur a band that is already present.
+            if (now - expected[0] < Math.max(4096L, expected[0] / 50)) {
+                return DeferredPhotoWatch.Result.IGNORED;
+            }
+            Log.i(TAG, deferred.getName() + " was replaced by the camera (" + expected[0]
+                + " -> " + now + " B), softening again");
+            byte[] fresh = JpegFile.readAll(deferred);
+            if (fresh == null || !JpegFile.complete(fresh)) {
+                return DeferredPhotoWatch.Result.IGNORED;
+            }
+            long result = bake(deferred, fresh, plan);
+            if (result > 0) {
+                expected[0] = result;
+                return DeferredPhotoWatch.Result.REPAIRED;
+            }
+            return result == RETRY
+                ? DeferredPhotoWatch.Result.RETRY
+                : DeferredPhotoWatch.Result.IGNORED;
+        });
     }
 
     /** One worker: rewriting a 16 MP still is heavy, and two at once would only fight for memory. */
@@ -341,11 +342,15 @@ public final class NaturalSoftenSave {
         if (current != null) return current;
         synchronized (NaturalSoftenSave.class) {
             if (worker == null) {
-                worker = Executors.newSingleThreadExecutor(runnable -> {
-                    Thread thread = new Thread(runnable, "omnicam-natural");
-                    thread.setDaemon(true);
-                    return thread;
-                });
+                worker = new ThreadPoolExecutor(
+                    1, 1, 0L, TimeUnit.MILLISECONDS,
+                    new ArrayBlockingQueue<>(MAX_PENDING_REWRITES),
+                    runnable -> {
+                        Thread thread = new Thread(runnable, "omnicam-natural");
+                        thread.setDaemon(true);
+                        return thread;
+                    },
+                    new ThreadPoolExecutor.AbortPolicy());
             }
             return worker;
         }

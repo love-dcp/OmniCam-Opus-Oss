@@ -12,6 +12,7 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -36,9 +37,9 @@ public final class MasterProPresets {
     private static final ThreadLocal<Boolean> switchingInEffectPanel = new ThreadLocal<>();
     private static ClassLoader loader;
     private static Symbols symbols;
-    private static volatile Object currentPresenter;
-    private static View.OnClickListener gear;
-    private static Dialog professionalDialog;
+    private static volatile WeakReference<Object> currentPresenter = new WeakReference<>(null);
+    private static WeakReference<View.OnClickListener> gear = new WeakReference<>(null);
+    private static WeakReference<Dialog> professionalDialog = new WeakReference<>(null);
     private static String lastSelection;
     private static long selectionGeneration;
 
@@ -51,13 +52,13 @@ public final class MasterProPresets {
 
         XposedBridge.hookAllConstructors(presenterClass, new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam p) {
-                currentPresenter = p.thisObject;
+                currentPresenter = new WeakReference<>(p.thisObject);
             }
         });
 
         XposedBridge.hookMethod(symbols.method("CaptureParams.beforePreview"), new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam p) throws Throwable {
-                currentPresenter = p.thisObject;
+                currentPresenter = new WeakReference<>(p.thisObject);
                 Object view = symbols.get("CaptureParams.view", p.thisObject);
                 if (view != null) {
                     symbols.set("CaptureView.resetOnPreview", view, false);
@@ -80,7 +81,9 @@ public final class MasterProPresets {
         Class<?> gearClass = symbols.cls("CaptureParams.gearListener");
         XposedBridge.hookAllConstructors(gearClass, new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam p) {
-                if (presenterOf(p.thisObject, presenterClass) != null) gear = (View.OnClickListener) p.thisObject;
+                if (presenterOf(p.thisObject, presenterClass) != null) {
+                    gear = new WeakReference<>((View.OnClickListener) p.thisObject);
+                }
             }
         });
 
@@ -103,14 +106,15 @@ public final class MasterProPresets {
         });
         XposedBridge.hookMethod(symbols.method("EffectData.savePreset"), new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam p) throws Throwable {
-                if (professionalDialog == null || !professionalDialog.isShowing()) return;
+                Dialog dialog = professionalDialog.get();
+                if (dialog == null || !dialog.isShowing()) return;
                 saving.set(true);
                 p.setObjectExtra("proValues", snapshot());
             }
             @Override protected void afterHookedMethod(MethodHookParam p) throws Throwable {
                 if (p.getObjectExtra("proValues") == null) return;
                 saving.remove();
-                professionalDialog = null;
+                professionalDialog = new WeakReference<>(null);
                 Object result = p.getResult();
                 if (result != null && (Integer) symbols.get("PresetSaveResult.status", result) == 0) {
                     String key = createdKey.get();
@@ -341,7 +345,7 @@ public final class MasterProPresets {
             Object manager = symbols.get("PresetUi.data", owner);
             Object current = symbols.call("EffectData.current", manager);
             symbols.call("PresetUi.showInput", owner, 0, current);
-            professionalDialog = (Dialog) symbols.get("PresetUi.dialog", owner);
+            professionalDialog = new WeakReference<>((Dialog) symbols.get("PresetUi.dialog", owner));
         } else {
             String key = ModuleEffects.scope(symbols);
             DataStore.put(symbols, loader, record(key), "");
@@ -368,8 +372,9 @@ public final class MasterProPresets {
     }
 
     private static Object presenter() {
-        if (currentPresenter != null) return currentPresenter;
-        return presenterOf(gear, symbols.cls("CaptureParams"));
+        Object current = currentPresenter.get();
+        if (current != null) return current;
+        return presenterOf(gear.get(), symbols.cls("CaptureParams"));
     }
 
     private static boolean inPro() throws Throwable {
@@ -423,14 +428,15 @@ public final class MasterProPresets {
     }
 
     private static void switchGear(Object presenter) throws Throwable {
-        if (gear == null) return;
+        View.OnClickListener listener = gear.get();
+        if (listener == null) return;
         Object effectPanel = symbols.get("CaptureParams.effectMenu", presenter);
         if (effectPanel != null && (Boolean) symbols.call("EffectMenuBase.expanded", effectPanel)) {
             switchingInEffectPanel.set(true);
-            try { gear.onClick(null); }
+            try { listener.onClick(null); }
             finally { switchingInEffectPanel.remove(); }
         } else {
-            gear.onClick(null);
+            listener.onClick(null);
         }
     }
 }

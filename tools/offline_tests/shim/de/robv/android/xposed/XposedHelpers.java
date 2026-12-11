@@ -43,6 +43,19 @@ public final class XposedHelpers {
         throw new NoSuchMethodError(obj.getClass().getName() + "#" + name);
     }
 
+    public static Object callStaticMethod(Class<?> type, String name, Object... args) {
+        for (Method method : type.getDeclaredMethods()) {
+            if (!method.getName().equals(name) || !matches(method.getParameterTypes(), args)) continue;
+            try {
+                method.setAccessible(true);
+                return method.invoke(null, args);
+            } catch (ReflectiveOperationException error) {
+                throw new RuntimeException(error);
+            }
+        }
+        throw new NoSuchMethodError(type.getName() + "#" + name);
+    }
+
     // Hook installation is not exercised offline.
     public static Class<?> findClass(String className, ClassLoader classLoader) {
         throw new UnsupportedOperationException("offline");

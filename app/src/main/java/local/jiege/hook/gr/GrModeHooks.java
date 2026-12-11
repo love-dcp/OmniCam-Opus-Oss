@@ -95,8 +95,8 @@ final class GrModeHooks {
         final Method professionalSupport = SuperCall.pin(symbols.cls("ProMode"), "getSupportFunction", String.class);
         XposedHelpers.findAndHookMethod(grMode, "getSupportFunction", String.class, new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                if (GrState.currentMode != param.thisObject) {
-                    GrState.currentMode = param.thisObject;
+                if (GrState.currentMode() != param.thisObject) {
+                    GrState.setCurrentMode(param.thisObject);
                     GrSnapFocus.onModeAttached(param.thisObject);
                 }
                 String key = (String) param.args[0];
@@ -132,7 +132,8 @@ final class GrModeHooks {
             new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
                     View view = (View) param.thisObject;
-                    if (view.getId() <= 0 || !"switch_camera_button".equals(view.getResources().getResourceEntryName(view.getId()))) return;
+                    if (view.getId() == View.NO_ID
+                            || !"switch_camera_button".equals(view.getResources().getResourceEntryName(view.getId()))) return;
                     int visibility = (Integer) param.args[0];
                     if ((visibility == View.INVISIBLE || visibility == View.GONE) && GrState.isGrMode() && !styleChipsOpen(symbols)) {
                         param.args[0] = View.VISIBLE;
@@ -151,7 +152,8 @@ final class GrModeHooks {
             new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
                     View view = (View) param.thisObject;
-                    if ((Integer) param.args[0] != View.VISIBLE || !GrState.isGrMode() || view.getId() <= 0) return;
+                    if ((Integer) param.args[0] != View.VISIBLE || !GrState.isGrMode()
+                            || view.getId() == View.NO_ID) return;
                     String name = view.getResources().getResourceEntryName(view.getId());
                     if ("camera_menu_right_enter_button".equals(name) || "camera_menu_right_enter_button_filter".equals(name)) {
                         param.args[0] = View.GONE;
@@ -163,7 +165,7 @@ final class GrModeHooks {
 
     /** The capture-params presenter of the activity hosting the current GR mode, or null. */
     static Object captureParams(Symbols symbols) throws Throwable {
-        Object activity = modeActivity(GrState.currentMode);
+        Object activity = modeActivity(GrState.currentMode());
         if (activity == null) return null;
         Object features = symbols.call("FeatureManager.of", null, activity);
         return features == null ? null : symbols.call("FeatureManager.captureParams", features);

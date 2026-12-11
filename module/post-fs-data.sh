@@ -26,6 +26,7 @@ LOG=$MODDIR/bind.log
 # which for basictone stalls the preview pipeline).
 MERGED_ROOT=/data/adb/omnicam_opus/merged
 set -u
+BIND_FAILURES=0
 
 log() {
     echo "$1" >> "$LOG"
@@ -98,8 +99,17 @@ detect_profile() {
 bind_file() {
     SOURCE="$1"
     TARGET="$2"
-    if [ ! -f "$SOURCE" ]; then log "skip $TARGET: no payload"; return 0; fi
-    if [ ! -f "$TARGET" ]; then log "skip $TARGET: target absent"; return 0; fi
+    REQUIRED="${3:-0}"
+    if [ ! -f "$SOURCE" ]; then
+        log "skip $TARGET: no payload"
+        if [ "$REQUIRED" = "1" ]; then BIND_FAILURES=$((BIND_FAILURES + 1)); fi
+        return 1
+    fi
+    if [ ! -f "$TARGET" ]; then
+        log "skip $TARGET: target absent"
+        if [ "$REQUIRED" = "1" ]; then BIND_FAILURES=$((BIND_FAILURES + 1)); fi
+        return 1
+    fi
     # Drop any earlier bind at this target first: an in-place module update re-extracts
     # /data/adb/modules/<id>, and a bind from the previous run would keep serving the deleted
     # inode, so the camera would read the OLD file even though this phase has just run again.
@@ -113,6 +123,8 @@ bind_file() {
         log "file bind ok $TARGET"
     else
         log "file bind FAIL $TARGET"
+        BIND_FAILURES=$((BIND_FAILURES + 1))
+        return 1
     fi
 }
 
@@ -120,8 +132,16 @@ bind_native_file() {
     SOURCE="$1"
     TARGET="$2"
     CTX="$3"
-    if [ ! -f "$SOURCE" ]; then log "skip $TARGET: no payload"; return 0; fi
-    if [ ! -f "$TARGET" ]; then log "skip $TARGET: target absent"; return 0; fi
+    if [ ! -f "$SOURCE" ]; then
+        log "skip $TARGET: no payload"
+        BIND_FAILURES=$((BIND_FAILURES + 1))
+        return 1
+    fi
+    if [ ! -f "$TARGET" ]; then
+        log "skip $TARGET: target absent"
+        BIND_FAILURES=$((BIND_FAILURES + 1))
+        return 1
+    fi
     while grep -q " $TARGET " /proc/self/mounts 2>/dev/null; do
         umount "$TARGET" 2>>"$LOG" || break
     done
@@ -132,6 +152,8 @@ bind_native_file() {
         log "native bind ok $TARGET"
     else
         log "native bind FAIL $TARGET"
+        BIND_FAILURES=$((BIND_FAILURES + 1))
+        return 1
     fi
 }
 
@@ -150,7 +172,8 @@ bind_merged_dir() {
     log "merge $TARGET from $LIVE"
     if [ ! -d "$LIVE" ]; then
         log "missing live $LIVE"
-        return 0
+        BIND_FAILURES=$((BIND_FAILURES + 1))
+        return 1
     fi
     mkdir -p "$ROOT"
     # A previous run in the same boot (KernelSU re-runs this phase after an in-place update) left
@@ -164,9 +187,17 @@ bind_merged_dir() {
         rm -rf "$DEST"
     fi
     mkdir -p "$DEST"
-    cp -a "$LIVE"/. "$DEST"/
+    if ! cp -a "$LIVE"/. "$DEST"/ 2>>"$LOG"; then
+        log "live copy FAIL $LIVE"
+        BIND_FAILURES=$((BIND_FAILURES + 1))
+        return 1
+    fi
     if [ -d "$EXTRA" ]; then
-        cp -a "$EXTRA"/. "$DEST"/
+        if ! cp -a "$EXTRA"/. "$DEST"/ 2>>"$LOG"; then
+            log "extra copy FAIL $EXTRA"
+            BIND_FAILURES=$((BIND_FAILURES + 1))
+            return 1
+        fi
     fi
     label_tree "$DEST"
     log "live_count=$(ls "$LIVE" | wc -l) merged_count=$(ls "$DEST" | wc -l)"
@@ -174,6 +205,8 @@ bind_merged_dir() {
         log "dir bind ok $TARGET"
     else
         log "dir bind FAIL $TARGET"
+        BIND_FAILURES=$((BIND_FAILURES + 1))
+        return 1
     fi
 }
 
@@ -188,6 +221,20 @@ else
     CONFIG_SRC=$MODDIR/payload_pkj110
 fi
 log "begin profile=$PROFILE config=$CONFIG_SRC"
+
+# The front-selfie skin rewrite is opt-in. It used to be enabled by default, but an on-device
+# A/B showed that the latest module-off X9U stills were visually correct even though their Cr
+# statistics looked warm. Rewriting those normal files caused red/cyan shifts in the gallery.
+# Migrate the old default once; a later explicit selfieskin=1 is left untouched.
+SELFIE_SKIN_MARK=/data/adb/omnicam_opus/selfie_skin_default_off_v1
+if [ ! -f "$SELFIE_SKIN_MARK" ]; then
+    if [ "$(getprop_safe persist.omnicam.selfieskin)" = "1" ]; then
+        setprop persist.omnicam.selfieskin 0 2>/dev/null \
+            && log "front selfie skin default migrated to opt-in (was 1)"
+    fi
+    mkdir -p /data/adb/omnicam_opus
+    : > "$SELFIE_SKIN_MARK"
+fi
 
 # [PKJ110] Palette backend on by default.
 #
@@ -247,14 +294,14 @@ if [ "$PROFILE" = PMA110 ]; then
     for NAME in camera_unit_config camera_unit_feature_config.protobuf oplus_camera_config \
                 oplus_camera_algo_switch_config oplus_camera_aps_config \
                 oplus_camera_preview_decision_config.json; do
-        bind_file "$CONFIG_SRC/$NAME" "/odm/etc/camera/config/$NAME"
+        bind_file "$CONFIG_SRC/$NAME" "/odm/etc/camera/config/$NAME" 1
     done
     # Forced shutter sound stream at the system volume curve (see tools/patch_audio_volumes.py).
-    bind_file "$MODDIR/payload/audio_policy_volumes.xml" /odm/etc/audio/audio_policy_volumes.xml
+    bind_file "$MODDIR/payload/audio_policy_volumes.xml" /odm/etc/audio/audio_policy_volumes.xml 1
 else
     for NAME in camera_unit_config camera_unit_feature_config.protobuf \
                 oplus_camera_algo_switch_config; do
-        bind_file "$CONFIG_SRC/$NAME" "/odm/etc/camera/config/$NAME"
+        bind_file "$CONFIG_SRC/$NAME" "/odm/etc/camera/config/$NAME" 1
     done
     log "encrypted oplus_* configs left stock: X8U copies are not interchangeable"
     log "audio policy skip: built from PMA110 stock"
@@ -334,15 +381,19 @@ else
     if [ -d "$MODDIR/payload/x10_basictone/palette" ]; then
         mkdir -p "$BT_EXTRA/palette" "$BT_EXTRA/setting"
         cp -a "$MODDIR/payload/x10_basictone/palette"/. "$BT_EXTRA/palette"/ 2>>"$LOG" \
-            || log "palette copy FAIL"
+            || { log "palette copy FAIL"; BIND_FAILURES=$((BIND_FAILURES + 1)); }
         for INI in "$MODDIR/payload/x10_basictone/setting"/SimTool_Palette_*.ini \
                    "$MODDIR/payload/x10_basictone/setting"/SimTool_Preview_Palette_Normal.ini; do
             [ -f "$INI" ] || continue
-            cp -a "$INI" "$BT_EXTRA/setting"/ 2>>"$LOG" || log "palette ini copy FAIL: $INI"
+            cp -a "$INI" "$BT_EXTRA/setting"/ 2>>"$LOG" \
+                || { log "palette ini copy FAIL: $INI"; BIND_FAILURES=$((BIND_FAILURES + 1)); }
         done
         log "palette extra: $(find "$BT_EXTRA/palette" -type f | wc -l) cards, $(ls "$BT_EXTRA/setting" | wc -l) inis"
     else
         log "palette skip: no payload"
+        if [ "$(getprop_safe persist.omnicam.palettebt)" = "1" ]; then
+            BIND_FAILURES=$((BIND_FAILURES + 1))
+        fi
     fi
     if [ "$(getprop_safe persist.omnicam.palettebt)" = "1" ] \
         && [ -d "$MODDIR/payload/x10_basictone/lmt" ]; then
@@ -352,17 +403,23 @@ else
                 log "lmt: ${F##*/} skipped (X8U keeps its own tone; scmerge=1 to restore)"
                 continue
             fi
-            [ -f "$F" ] && cp -a "$F" "$BT_EXTRA/lmt"/ 2>>"$LOG" || log "lmt copy FAIL: ${F##*/}"
+            if [ -f "$F" ] && ! cp -a "$F" "$BT_EXTRA/lmt"/ 2>>"$LOG"; then
+                log "lmt copy FAIL: ${F##*/}"
+                BIND_FAILURES=$((BIND_FAILURES + 1))
+            fi
         done
         for I in 0 1 2 3; do
             if [ -f "/odm/etc/camera/basictone/lmt/LMTLut$I" ]; then
                 cp -a "/odm/etc/camera/basictone/lmt/LMTLut$I" "$BT_EXTRA/lmt/LMTPhotoLut$I" 2>>"$LOG" \
-                    || log "LMTPhotoLut$I copy FAIL"
+                    || { log "LMTPhotoLut$I copy FAIL"; BIND_FAILURES=$((BIND_FAILURES + 1)); }
             fi
         done
         log "lmt extra: $(ls "$BT_EXTRA/lmt" 2>/dev/null | wc -l) files"
     else
         log "lmt skip: palettebt=$(getprop_safe persist.omnicam.palettebt) (stock backend)"
+        if [ "$(getprop_safe persist.omnicam.palettebt)" = "1" ]; then
+            BIND_FAILURES=$((BIND_FAILURES + 1))
+        fi
     fi
 fi
 bind_merged_dir /odm/etc/camera/basictone "$BT_EXTRA" "$MERGED_ROOT" basictone /odm/etc/camera/basictone
@@ -391,7 +448,7 @@ if [ "$PROFILE" = PMA110 ]; then
         fi
     done
     for NAME in gamma_preview_sdr_conf.json gamma_quick_sdr_conf.json gamma_preview_hdr_conf.json; do
-        bind_file "$MODDIR/payload/gamma/$NAME" "/odm/etc/camera/$NAME"
+        bind_file "$MODDIR/payload/gamma/$NAME" "/odm/etc/camera/$NAME" 1
     done
 else
     log "isp skip: PKJ110 uses com.qti.tuned.zf* (per-sensor)"
@@ -471,7 +528,7 @@ else
     log "opengate rows skipped, live config missing or already has them"
 fi
 if [ "$HWSRC" != "$HWCFG" ]; then
-    bind_file "$HWSRC" "$HWCFG"
+    bind_file "$HWSRC" "$HWCFG" 1
 fi
 
 # --- [PKJ110] Native camera-stack patches ------------------------------------
@@ -637,3 +694,7 @@ if [ "$PROFILE" = PKJ110 ]; then
 fi
 
 log "end profile=$PROFILE"
+if [ "$BIND_FAILURES" != "0" ]; then
+    log "end with $BIND_FAILURES bind failure(s)"
+    exit 1
+fi

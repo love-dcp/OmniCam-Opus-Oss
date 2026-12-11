@@ -4,7 +4,6 @@ import android.content.Context;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.media.MediaScannerConnection;
 import android.net.Uri;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XC_MethodHook.MethodHookParam;
@@ -16,10 +15,16 @@ import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import local.jiege.hook.common.DeferredPhotoWatch;
+import local.jiege.hook.common.ImageBudget;
 import local.jiege.hook.common.JpegFile;
 import local.jiege.hook.common.Log;
+import local.jiege.hook.common.PhotoFile;
 
 /**
  * Puts the tilt-shift band onto the still the camera saved.
@@ -55,8 +60,6 @@ public final class TiltShiftSave {
     private static final String PROP_DEBUG = "persist.omnicam.tiltdebug";
     /** JPEG quality for the rewrite: q97 keeps 32 MP detail; q95 measurably softens it. */
     private static final int QUALITY = 97;
-    /** A frame beyond this would need a 120 MB int[] for a band that a phone photo never needs. */
-    private static final int MAX_PIXELS = 30_000_000;
     /** How long to wait for the camera to finish writing the still. */
     private static final long WAIT_MS = 25_000L;
     /** How often the file is looked at while waiting. */
@@ -67,6 +70,8 @@ public final class TiltShiftSave {
     private static final long WATCH_MS = 120_000L;
     /** Rewrites allowed per photo: the draft, the full one, and one for an hdr merge after it. */
     private static final int WATCH_REPAIRS = 2;
+    /** One heavy rewrite at a time; a burst may wait, but its tasks must not grow without limit. */
+    private static final int MAX_PENDING_REWRITES = 2;
     /** bake() answer: the file changed under us, bake the settled one (see {@link #rewrite}). */
     private static final long RETRY = -2L;
 
@@ -118,13 +123,20 @@ public final class TiltShiftSave {
             if (handled.size() > 32) handled.remove(handled.iterator().next());
         }
         Log.i(TAG, "tilt still " + photo.getName() + " queued for the band");
-        worker().submit(() -> {
-            try {
-                rewrite(photo);
-            } catch (Throwable error) {
-                Log.e(TAG, "tilt rewrite failed for " + photo.getName(), error);
+        try {
+            worker().submit(() -> {
+                try {
+                    rewrite(photo);
+                } catch (Throwable error) {
+                    Log.e(TAG, "tilt rewrite failed for " + photo.getName(), error);
+                }
+            });
+        } catch (RejectedExecutionException full) {
+            synchronized (handled) {
+                handled.remove(photo.getAbsolutePath());
             }
-        });
+            Log.i(TAG, "tilt queue full, skipped " + photo.getName());
+        }
     }
 
     /**
@@ -173,6 +185,7 @@ public final class TiltShiftSave {
 
     /** Blurs the file and writes it back; returns the size written, or -1 when nothing changed. */
     private static long bake(File photo, byte[] original) {
+        long sourceModified = photo.lastModified();
         BitmapFactory.Options probe = new BitmapFactory.Options();
         probe.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(original, 0, original.length, probe);
@@ -180,7 +193,7 @@ public final class TiltShiftSave {
             Log.i(TAG, "cannot read the still's size, no band");
             return -1;
         }
-        if ((long) probe.outWidth * probe.outHeight > MAX_PIXELS) {
+        if (!ImageBudget.permits(probe.outWidth, probe.outHeight, 1)) {
             Log.i(TAG, "frame " + probe.outWidth + "x" + probe.outHeight + " too large for the band");
             return -1;
         }
@@ -230,7 +243,7 @@ public final class TiltShiftSave {
                 Log.i(TAG, "rewritten still does not check out, keeping the camera's file");
                 return -1;
             }
-            if (photo.length() != original.length) {
+            if (photo.length() != original.length || photo.lastModified() != sourceModified) {
                 // The camera replaced its draft with the full-size still while we were decoding: bake
                 // that file instead. Before, this path logged "leaving it to the watch" and returned,
                 // but no watch is started unless a band was written, so the still came back sharp.
@@ -239,16 +252,13 @@ public final class TiltShiftSave {
                 return -2;
             }
             if (debug()) backup(photo);
-            try (OutputStream stream = new FileOutputStream(photo)) {
-                stream.write(result);
-            }
-            Context context = context();
-            if (context != null) {
-                MediaScannerConnection.scanFile(context, new String[]{photo.getAbsolutePath()},
-                    new String[]{"image/jpeg"}, null);
-            }
+            PhotoFile.replace(photo, result);
+            PhotoFile.refresh(context(), photo);
             Log.i(TAG, "band written to " + photo.getName() + " " + result.length + " B");
             return result.length;
+        } catch (OutOfMemoryError memoryError) {
+            Log.e(TAG, "not enough memory for " + photo.getName(), memoryError);
+            return -1;
         } catch (Throwable error) {
             Log.e(TAG, "bake failed for " + photo.getName(), error);
             return -1;
@@ -266,39 +276,33 @@ public final class TiltShiftSave {
      * watch: the band is already in the file when it starts.
      */
     private static void watch(File photo, long written) {
-        Thread thread = new Thread(() -> {
-            long deadline = System.currentTimeMillis() + WATCH_MS;
-            long expected = written;
-            int repairs = 0;
-            while (System.currentTimeMillis() < deadline) {
-                try {
-                    Thread.sleep(2_000L);
-                } catch (InterruptedException stopped) {
-                    return;
-                }
-                long now = photo.length();
-                if (now <= expected) continue;
-                // Only growth is the camera writing its full-size picture over the draft. A shrink,
-                // or a change of a few bytes, is the camera or the provider correcting metadata, and
-                // blurring again on top of a band that is already there would double it.
-                if (now - expected < Math.max(4096L, expected / 50)) continue;
-                if (repairs >= WATCH_REPAIRS) {
-                    Log.i(TAG, photo.getName() + " rewritten again after the band, giving up");
-                    return;
-                }
-                Log.i(TAG, photo.getName() + " was replaced by the camera (" + expected + " -> "
-                    + now + " B), baking the band again");
-                byte[] fresh = JpegFile.readAll(photo);
-                if (fresh == null || !JpegFile.complete(fresh)) continue;
-                repairs++;
-                long result = bake(photo, fresh);
-                // a failed pass is tried once more on the next tick: the file it landed on may have
-                // still been moving, which is exactly why bake refused to write
-                if (result > 0) expected = result;
+        long[] expected = {written};
+        DeferredPhotoWatch.watch(photo, worker(), WATCH_MS, WATCH_REPAIRS, 4096L, deferred -> {
+            long now = deferred.length();
+            if (now <= expected[0]) {
+                expected[0] = now;
+                return DeferredPhotoWatch.Result.IGNORED;
             }
-        }, "omnicam-tilt-watch");
-        thread.setDaemon(true);
-        thread.start();
+            // Only growth is the camera writing its full-size picture over the draft. A shrink, or
+            // a tiny metadata correction, must not blur the band twice.
+            if (now - expected[0] < Math.max(4096L, expected[0] / 50)) {
+                return DeferredPhotoWatch.Result.IGNORED;
+            }
+            Log.i(TAG, deferred.getName() + " was replaced by the camera (" + expected[0]
+                + " -> " + now + " B), baking the band again");
+            byte[] fresh = JpegFile.readAll(deferred);
+            if (fresh == null || !JpegFile.complete(fresh)) {
+                return DeferredPhotoWatch.Result.IGNORED;
+            }
+            long result = bake(deferred, fresh);
+            if (result > 0) {
+                expected[0] = result;
+                return DeferredPhotoWatch.Result.REPAIRED;
+            }
+            return result == RETRY
+                ? DeferredPhotoWatch.Result.RETRY
+                : DeferredPhotoWatch.Result.IGNORED;
+        });
     }
 
     /** One worker: rewriting a 16 MP still is heavy, and two at once would only fight for memory. */
@@ -307,11 +311,15 @@ public final class TiltShiftSave {
         if (current != null) return current;
         synchronized (TiltShiftSave.class) {
             if (worker == null) {
-                worker = Executors.newSingleThreadExecutor(runnable -> {
-                    Thread thread = new Thread(runnable, "omnicam-tilt");
-                    thread.setDaemon(true);
-                    return thread;
-                });
+                worker = new ThreadPoolExecutor(
+                    1, 1, 0L, TimeUnit.MILLISECONDS,
+                    new ArrayBlockingQueue<>(MAX_PENDING_REWRITES),
+                    runnable -> {
+                        Thread thread = new Thread(runnable, "omnicam-tilt");
+                        thread.setDaemon(true);
+                        return thread;
+                    },
+                    new ThreadPoolExecutor.AbortPolicy());
             }
             return worker;
         }

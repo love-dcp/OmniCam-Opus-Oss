@@ -199,6 +199,11 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
             // time (the swap file alone holds 8 GB of the 12 GB). Ported from Muse r580.
             Log.guard("MemoryGate", "memory gate", () -> MemoryGate.installCamera(classLoader));
             Log.guard("FillLight", "ai fill light", () -> local.jiege.hook.filllight.FillLight.installCamera(classLoader));
+            // The X9U's ordinary front-photo pipeline exposes the face more than portrait mode. With
+            // every module hook off the saved selfie still carried the same red bias, so this small
+            // front-only Cr correction belongs to the saved still, not to fill light or the palette.
+            Log.guard("FrontSelfieSkin", "front selfie skin",
+                () -> local.jiege.hook.selfie.FrontSelfieSkin.install(classLoader));
             Log.guard("KeyLaunchMode", "key launch mode", () -> KeyLaunchMode.installCamera(classLoader));
             Log.guard("CameraLog", "camera log mirror", () -> CameraLogMirror.install(classLoader));
             Log.guard("MasterFilterCompletion", "master filter completion", () -> MasterFilterCompletion.installCamera(classLoader));

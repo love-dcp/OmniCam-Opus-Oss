@@ -61,7 +61,7 @@ final class GrEffectTransport {
         final Method putBundle = symbols.method("StageRequest.putBundle");
         XposedBridge.hookMethod(symbols.method("GrMode.captureStage"), new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
-                GrState.currentMode = param.thisObject;
+                GrState.setCurrentMode(param.thisObject);
                 if (!GrState.isGrMode()) return;
                 try {
                     byte[] effect = loadEffectBytes(symbols);

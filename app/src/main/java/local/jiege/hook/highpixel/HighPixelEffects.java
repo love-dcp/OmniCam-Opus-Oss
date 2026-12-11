@@ -47,6 +47,7 @@ public final class HighPixelEffects {
     private static final String ICON = "face_beauty_menu_effect_button";
 
     private static final Set<String> answered = Collections.synchronizedSet(new HashSet<>());
+    private static final int ANSWER_LOG_LIMIT = 64;
     private static final Handler main = new Handler(Looper.getMainLooper());
     /** The right-hand effect entry button, kept from its constructor. */
     private static volatile WeakReference<View> entry = new WeakReference<>(null);
@@ -63,8 +64,9 @@ public final class HighPixelEffects {
     private static final java.util.Set<Object> ours =
         java.util.Collections.newSetFromMap(new java.util.WeakHashMap<Object, Boolean>());
     /** The camera's own tap for the button, kept from setOnClickListener. */
-    private static final java.util.Map<View, View.OnClickListener> stockClicks =
-        java.util.Collections.synchronizedMap(new java.util.WeakHashMap<View, View.OnClickListener>());
+    private static final java.util.Map<View, WeakReference<View.OnClickListener>> stockClicks =
+        java.util.Collections.synchronizedMap(
+            new java.util.WeakHashMap<View, WeakReference<View.OnClickListener>>());
 
     private HighPixelEffects() {}
 
@@ -107,13 +109,13 @@ public final class HighPixelEffects {
                     String mode = (String) param.args[1];
                     String feature = (String) param.args[2];
                     if (!MODE.equals(mode)) return;
-                    if (answered.add("gate:" + feature + "=" + param.getResult())) {
+                    if (note("gate:" + feature + "=" + param.getResult())) {
                         Log.i(TAG, "presenter gate " + feature + " = " + param.getResult());
                     }
                     if (!FILTER_FEATURE.equals(feature) || !Settings.get(ModuleSettings.HIGH_PIXEL_EFFECTS)) return;
                     if (Boolean.FALSE.equals(param.getResult())) {
                         param.setResult(Boolean.TRUE);
-                        if (answered.add("gateFilter")) Log.i(TAG, "filter presenter allowed for the mode");
+                        if (note("gateFilter")) Log.i(TAG, "filter presenter allowed for the mode");
                     }
                 }
             });
@@ -139,7 +141,7 @@ public final class HighPixelEffects {
                         if (list == null) return;
                         StringBuilder line = new StringBuilder("feature list (" + list.size() + "):");
                         for (Object item : list) line.append(' ').append(String.valueOf(item));
-                        if (answered.add("list=" + line)) Log.i(TAG, line.toString());
+                        if (note("list=" + line)) Log.i(TAG, line.toString());
                     } catch (Throwable error) {
                         Log.e(TAG, "feature list", error);
                     }
@@ -154,7 +156,7 @@ public final class HighPixelEffects {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
                     String feature = (String) param.args[3];
                     String mode = (String) param.args[4];
-                    if (answered.add("build:" + mode + "/" + feature)) Log.i(TAG, "factory asked: " + mode + " / " + feature);
+                    if (note("build:" + mode + "/" + feature)) Log.i(TAG, "factory asked: " + mode + " / " + feature);
                 }
             });
         }
@@ -172,7 +174,7 @@ public final class HighPixelEffects {
                 if (!Settings.get(ModuleSettings.HIGH_PIXEL_EFFECTS)) return;
                 Boolean answer = PALETTE.equals(key) ? paletteConfigured(paletteMode) : Boolean.TRUE;
                 param.setResult(answer);
-                if (answered.add(key + "=" + answer)) Log.i(TAG, "mode answers " + key + " = " + answer);
+                if (note(key + "=" + answer)) Log.i(TAG, "mode answers " + key + " = " + answer);
             }
         });
         Log.i(TAG, "mode entries installed");
@@ -193,7 +195,7 @@ public final class HighPixelEffects {
                 if (!Settings.get(ModuleSettings.HIGH_PIXEL_EFFECTS) || !paletteConfigured(paletteMode)) return;
                 if (!flag.getBoolean(param.thisObject)) {
                     flag.setBoolean(param.thisObject, true);
-                    if (answered.add("previewEngine")) Log.i(TAG, "preview palette engine switched on for the mode");
+                    if (note("previewEngine")) Log.i(TAG, "preview palette engine switched on for the mode");
                 }
             }
         });
@@ -218,7 +220,7 @@ public final class HighPixelEffects {
                 if (Boolean.TRUE.equals(param.getResult()) || !Settings.get(ModuleSettings.HIGH_PIXEL_EFFECTS)) return;
                 if (Boolean.TRUE.equals(XposedHelpers.callMethod(param.thisObject, "getSupportFunction", PALETTE))) {
                     param.setResult(Boolean.TRUE);
-                    if (answered.add("lutTexture")) Log.i(TAG, "preview lut texture enabled for the mode");
+                    if (note("lutTexture")) Log.i(TAG, "preview lut texture enabled for the mode");
                 }
             }
         });
@@ -261,7 +263,7 @@ public final class HighPixelEffects {
                 if (!mode.isInstance(param.thisObject) || !Settings.get(ModuleSettings.HIGH_PIXEL_EFFECTS)) return;
                 if (Boolean.TRUE.equals(param.getResult())) return;
                 param.setResult(Boolean.TRUE);
-                if (answered.add("entryButton")) Log.i(TAG, "right-hand entry button enabled for the mode");
+                if (note("entryButton")) Log.i(TAG, "right-hand entry button enabled for the mode");
             }
         });
         Log.i(TAG, "entry button installed");
@@ -291,7 +293,7 @@ public final class HighPixelEffects {
                         showEntry();
                     }, 500);
                 }
-                if (answered.add("effectPanelEntry")) Log.i(TAG, "effect entry taken for the mode");
+                if (note("effectPanelEntry")) Log.i(TAG, "effect entry taken for the mode");
             }
         });
         Log.i(TAG, "effect panel entry installed");
@@ -327,12 +329,12 @@ public final class HighPixelEffects {
                 if (!ENTRY.equals(nameOf(view))) return;
                 Object listener = param.args[0];
                 if (listener == null || ours.contains(listener)) return;
-                stockClicks.put(view, (View.OnClickListener) listener);
+                stockClicks.put(view, new WeakReference<>((View.OnClickListener) listener));
                 // The camera wires its own tap again on every mode entry, and that replaces the module's. The
                 // button would keep the camera's tap for good (the module binds once), which is why the entry went
                 // dead after leaving 哈苏超清 and coming back. The binding is redone right after this call.
                 clickable.remove(view);
-                if (answered.add("stockClick")) Log.i(TAG, "camera tap kept: " + listener.getClass().getName());
+                if (note("stockClick")) Log.i(TAG, "camera tap kept: " + listener.getClass().getName());
             }
 
             @Override protected void afterHookedMethod(MethodHookParam param) {
@@ -370,7 +372,7 @@ public final class HighPixelEffects {
                     // Leaving the mode takes the module's filter row with it: it sits on the activity's decor, not
                     // in the camera's layout, so nothing else would take it down.
                     local.jiege.hook.filterpanel.HighPixelFilterRow.hide();
-                    if (answered.add("otherMode=" + (current == null ? "none" : current.getClass().getName()))) {
+                    if (note("otherMode=" + (current == null ? "none" : current.getClass().getName()))) {
                         Log.i(TAG, "entry left to the mode in charge (" + (current == null ? "none" : current.getClass().getName()) + ")");
                     }
                     return;
@@ -381,7 +383,9 @@ public final class HighPixelEffects {
                 // in this mode is the soft light one (its filter group holds no filters). This opens the filter
                 // cards, the palette among them - the panel photo mode's entry opens.
                 if (clickable.add(button)) {
-                    final View.OnClickListener stock = stockClicks.get(button);
+                    WeakReference<View.OnClickListener> stockReference = stockClicks.get(button);
+                    final View.OnClickListener stock =
+                        stockReference == null ? null : stockReference.get();
                     View.OnClickListener listener = view -> {
                         try {
                             // The button is one object for every mode: once another mode took it, its own tap is
@@ -404,7 +408,7 @@ public final class HighPixelEffects {
                 if (button.getVisibility() != View.VISIBLE) {
                     button.setAlpha(1f);
                     button.setVisibility(View.VISIBLE);
-                    if (answered.add("entryShown")) Log.i(TAG, "entry button shown for the mode");
+                    if (note("entryShown")) Log.i(TAG, "entry button shown for the mode");
                 }
                 if (button instanceof android.widget.ImageView) {
                     android.widget.ImageView icon = (android.widget.ImageView) button;
@@ -412,7 +416,7 @@ public final class HighPixelEffects {
                         // The layout's own icon (android:src), which the camera keeps only for its own modes.
                         int id = button.getResources().getIdentifier(ICON, "drawable", "com.oplus.camera");
                         if (id != 0) icon.setImageResource(id);
-                        if (answered.add("entryIcon=" + (icon.getDrawable() != null))) {
+                        if (note("entryIcon=" + (icon.getDrawable() != null))) {
                             Log.i(TAG, "entry icon " + (icon.getDrawable() != null ? "restored" : "missing")
                                 + " (resource " + id + ")");
                         }
@@ -436,11 +440,11 @@ public final class HighPixelEffects {
             Activity activity = activityOf(view.getContext());
             if (activity != null
                 && local.jiege.hook.filterpanel.HighPixelFilterRow.toggle(activity, mode)) {
-                if (answered.add("rowTap")) Log.i(TAG, "entry tap: filter row opened here");
+                if (note("rowTap")) Log.i(TAG, "entry tap: filter row opened here");
                 return true;
             }
             if (local.jiege.hook.filterpanel.LegacyFilterPanel.openEntry(view, mode)) {
-                if (answered.add("tapFallback")) Log.i(TAG, "entry tap: stock filter panel opened");
+                if (note("tapFallback")) Log.i(TAG, "entry tap: stock filter panel opened");
                 return true;
             }
             Log.i(TAG, "entry tap opened nothing");
@@ -470,7 +474,7 @@ public final class HighPixelEffects {
 
     private static String nameOf(View view) {
         try {
-            return view.getId() <= 0 ? null : view.getResources().getResourceEntryName(view.getId());
+            return view.getId() == View.NO_ID ? null : view.getResources().getResourceEntryName(view.getId());
         } catch (Throwable error) {
             return null;
         }
@@ -499,9 +503,17 @@ public final class HighPixelEffects {
                 if (!MODE.equals(param.args[0]) || !Settings.get(ModuleSettings.HIGH_PIXEL_EFFECTS)) return;
                 Boolean answer = paletteConfigured(paletteMode);
                 param.setResult(answer);
-                if (answered.add("previewPalette=" + answer)) Log.i(TAG, "preview palette gate for highPixel = " + answer);
+                if (note("previewPalette=" + answer)) Log.i(TAG, "preview palette gate for highPixel = " + answer);
             }
         });
         Log.i(TAG, "preview palette installed");
+    }
+
+    private static boolean note(String value) {
+        synchronized (answered) {
+            if (answered.contains(value)) return false;
+            if (answered.size() >= ANSWER_LOG_LIMIT) return false;
+            return answered.add(value);
+        }
     }
 }

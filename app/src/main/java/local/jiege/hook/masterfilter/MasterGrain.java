@@ -122,6 +122,18 @@ final class MasterGrain {
 
     static void install(ClassLoader classLoader) {
         final Symbols symbols = Symbols.get();
+        XposedBridge.hookAllMethods(Activity.class, "onDestroy", new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam param) {
+                Activity activity = (Activity) param.thisObject;
+                if (!PACKAGE.equals(activity.getPackageName())) return;
+                try {
+                    hidePanel();
+                } catch (Throwable error) {
+                    Log.e(TAG, "grain panel cleanup failed", error);
+                }
+                clearCameraState();
+            }
+        });
         XposedBridge.hookAllConstructors(symbols.cls("FilterNames"), new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 filterNames = param.thisObject;
@@ -574,6 +586,21 @@ final class MasterGrain {
 
     private static void hidePanel() {
         if (panel != null && panel.shown) panel.hide();
+    }
+
+    /**
+     * The menu, its row and the two scale bars all sit in the camera Activity's view tree. They
+     * are per-Activity objects, so the static references must not outlive that Activity.
+     */
+    private static void clearCameraState() {
+        panel = null;
+        menu = null;
+        row = null;
+        leftBar = null;
+        rightBar = null;
+        filterNames = null;
+        building.remove();
+        constructing.remove();
     }
 
     private static void changed(Symbols symbols, Object owner, String prefix, int index) {

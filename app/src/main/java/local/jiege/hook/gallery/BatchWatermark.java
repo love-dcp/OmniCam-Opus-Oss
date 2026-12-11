@@ -4,10 +4,12 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.res.Resources;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Build;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Toast;
@@ -281,7 +283,7 @@ public final class BatchWatermark {
     // --- the editor chain ---------------------------------------------------------------------
 
     private static void start(Activity from, List<Uri> uris) {
-        queue.clear();
+        resetBatch();
         queue.addAll(uris);
         running = true;
         styleId = null;
@@ -311,9 +313,11 @@ public final class BatchWatermark {
             from.startActivity(intent, options.toBundle());
         } catch (Throwable error) {
             Log.e(TAG, "editor did not open on the hidden display", error);
-            running = false;
-            releaseDisplay();
-            post(from, notification(from).setContentText("批量编辑水印中断：" + saved + " / " + queue.size() + " 张已完成").setAutoCancel(true));
+            int total = queue.size();
+            post(from, notification(from)
+                .setContentText("批量编辑水印中断：" + saved + " / " + total + " 张已完成")
+                .setAutoCancel(true));
+            resetBatch();
         }
     }
 
@@ -344,6 +348,7 @@ public final class BatchWatermark {
 
     private static android.hardware.display.VirtualDisplay display;
     private static android.media.ImageReader frames;
+    private static android.os.HandlerThread frameThread;
     private static final String DISPLAY_NAME = "jiege-batch-watermark";
     private static final String CHANNEL = "jiege_batch_watermark";
     private static final int NOTIFICATION = 0x6a1e;
@@ -354,25 +359,40 @@ public final class BatchWatermark {
     private static int display(Context context) {
         if (display == null) {
             android.util.DisplayMetrics metrics = context.getResources().getDisplayMetrics();
-            frames = android.media.ImageReader.newInstance(metrics.widthPixels, metrics.heightPixels, android.graphics.PixelFormat.RGBA_8888, 2);
+            android.media.ImageReader reader = android.media.ImageReader.newInstance(
+                metrics.widthPixels, metrics.heightPixels, android.graphics.PixelFormat.RGBA_8888, 2);
             android.os.HandlerThread thread = new android.os.HandlerThread("jiege-batch-frames");
             thread.start();
-            frames.setOnImageAvailableListener(reader -> {
-                android.media.Image image = reader.acquireLatestImage();
+            reader.setOnImageAvailableListener(source -> {
+                android.media.Image image = source.acquireLatestImage();
                 if (image != null) image.close();
             }, new Handler(thread.getLooper()));
             android.hardware.display.DisplayManager manager = context.getSystemService(android.hardware.display.DisplayManager.class);
-            display = manager.createVirtualDisplay(DISPLAY_NAME, metrics.widthPixels, metrics.heightPixels, metrics.densityDpi,
-                frames.getSurface(), android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY);
+            android.hardware.display.VirtualDisplay created = manager.createVirtualDisplay(
+                DISPLAY_NAME, metrics.widthPixels, metrics.heightPixels, metrics.densityDpi, reader.getSurface(),
+                android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY);
+            if (created == null) {
+                reader.close();
+                thread.quitSafely();
+                throw new IllegalStateException("virtual display was not created");
+            }
+            frames = reader;
+            frameThread = thread;
+            display = created;
         }
         return display.getDisplay().getDisplayId();
     }
 
     private static void releaseDisplay() {
+        if (frames != null) {
+            frames.setOnImageAvailableListener(null, null);
+            frames.close();
+        }
         if (display != null) display.release();
-        if (frames != null) frames.close();
+        if (frameThread != null) frameThread.quitSafely();
         display = null;
         frames = null;
+        frameThread = null;
     }
 
     /**
@@ -381,20 +401,25 @@ public final class BatchWatermark {
      * bar chip count the finished photos.
      */
     private static void notifyProgress(Context context, int done) {
-        android.graphics.Bitmap none = android.graphics.Bitmap.createBitmap(1, 1, android.graphics.Bitmap.Config.ARGB_8888);
-        post(context, notification(context)
-            .setStyle(new android.app.Notification.ProgressStyle()
-                .setStyledByProgress(false)
-                .setProgressTrackerIcon(android.graphics.drawable.Icon.createWithBitmap(none))
-                .setProgressSegments(segments(done))
-                .setProgress(done))
+        android.app.Notification.Builder builder = notification(context)
             .setContentText("已完成 " + done + " 张，共 " + queue.size() + " 张")
-            .setShortCriticalText(done + "/" + queue.size())
-            .setRequestPromotedOngoing(true)
-            .setOngoing(true));
+            .setOngoing(true);
+        if (Build.VERSION.SDK_INT >= 36) {
+            builder.setStyle(new android.app.Notification.ProgressStyle()
+                    .setStyledByProgress(false)
+                    .setProgressTrackerIcon(android.graphics.drawable.Icon.createWithResource(
+                        context, context.getApplicationInfo().icon))
+                    .setProgressSegments(segments(done))
+                    .setProgress(done))
+                .setShortCriticalText(done + "/" + queue.size());
+        } else {
+            builder.setProgress(queue.size(), done, false);
+        }
+        post(context, builder);
     }
 
     /** The finished photos in the gallery blue, the rest in the system's default track colour. */
+    @android.annotation.TargetApi(36)
     private static List<android.app.Notification.ProgressStyle.Segment> segments(int done) {
         List<android.app.Notification.ProgressStyle.Segment> segments = new ArrayList<>();
         if (done > 0) segments.add(new android.app.Notification.ProgressStyle.Segment(done).setColor(GALLERY_BLUE));
@@ -421,8 +446,14 @@ public final class BatchWatermark {
             .setOnlyAlertOnce(true);
     }
 
+    @android.annotation.SuppressLint("NotificationPermission")
     private static void post(Context context, android.app.Notification.Builder builder) {
         try {
+            if (context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                Log.i(TAG, "progress notification skipped: host has no notification permission");
+                return;
+            }
             context.getSystemService(android.app.NotificationManager.class).notify(NOTIFICATION, builder.build());
         } catch (Throwable error) {
             Log.e(TAG, "progress notification failed", error);
@@ -449,7 +480,11 @@ public final class BatchWatermark {
                     return true;
                 });
                 if (interactive(step)) return;
-                MAIN.postDelayed(() -> giveUp(activity), SAVE_TIMEOUT_MS);
+                WeakReference<Activity> editorRef = new WeakReference<>(activity);
+                MAIN.postDelayed(() -> {
+                    Activity editor = editorRef.get();
+                    if (editor != null) giveUp(editor);
+                }, SAVE_TIMEOUT_MS);
             }
         });
         XposedHelpers.findAndHookMethod(editor, "onResume", new XC_MethodHook() {
@@ -495,7 +530,7 @@ public final class BatchWatermark {
                 if (step < 0) return;
                 if (interactive(step) && (!confirmed || (styleId == null && !noneChosen))) {
                     Log.i(TAG, "batch left at the first photo, style " + styleId);
-                    running = false;
+                    resetBatch();
                     return;
                 }
                 if (confirmed) saved++;
@@ -578,7 +613,11 @@ public final class BatchWatermark {
         }
         View menu = activity.findViewById(id(activity, WATERMARK_MENU));
         if (menu != null && menu.getWidth() > 0 && attempt % 3 == 0) tap(menu);
-        MAIN.postDelayed(() -> watermarkOnly(activity, attempt + 1), 100);
+        WeakReference<Activity> activityRef = new WeakReference<>(activity);
+        MAIN.postDelayed(() -> {
+            Activity editor = activityRef.get();
+            if (editor != null) watermarkOnly(editor, attempt + 1);
+        }, 100);
     }
 
     /** A tap delivered to the view itself; a tap on a window of the hidden display has no input path. */
@@ -600,8 +639,7 @@ public final class BatchWatermark {
             return;
         }
         notifyDone(from.getApplicationContext());
-        running = false;
-        releaseDisplay();
+        resetBatch();
     }
 
     /** An editor that did not reach 保存 in time is closed unsaved; the chain goes on. */
@@ -646,7 +684,11 @@ public final class BatchWatermark {
                 } catch (Throwable error) {
                     Log.e(TAG, "batch style failed", error);
                 }
-                MAIN.postDelayed(() -> pressSave(activity, System.currentTimeMillis()), 1200);
+                WeakReference<Activity> activityRef = new WeakReference<>(activity);
+                MAIN.postDelayed(() -> {
+                    Activity editor = activityRef.get();
+                    if (editor != null) pressSave(editor, System.currentTimeMillis());
+                }, 1200);
             }
         });
     }
@@ -691,7 +733,13 @@ public final class BatchWatermark {
             none.performClick();
             return;
         }
-        if (System.currentTimeMillis() - since < SAVE_TIMEOUT_MS) MAIN.postDelayed(() -> clickNone(activity, since), 200);
+        if (System.currentTimeMillis() - since < SAVE_TIMEOUT_MS) {
+            WeakReference<Activity> activityRef = new WeakReference<>(activity);
+            MAIN.postDelayed(() -> {
+                Activity editor = activityRef.get();
+                if (editor != null) clickNone(editor, since);
+            }, 200);
+        }
         else Log.i(TAG, "no 无 item: " + activity.getIntent().getData());
     }
 
@@ -703,6 +751,28 @@ public final class BatchWatermark {
             save.performClick();
             return;
         }
-        if (System.currentTimeMillis() - since < SAVE_TIMEOUT_MS) MAIN.postDelayed(() -> pressSave(activity, since), 300);
+        if (System.currentTimeMillis() - since < SAVE_TIMEOUT_MS) {
+            WeakReference<Activity> activityRef = new WeakReference<>(activity);
+            MAIN.postDelayed(() -> {
+                Activity editor = activityRef.get();
+                if (editor != null) pressSave(editor, since);
+            }, 300);
+        }
+    }
+
+    /** Clears every object a batch borrows from the gallery or editor. */
+    private static void resetBatch() {
+        running = false;
+        releaseDisplay();
+        queue.clear();
+        current.clear();
+        confirmed = false;
+        styleId = null;
+        chosenStyle = null;
+        chosenOperator = null;
+        noneChosen = false;
+        saved = 0;
+        OPENED.clear();
+        PANEL.clear();
     }
 }

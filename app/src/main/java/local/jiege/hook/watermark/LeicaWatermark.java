@@ -853,8 +853,13 @@ public final class LeicaWatermark {
             }
 
             @Override
+            public long liveGlVersion() {
+                return state.liveGlVersion();
+            }
+
+            @Override
             public CustomWatermarkSupport.LiveGlLayers renderLiveGlLayers() {
-                LeicaEngine.RenderLayers layers = state.getOrRenderLiveGl();
+                LeicaEngine.RenderLayers layers = state.renderLiveGl();
                 return new CustomWatermarkSupport.LiveGlLayers(
                         layerSlot(preset), layers.excludedBitmap, layers.overlayMainBitmap);
             }
@@ -961,7 +966,7 @@ public final class LeicaWatermark {
         private LeicaEngine.Metrics effectiveMetrics;
         final boolean isPreview;
         private LeicaEngine.RenderLayers cachedLayers;
-        private LeicaEngine.RenderLayers liveGlLayers;
+        private long liveGlVersion;
 
         HoldState(
                 LeicaStyles.StylePreset preset,
@@ -1017,8 +1022,13 @@ public final class LeicaWatermark {
                         initialMetrics.isBlur,
                         initialMetrics.isLightBlur);
                 recycleCached();
+                liveGlVersion++;
             }
             return effectiveMetrics;
+        }
+
+        synchronized long liveGlVersion() {
+            return liveGlVersion;
         }
 
         synchronized LeicaEngine.RenderLayers getOrRenderYuv() {
@@ -1028,11 +1038,8 @@ public final class LeicaWatermark {
             return cachedLayers;
         }
 
-        synchronized LeicaEngine.RenderLayers getOrRenderLiveGl() {
-            if (liveGlLayers == null) {
-                liveGlLayers = renderYuvLayersLocked();
-            }
-            return liveGlLayers;
+        synchronized LeicaEngine.RenderLayers renderLiveGl() {
+            return renderYuvLayersLocked();
         }
 
         private LeicaEngine.RenderLayers renderYuvLayersLocked() {

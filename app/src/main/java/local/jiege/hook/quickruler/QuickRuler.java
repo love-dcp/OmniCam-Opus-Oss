@@ -77,7 +77,8 @@ public final class QuickRuler {
     private static void attach(View button) {
         try {
             if (!Settings.get(ModuleSettings.QUICK_EV_RULER)) return;
-            if (button.getId() <= 0 || !ENTRY.equals(button.getResources().getResourceEntryName(button.getId()))) return;
+            if (button.getId() == View.NO_ID
+                    || !ENTRY.equals(button.getResources().getResourceEntryName(button.getId()))) return;
             Activity activity = activityOf(button.getContext());
             if (activity == null || attached.containsKey(button)) return;
             ViewGroup content = activity.findViewById(android.R.id.content);

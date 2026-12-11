@@ -92,20 +92,11 @@ for ORIGINAL in /odm/etc/camera/basictone/lmt/*; do
             continue
             ;;
         SC16*|SC32*|CWCM*)
-            # Both ladders are rebuilt, by work/grladder.py in the source tree, and both must come
-            # from the payload rather than from the vendor tree.
-            #
-            # The port's original tables repeated one curve across R, G and B (channel spread 0.000
-            # on all nine of both families), so colour could not move at all. The vendor tables have
-            # the real per-channel curves, but they are graded for the vendor's own tone tree, which
-            # arrives with the shadows already open. Dropping them on top of the port's GR grade
-            # opened the blacks twice: on a still scene the vendor SC tables gave a black point of
-            # 0.076 and left 5% of the frame under 0.20, against 0.035 and 26% with the port's own
-            # tables. That is the veil people see -- a washed-out, pale picture.
-            #
-            # So the rebuild keeps the port's exposure curve and takes only the difference between
-            # the three channels from the vendor ladder. Both the slider travel and the blacks come
-            # out right. Copying the vendor tables straight through here is what caused the veil.
+            # Keep the 36 original GR tables. A later attempt rebuilt 32 of them from vendor axis
+            # curves; that reduced a 3D colour transform to three 1D curves and dyed neutral grey
+            # green. The original tables keep R=G=B on every neutral input, so they are the only
+            # safe capture baseline. User saturation is applied later; hue transport is handled by
+            # GrToneParams and is isolated with persist.omnicam.grkeys=0.
             cp "$MODDIR/payload/gr_adjustment_lmt/$NAME" "$OUT/$NAME"
             ;;
         *)
