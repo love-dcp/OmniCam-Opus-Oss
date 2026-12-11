@@ -276,6 +276,8 @@ X9U 的主要改进在调色处理管线：
   `feature_is_support_video_extract_olive` 和
   `feature_is_support_olive_export_dynamic_duration`
   两个开关固定为 true，让官方三手柄 UI 和导出链路自行生效。
+- 同时把官方 `OliveSaveSpec.b()` 的动态时长判断固定为 true；
+  该判断不走 `OtherSystemStorage.h`，漏掉它会让 UI 仍显示 3 秒上限。
 - 官方入口存在时不安装旧的任意时长编辑器补丁，避免模块文案和时长限制覆盖官方行为。
 - 官方入口不存在时保留原来的旧相册回退补丁。
 - 新增总开关 `persist.omnicam.oliveextract`，默认 `1`；设为 `0` 时两个方案都不安装。

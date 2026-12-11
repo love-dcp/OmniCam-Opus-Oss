@@ -24,6 +24,8 @@ public final class VideoOliveDuration {
     private static final String PROP = "persist.omnicam.oliveextract";
     private static final String OFFICIAL_STORAGE =
         "com.oplus.gallery.framework.abilities.config.storage.OtherSystemStorage";
+    private static final String OFFICIAL_SAVE_SPEC =
+        "com.oplus.gallery.basebiz.olive.util.OliveSaveSpec";
     private static final String OFFICIAL_KEY_TYPE = "com.oplus.aiunit.vision.byb";
     private static final String KEY_EXTRACT =
         "feature_is_support_video_extract_olive";
@@ -75,6 +77,17 @@ public final class VideoOliveDuration {
                     }
                 }
             });
+            // The dynamic-duration UI reads the flag again through OliveSaveSpec; without this
+            // it still shows the 3 s wording even though OtherSystemStorage answered true.
+            Class<?> saveSpec = XposedHelpers.findClassIfExists(OFFICIAL_SAVE_SPEC, loader);
+            if (saveSpec != null) {
+                XposedHelpers.findAndHookMethod(saveSpec, "b", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        param.setResult(Boolean.TRUE);
+                    }
+                });
+            }
             Log.i(TAG, "official video extract olive enabled");
             return true;
         } catch (Throwable error) {
