@@ -5,6 +5,7 @@ import de.robv.android.xposed.IXposedHookZygoteInit;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 import local.jiege.hook.common.CameraLogMirror;
 import local.jiege.hook.common.DeviceProfile;
+import local.jiege.hook.gl.InverseMaskGuard;
 import local.jiege.hook.common.Log;
 import local.jiege.hook.common.Settings;
 import local.jiege.hook.common.Symbols;
@@ -153,6 +154,11 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
             Log.guard("CaptureDumps", "capture dumps", () -> CaptureDumps.installCamera());
             Symbols.install("camera", classLoader, param.appInfo.sourceDir, param.appInfo.dataDir);
             Log.guard("ViewfinderHdr", "viewfinder hdr", () -> ViewfinderHdr.installCamera());
+            // Screen fill light crash guard: stock GLES20Canvas.r0 dereferences the inverse-mask
+            // shader without a null check, and on this device its build gate answers false, so
+            // POP front selfie with the flash fill light open crashed the GL thread. See the
+            // class comment for the 2026-12-11 23:03 crash proof (docs/X8U.md).
+            Log.guard("InverseMask", "inverse mask guard", () -> InverseMaskGuard.install(classLoader));
             Log.guard("ProFocusPeaking", "pro focus peaking", () -> ProFocusPeaking.installCamera(classLoader));
             Log.guard("PopPort", "POP port", () -> PopPort.installCamera(classLoader, CAMERA.equals(param.processName)));
             Log.guard("FilmFrame", "instant film frame", () -> FilmFrame.install(classLoader, "/data/user/0/com.oplus.camera/files/jiege/more_series"));
