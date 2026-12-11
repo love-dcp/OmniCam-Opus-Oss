@@ -303,6 +303,30 @@ X9U 的主要改进在调色处理管线：
   正常打开调色盘，直接移除会造成现有功能回退。后续引入完整“配方、色条、LUT”三项
   能力注册表后，再一起迁移到关闭兜底的策略。
 
+### 2026-12-11 晚：色条替换疑似不生效的排查
+
+- 现象：用户报告相册调色盘“跟原来一样”。当天 17:36–17:37 的相册会话日志显示
+  `persist.omnicam.off=all` 仍在（该时段总开关尚未被 3.6.12 自动清除），所有相册钩子
+  被跳过，调色盘自然走 SDK 原始灰色占位条；17:40 之后的新会话总开关已清空。
+- 反编译核对（gallery 17.24.84 + SDK）：色条链路为
+  `FilterVM.H()/FilterVM$e` 构建 `jib`（`c` = 当前滤镜 type，即 LUT 文件名）
+  → `ColorPaletteEditSection` 的 `INIT_DATA` 分支 → `x6x.a(jib.c)`
+  → `PaletteSeekbarColorTable.get(key)`。键名与 `X9uSeekbarColors` 的注册表一致，
+  且 13 个键在 `PaletteColorTable` 中也全部存在（映射到 `PLACEHOLDER_RECIPE`），
+  不会出现 seekbar 行误入 color 表的类型错配。
+- 发现的隐患：`hookPaletteTables` 原先对 `PaletteColorTable` 也套用
+  `X9uSeekbarColors.rowFor`（seekbar 行类型），一旦未来某个键缺失于 color 表且
+  查询返回 null，就会把错误类型塞给 `f5x.a()`。已改为只对
+  `PaletteSeekbarColorTable` 做 X9U 替换，`PaletteColorTable` 仅保留模块滤镜
+  的 `default` 兜底。
+- 新增诊断：`GalleryFilters` 会把相册实际查询过的 seek-bar key（前 50 个去重）
+  连同 SDK 返回状态（null / RECIPE_NONE / 已有行）打进日志
+  （`seek-bar query: <key> -> <状态>`），命中替换时仍打
+  `X9uSeekbarColors: X9U seek-bar colours applied: <key>`。
+- 状态：3.6.13 诊断包已打包（`module/omnicam-opus-stable-3.6.13.zip`），
+  待真机安装后打开官方滤镜（如菲林/柯达）调色盘，用上述两条日志判定
+  键名、SDK 返回与替换是否命中。
+
 ### 待真机验证
 
 - 已验证（2026-12-11，3.6.11）：实况导出界面显示 6 秒，导出正常。

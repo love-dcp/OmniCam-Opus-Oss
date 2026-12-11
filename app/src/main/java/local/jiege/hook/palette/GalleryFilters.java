@@ -103,22 +103,26 @@ final class GalleryFilters {
     private static void hookPaletteTables(ClassLoader loader) {
         String base = "com.oplus.ocs.camera.ipusdk.processunit.filter.palette.";
         for (String table : new String[] {"PaletteColorTable", "PaletteSeekbarColorTable"}) {
+            final boolean seekbarTable = "PaletteSeekbarColorTable".equals(table);
             try {
                 Class<?> cls = XposedHelpers.findClass(base + table, loader);
                 XposedHelpers.findAndHookMethod(cls, "get", String.class, new XC_MethodHook() {
                     @Override protected void afterHookedMethod(MethodHookParam param) {
                         String key = (String) param.args[0];
-                        Object x9uRow = X9uSeekbarColors.rowFor(key, loader);
-                        if (x9uRow != null) {
-                            Object noneRow;
-                            try {
-                                noneRow = XposedHelpers.getStaticObjectField(cls, "RECIPE_NONE");
-                            } catch (Throwable error) {
-                                noneRow = null;
+                        if (seekbarTable) {
+                            diagnoseSeekbarQuery(cls, key, param.getResult());
+                            Object x9uRow = X9uSeekbarColors.rowFor(key, loader);
+                            if (x9uRow != null) {
+                                Object noneRow;
+                                try {
+                                    noneRow = XposedHelpers.getStaticObjectField(cls, "RECIPE_NONE");
+                                } catch (Throwable error) {
+                                    noneRow = null;
+                                }
+                                Object current = param.getResult();
+                                if (current == null || current == noneRow) param.setResult(x9uRow);
+                                return;
                             }
-                            Object current = param.getResult();
-                            if (current == null || current == noneRow) param.setResult(x9uRow);
-                            return;
                         }
                         if (param.getResult() != null || !moduleTypes.contains(key)) return;
                         if (!modulePalette()) return;
@@ -150,6 +154,29 @@ final class GalleryFilters {
         } catch (Throwable error) {
             return true;
         }
+    }
+
+    /**
+     * Logs the seek-bar keys the editor actually queries, once per distinct key (capped). This is
+     * the ground truth for the X9U colour-row replacement: if the applied row never shows up in
+     * the panel, this says whether the query key, the SDK row or the hook itself missed.
+     */
+    private static final java.util.Set<String> SEEKBAR_DIAG_KEYS =
+        java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
+    private static void diagnoseSeekbarQuery(Class<?> table, String key, Object result) {
+        if (SEEKBAR_DIAG_KEYS.size() >= 50) return;
+        if (!SEEKBAR_DIAG_KEYS.add(String.valueOf(key))) return;
+        Object noneRow;
+        try {
+            noneRow = XposedHelpers.getStaticObjectField(table, "RECIPE_NONE");
+        } catch (Throwable error) {
+            noneRow = null;
+        }
+        String state = result == null ? "null"
+            : result == noneRow ? "RECIPE_NONE"
+            : "row " + result.getClass().getSimpleName();
+        Log.i(TAG, "seek-bar query: " + key + " -> " + state);
     }
 
     private static boolean lutExists(String type) {
