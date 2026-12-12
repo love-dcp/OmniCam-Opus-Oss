@@ -6,22 +6,62 @@
 - 用户昨晚（2026-12-11 深夜）复现过两次；今天上午光线充足时重试没有复现。
 - 另一个反馈：实况拍照第一帧黑屏。昨晚出现过，今天未复现，尚未定位（见文末遗留）。
 
-## 5631.jpg 的定位结论
+## 5631.jpg 的定位结论（实况，封面黑屏样张）
 
 `5631.jpg` 即 `/sdcard/DCIM/Camera/IMG20261211225631.jpg`，已拉取到本地
-`logs/photos/IMG20261211225631.jpg`（仅读取了元数据，未打开原图）。
+`logs/photos/IMG20261211225631.jpg`。它是 **MotionPhoto 实况**（XMP
+`GCamera:MotionPhoto=1`、`OpCamera:OLivePhotoVersion=2`），内嵌 6.4MB MP4
+（39 帧，13.44fps，1596×2572，HEVC）与 UltraHDR 封面（GainMap 存在但增益全图
+为 1.0，等效中性）。
 
-| 项目 | 值 |
-| --- | --- |
-| 拍摄时间 | 2026-12-11 22:56:31 |
-| 模式 | `retroCamera`（POP），后置主摄（f/1.8，ISO 80，等效约 23mm） |
-| 尺寸 | 3408×5488（约 18.7MP） |
-| 进程 | PID 30836 —— 与 23:03 的两次崩溃属于同一个相机进程 |
-| 配套实况视频 | 相机目录内没有同名视频文件，是单张成片 |
+## 昨晚（5631）vs 今早（IMG20261212072747）实况对比
 
-日志里 22:56:31.750 有 `PopPort: rear POP algorithms [...]`，`ShutterCount: capture
-request in mode retroCamera`，说明这张是崩溃前约 7 分钟的后置 POP 正常成片，
-可作为前后对比的参考样张。它本身与闪退没有因果关系。
+| 项目 | 昨晚 5631（封面黑） | 今早 072747（正常） |
+| --- | --- | --- |
+| 模式 | POP（retroCamera，后置） | 照片（common，后置） |
+| 闪光灯 | POP 里为 auto（22:56:28 日志 `flash common=off -> retroCamera=auto`） | auto（白天，不触发夜景策略） |
+| 封面 EXIF | **EV -7.0**，ISO 80（最低），1/24s，Flash=24（auto+已触发） | EV 0.0，ISO 800，1/50s，Flash=24 |
+| 封面均值 | 79（POP 滤镜下整张近黑，相册里就是"封面黑屏"） | 151 |
+| 内嵌视频首帧均值 | 114（不黑） | 123（不黑） |
+| 视频 fps | **13.44**（39 帧 / 2.9s） | 30.0（85 帧 / 2.8s） |
+| 色彩元数据 | 完全一致（colr nclx prim=12 trc=13 matrix=6，无 clli/mdcv） | 同左 |
+
+要点：
+
+1. **封面黑不是视频黑**。视频 39 帧逐帧均值 113.8–117.2，没有任何黑帧；
+   黑的是封面（UltraHDR JPEG），EXIF 铁证 EV=-7.0 + ISO 80 + Flash 已触发。
+2. 这是**闪光灯夜景策略**的曝光组合（故意压 7 档 + 最低 ISO 等闪光提供
+   亮度），但 POP 封面最终没有吃到闪光亮度 —— 封面（79）反而比不受闪光策略
+   影响的视频预览链（114）暗得多。闪光灯在 POP 里是 auto，暗光才触发，
+   所以昨晚能复现、白天不复现。
+3. POP 实况视频只有 13.44fps（照片模式 30fps），说明 POP 的实况录制链路
+   本身也明显劣化，与封面同属 POP（模块移植的 retroCamera）管线。
+
+## Muse 的同类先例（XPAN 实况封面暗 2 档，已修）
+
+`E:\OmniCam-Muse-main` 在同一台 PKJ110 上修过结构完全一样的问题：
+
+- 症状：XPAN 实况封面又暗又灰（36/30/23），视频首帧正常（87/97/101）——
+  封面与视频是两条曝光通路，封面丢了亮度。
+- 修复：`XpanLiveFeature` 全局 hook `CaptureRequest` 的 EV setter，在
+  XPAN + 实况时给 `CONTROL_AE_EXPOSURE_COMPENSATION` 加 +2EV
+  （`persist.omnicam.xpan.liveev`，默认 660 单位 = 2EV），视频路径由它自己的
+  色调表反向抵消，所以只有封面变亮。生效范围按 mode 限定。
+- 另两个实况修复：`LivePhotoSdrCover`（实况封面 UltraHDR 与内嵌视频双通路
+  渲染不一致，清 `mbUltraHdrEnable` 让封面与视频同走 SDR；当时只覆盖
+  common/professional，**没有覆盖 retroCamera**）、`LivePhotoHdrRestore`
+  （GR 后 `mbPreviewHdr` 残留导致视频被编成 SDR）。这两个当前 Opus 均未移植。
+
+## POP 封面黑屏的因果链（待真机对照确认）
+
+POP（模块移植的 retroCamera）+ 闪光灯 auto + 暗光 → 官方夜景闪光策略把
+封面拍摄压到 EV-7 / ISO 80 → 封面（经 APS 的 POP 管线，含 PopSdrJpegCompat
+的 P010→JPEG 兼容层）没有拿到闪光补偿，成品近黑；视频走预览链不受影响。
+与补光闪退同属"暗光 + 闪光灯"触发条件。
+
+待确认一步：同样条件（暗光、POP、闪光 auto / on / off）下模块开与关各拍
+一张，确认 EV-7 是官方 retroCamera 策略还是模块 POP 端引入；随后按 Muse
+XPAN 的思路做封面曝光校正（或在 POP 实况里拦掉夜景闪光策略）。
 
 ## 崩溃时间线（logs/modules_2026-12-11.log）
 
