@@ -16,6 +16,8 @@ __pycache__/
 
 # disassembly scratch (re-extractable from the APK / device)
 /work/
+/logs/
+/classes*/
 
 # local analysis scratch: pulled dumps, screenshots, before/after snapshots
 /tmp/

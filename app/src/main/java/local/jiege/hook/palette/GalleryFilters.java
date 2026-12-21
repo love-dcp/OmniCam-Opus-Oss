@@ -7,6 +7,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import local.jiege.hook.common.DeviceProfile;
 import local.jiege.hook.common.Log;
 import local.jiege.hook.filters.FilterCore;
 import local.jiege.hook.filters.FilterEntry;
@@ -30,7 +31,14 @@ final class GalleryFilters {
     private GalleryFilters() {}
 
     static void install(ClassLoader loader) {
-        hookPaletteTables(loader);
+        if (DeviceProfile.usesOfficialPalette()) {
+            // 300 的 PaletteColorTable / PaletteSeekbarColorTable 是官方实现。
+            // 继续追加模块自己的滤镜条目，但不接管这两张颜色表，也不注入
+            // X9U 的 seekbar 配色。
+            Log.i(TAG, "PKJ300 官方颜色表不做兼容接管，仅追加模块滤镜");
+        } else {
+            hookPaletteTables(loader);
+        }
         try {
             final Class<?> manager = XposedHelpers.findClass(MANAGER, loader);
             XposedHelpers.findAndHookMethod(manager, "init", android.content.Context.class, boolean.class, boolean.class, new XC_MethodHook() {

@@ -106,9 +106,11 @@ int sweepLoaded(dl_phdr_info *info, size_t, void *) {
     if (!info->dlpi_name || info->dlpi_name[0] == 0) return 0;
     // Only the LUT libs: dispatching every mapped library would install unrelated hooks into
     // libraries that were already running (and crashed at pc 0 doing it). The capture hooks
-    // (libAlgoInterface / libBasicTone*) are installed from their load events, never from here.
+    // (libAlgoInterface) 安装来自加载事件；BasicTone 也可能早于本模块加载，因此把
+    // 两个实际后端都交给同一条首次加载路径，已存在的实例只补装一次。
     if (!std::strstr(info->dlpi_name, "libCombineLut.so")
-        && !std::strstr(info->dlpi_name, "libBasicTonePhotoX9.so")) return 0;
+        && !std::strstr(info->dlpi_name, "libBasicTonePhotoX9.so")
+        && !std::strstr(info->dlpi_name, "libBasicTonePhoto.so")) return 0;
     void *handle = dlopen(info->dlpi_name, RTLD_NOLOAD | RTLD_NOW);
     if (!handle) return 0;
     if (!nativeOff("lutslots")) onLibraryLoadedForLutSlots(installHook, info->dlpi_name, handle);

@@ -71,8 +71,8 @@ struct BasicToneLayout {
     size_t sc;        // the SC cube: the merge's `lut` argument
     size_t cacheKey;  // the int the loader invalidates to force a reload
 };
-// The layout for a library by soname, or null when it is not a BasicTone backend.
-const BasicToneLayout *basicToneLayout(const char *libraryName);
+// 按符号代码指纹确认 BasicTone 后端布局；未知或签名不匹配时返回 null。
+const BasicToneLayout *basicToneLayout(const char *libraryName, void *handle);
 // True on the Find X8 Ultra (PKJ110).
 bool deviceIsPkj110();
 // True while the selected master filter is MonoPan50, whose own vignette replaces the stock one.

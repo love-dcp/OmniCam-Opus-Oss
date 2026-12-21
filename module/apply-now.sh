@@ -1,34 +1,51 @@
 #!/system/bin/sh
-# apply-now.sh -- replay the boot-time bindings in place, no reboot of any kind needed.
+# apply-now.sh -- 不重启系统，热重放本模块的启动阶段。
 #
-# Why this exists: post-fs-data.sh only runs at boot. Flashing an updated module replaces
-# /data/adb/modules/<id> wholesale, and every bind whose source lives inside the module directory
-# then keeps serving the deleted inode. On PKJ110 that is four targets:
+# KernelSU 在更新模块时会替换模块目录，但已经建立的 bind/NoMount 规则仍可能
+# 指向旧 inode；软重启只重启用户态，也不会再次运行 init 的 post-fs-data。
+# 因而临时 Root 设备真正可靠的重载方式是：
 #
-#   payload_pkj110/camera_unit_config              -> /odm/etc/camera/config/
-#   payload_pkj110/camera_unit_feature_config.protobuf
-#   payload_pkj110/oplus_camera_algo_switch_config
-#   payload_pkj110_201/lib64/com.qti.stats.caflogicaldriver.so
-#                                                  -> /vendor/lib64/camera/components/
+#   1. 停相机与 vendor.camera-provider
+#   2. 重跑 post-fs-data.sh，重建运行期树
+#   3. 重跑 post-mount.sh，让 NoMount / Hybrid Mount / OverlayFS 或直接 bind 接管
+#   4. 校验最终内容与 SELinux 标签
 #
-# A soft reboot (`setprop ctl.restart zygote`) restarts userspace only: it does NOT re-run init's
-# post-fs-data trigger, so it leaves those binds on the old inode too. That is the gap Muse's
-# tools/after_reboot_201.sh filled with "replaying native mounts"; this is the same step, without
-# the zygote restart, which this module does not need (see below).
-#
-# The hook code is not involved: LSPosed loads the module from the *installed* package
-# (/data/app/.../local.jiege.camera/base.apk), not from the copy under the module directory, so
-# `adb install -r` plus a camera force-stop already picks up a new build.
-#
-# Usage (root):
-#   sh /data/adb/modules/ricoh_pop_x9u/apply-now.sh           # stop camera, replay, verify
-#   sh /data/adb/modules/ricoh_pop_x9u/apply-now.sh --check   # report only, change nothing
+# 用法（root）：
+#   sh /data/adb/modules/ricoh_pop_x9u/apply-now.sh
+#   sh /data/adb/modules/ricoh_pop_x9u/apply-now.sh --check
 #   sh /data/adb/modules/ricoh_pop_x9u/apply-now.sh --keep-camera
 #
-# Safe to run repeatedly: post-fs-data.sh releases its own binds first and rebuilds the merged
-# trees from the stock directories, so nothing is stacked twice.
+# 本脚本不执行 reboot、setprop ctl.restart 或 stop/start 全系统服务。X8U
+# 的临时 Root 不会因为热更新而丢失；X9U 的永久 Root 也走同一安全流程。
+# 直接调用时若当前 Shell 不在 init 挂载命名空间，会先经 namespace.sh 重入。
 
 MODDIR=${0%/*}
+STATE_ROOT=/data/adb/omnicam_opus
+
+if [ "$(id -u)" != "0" ]; then
+    echo "need root" >&2
+    exit 1
+fi
+if [ ! -f "$MODDIR/namespace.sh" ]; then
+    echo "namespace.sh not found next to apply-now.sh ($MODDIR)" >&2
+    exit 1
+fi
+. "$MODDIR/namespace.sh"
+
+# 管理器按钮和安装器已经把命令送入 init 命名空间；手动从普通 Root Shell
+# 调用时也做同一保证。先比较真实链接，避免在隔离 Shell 中挂载后误报成功。
+_apply_self_ns=$(readlink /proc/self/ns/mnt 2>/dev/null || true)
+_apply_init_ns=$(readlink /proc/1/ns/mnt 2>/dev/null || true)
+if [ -z "$_apply_self_ns" ] || [ -z "$_apply_init_ns" ] ||
+   [ "$_apply_self_ns" != "$_apply_init_ns" ]; then
+    in_init sh "$MODDIR/apply-now.sh" "$@"
+    exit $?
+fi
+
+. "$MODDIR/pkj_gen.sh"
+. "$MODDIR/metamodule.sh"
+metamodule_init "$MODDIR" "$STATE_ROOT" "$MODDIR/bind.log"
+
 CHECK_ONLY=0
 KEEP_CAMERA=0
 for ARG in "$@"; do
@@ -39,16 +56,12 @@ for ARG in "$@"; do
     esac
 done
 
-if [ "$(id -u)" != "0" ]; then
-    echo "need root" >&2
-    exit 1
-fi
-if [ ! -f "$MODDIR/post-fs-data.sh" ]; then
-    echo "post-fs-data.sh not found next to this script ($MODDIR)" >&2
+if [ ! -f "$MODDIR/post-fs-data.sh" ] || [ ! -f "$MODDIR/post-mount.sh" ]; then
+    echo "post-fs-data.sh / post-mount.sh not found next to this script ($MODDIR)" >&2
     exit 1
 fi
 
-# Same probe as post-fs-data.sh / post-mount.sh -- keep the three in step.
+# 与 post-fs-data.sh、post-mount.sh、service.sh 保持同一探测顺序。
 detect_profile() {
     for P in ro.product.vendor.model ro.product.vendor.name \
              ro.product.model ro.product.name \
@@ -74,29 +87,28 @@ detect_profile() {
     fi
 }
 
-# The PKJ110 native payload is pinned to the camera stack it was built for (see post-fs-data.sh):
-# 17.0.0.x and 17.0.1.201 carry different libextensionlayer.so and get different payload trees.
-# Never guess by build string alone -- pick by the stock library's md5, exactly like boot does.
 pkj_payload_dir() {
-    CUR=$(md5sum /odm/lib64/libextensionlayer.so 2>/dev/null | cut -d' ' -f1)
-    case "$CUR" in
-        6af236b1dbfae3629c86e8f956d33f77) echo "$MODDIR/payload_pkj110" ;;
-        36d10228409c766502b8e67566c6be49) echo "$MODDIR/payload_pkj110_201" ;;
-        47db6163f275a0fe2430315d447a6390|6c3d0eb13f2e2dd0efa6e608b5d70b43)
-            # One of ours is already bound; it came from the 17.0.1.201 tree.
-            echo "$MODDIR/payload_pkj110_201" ;;
-        *)
-            # Unreadable / unknown: the configs below still come from payload_pkj110, and the
-            # fingerprint check will say so instead of silently passing.
-            echo "" ;;
+    case "$PKJ_GEN" in
+        17.0.0) echo "$MODDIR/payload_pkj110" ;;
+        17.0.1.201) echo "$MODDIR/payload_pkj110_201" ;;
+        *) echo "" ;;
     esac
 }
 
 PROFILE=$(detect_profile)
-echo "profile=$PROFILE  module=$MODDIR"
+PKJ_GEN=
+PKJ_CONFIG="$MODDIR/payload_pkj110"
+if [ "$PROFILE" = PKJ110 ]; then
+    PKJ_GEN=$(pkj_generation)
+    if [ "$PKJ_GEN" = "17.0.2.300" ]; then
+        PKJ_CONFIG="$MODDIR/payload_pkj110_300"
+    fi
+fi
 
-# target<TAB>source, one per line. Written out instead of guessed from the file name: the config
-# pair lives in payload_pkj110 while the native patches live in the per-build payload tree.
+echo "profile=$PROFILE  gen=${PKJ_GEN:-n/a}  module=$MODDIR"
+echo "metamodule=$OMNICAM_META_KIND  dir=${OMNICAM_META_DIR:-none}"
+
+# target<TAB>source。这里列的是“条件已满足、本次应最终生效”的文件。
 pairs() {
     if [ "$PROFILE" = PMA110 ]; then
         for NAME in camera_unit_config camera_unit_feature_config.protobuf oplus_camera_config \
@@ -104,7 +116,8 @@ pairs() {
                     oplus_camera_preview_decision_config.json; do
             printf '%s\t%s\n' "/odm/etc/camera/config/$NAME" "$MODDIR/payload/$NAME"
         done
-        printf '%s\t%s\n' /odm/etc/audio/audio_policy_volumes.xml "$MODDIR/payload/audio_policy_volumes.xml"
+        printf '%s\t%s\n' /odm/etc/audio/audio_policy_volumes.xml \
+            "$MODDIR/payload/audio_policy_volumes.xml"
         for NAME in gamma_preview_sdr_conf.json gamma_quick_sdr_conf.json gamma_preview_hdr_conf.json; do
             printf '%s\t%s\n' "/odm/etc/camera/$NAME" "$MODDIR/payload/gamma/$NAME"
         done
@@ -115,55 +128,126 @@ pairs() {
     else
         for NAME in camera_unit_config camera_unit_feature_config.protobuf \
                     oplus_camera_algo_switch_config; do
-            printf '%s\t%s\n' "/odm/etc/camera/config/$NAME" "$MODDIR/payload_pkj110/$NAME"
+            printf '%s\t%s\n' "/odm/etc/camera/config/$NAME" "$PKJ_CONFIG/$NAME"
         done
         PKJ=$(pkj_payload_dir)
-        if [ -n "$PKJ" ] && [ -f "$PKJ/lib64/com.qti.stats.caflogicaldriver.so" ]; then
+        if [ -n "$PKJ" ] && [ -f "$PKJ/lib64/com.qti.stats.caflogicaldriver.so" ] &&
+           [ ! -e "$MODDIR/disable_caf_ubsan_fix" ]; then
             printf '%s\t%s\n' \
                 /vendor/lib64/camera/components/com.qti.stats.caflogicaldriver.so \
                 "$PKJ/lib64/com.qti.stats.caflogicaldriver.so"
         fi
-        if [ -n "$PKJ" ] && [ -f "$PKJ/etc/oplus_eis_camera.vcfg" ]; then
-            printf '%s\t%s\n' /odm/etc/camera/oplus_eis_camera.vcfg "$PKJ/etc/oplus_eis_camera.vcfg"
+        if [ -n "$PKJ" ] && [ -f "$PKJ/etc/oplus_eis_camera.vcfg" ] &&
+           [ ! -e "$MODDIR/disable_eis_config" ]; then
+            printf '%s\t%s\n' /odm/etc/camera/oplus_eis_camera.vcfg \
+                "$PKJ/etc/oplus_eis_camera.vcfg"
         fi
-        if [ -f "$MODDIR/payload/algo/libAlgoInterface_pkj110.so" ]; then
-            printf '%s\t%s\n' /odm/lib64/libAlgoInterface.so \
-                "$MODDIR/payload/algo/libAlgoInterface_pkj110.so"
+        if [ "$PKJ_GEN" != "17.0.2.300" ] &&
+           [ ! -e "$MODDIR/disable_grain_engine" ] &&
+           [ -f "$MODDIR/payload/algo/libAlgoInterface_pkj110.so" ]; then
+            GRAIN_CUR=$(md5sum /odm/lib64/libAlgoInterface.so 2>/dev/null | cut -d' ' -f1)
+            GRAIN_WANT=$(md5sum "$MODDIR/payload/algo/libAlgoInterface_pkj110.so" 2>/dev/null | cut -d' ' -f1)
+            case "$GRAIN_CUR" in
+                b8c8773381865ee75f1a1f8c9bafb1e6|"$GRAIN_WANT")
+                    printf '%s\t%s\n' /odm/lib64/libAlgoInterface.so \
+                        "$MODDIR/payload/algo/libAlgoInterface_pkj110.so"
+                    ;;
+            esac
         fi
-        if [ -f "$MODDIR/enable_native_isz" ] && [ -n "$PKJ" ] \
-            && [ -f "$PKJ/lib64/libextensionlayer.so" ]; then
-            printf '%s\t%s\n' /odm/lib64/libextensionlayer.so "$PKJ/lib64/libextensionlayer.so"
+        if [ -f "$MODDIR/enable_native_isz" ] && [ -n "$PKJ" ] &&
+           [ -f "$PKJ/lib64/libextensionlayer.so" ]; then
+            printf '%s\t%s\n' /odm/lib64/libextensionlayer.so \
+                "$PKJ/lib64/libextensionlayer.so"
+        fi
+        if [ "$PKJ_GEN" != "17.0.2.300" ] &&
+           [ ! -e "$MODDIR/disable_native_bokeh" ] &&
+           [ -f "$MODDIR/payload/lib64/libCaptureBokeh.so" ]; then
+            printf '%s\t%s\n' /odm/lib64/libCaptureBokeh.so \
+                "$MODDIR/payload/lib64/libCaptureBokeh.so"
         fi
     fi
 }
 
-# Where a target's bind comes from, or nothing when it is not bind-mounted at all. mountinfo
-# field 4 is the path inside the mount's own filesystem, and /data is one f2fs mounted at its
-# root, so a module file shows up as "/adb/modules/..." there and needs the /data back.
+# post-mount.sh 按设备与属性选择的后端库。它们也必须进入最终校验，
+# 否则只验证配置会让“配置已更新、库仍读旧 inode”的情况静默通过。
+runtime_pairs() {
+    if [ "$PROFILE" = PMA110 ]; then
+        printf '%s\t%s\n' /odm/lib64/libAlgoInterface.so \
+            "$MODDIR/payload/algo/libAlgoInterface.so"
+        printf '%s\t%s\n' /odm/lib64/libmsnativefilter.so \
+            "$MODDIR/payload/algo/libmsnativefilter.so"
+        printf '%s\t%s\n' /odm/lib64/libBasicTonePhotoX9.so \
+            "$MODDIR/payload/lib64/libBasicTonePhotoX9.so"
+        printf '%s\t%s\n' /odm/lib64/libBasicTonePhotoX10.so \
+            "$MODDIR/payload/lib64/libBasicTonePhotoX10.so"
+        printf '%s\t%s\n' /odm/lib64/libBasicTonePhoto.so \
+            "$MODDIR/payload/lib64/libBasicTonePhoto.so"
+        if [ -f "$STATE_ROOT/merged/og_ready" ] &&
+           [ -f "$MODDIR/payload/og/camera.oemlayer.uilayer.so" ]; then
+            printf '%s\t%s\n' /odm/lib64/camera.oemlayer.uilayer.so \
+                "$MODDIR/payload/og/camera.oemlayer.uilayer.so"
+        fi
+    else
+        if [ "$(getprop persist.omnicam.aura.fisheye 2>/dev/null)" = "1" ]; then
+            printf '%s\t%s\n' /odm/lib64/libmsnativefilter.so \
+                "$MODDIR/payload/algo/libmsnativefilter_pkj110.so"
+        fi
+        if [ "$PKJ_GEN" != "17.0.2.300" ] &&
+           [ "$(getprop persist.omnicam.palettebt 2>/dev/null)" = "1" ]; then
+            printf '%s\t%s\n' /odm/lib64/libBasicTonePhoto.so \
+                "$MODDIR/payload/lib64/libBasicTonePhotoX10.so"
+        fi
+    fi
+}
+
+expected_pairs() {
+    {
+        pairs
+        runtime_pairs
+    } | awk -F '\t' 'NF == 2 && !seen[$1]++ { print }'
+}
+
+# mountinfo 第 4 字段是绑定源文件系统内部的根路径。设备上的 /data 挂载
+# 会在该字段显示成 /adb/...，这里恢复为真实 /data/adb/...。
 bind_source() {
-    awk -v tgt="$1" '$5 == tgt { print $4; exit }' /proc/self/mountinfo 2>/dev/null \
-        | sed 's#^/adb/#/data/adb/#'
+    awk -v tgt="$1" '
+        $5 == tgt { source = $4 }
+        END { print source }
+    ' /proc/self/mountinfo 2>/dev/null \
+        | sed -e 's#^/adb/#/data/adb/#' -e 's#\\040# #g'
 }
 
 report() {
     echo ""
-    echo "== current binds =="
-    pairs | while IFS='	' read -r T S; do
+    echo "== current payload state =="
+    while IFS='	' read -r T S; do
+        [ -n "$T" ] || continue
         B=$(bind_source "$T")
-        case "$B" in
-            */modules/*) V=module ;;
-            "")          V=stock  ;;
-            *)           V=other  ;;
-        esac
+        LABEL=$(metamodule_label_for_path "$T")
+        if [ -f "$S" ] && cmp -s "$S" "$T" &&
+           metamodule_has_label "$T" "$LABEL"; then
+            if metamodule_stage_active; then
+                V="module($OMNICAM_META_KIND)"
+                B="元模块已提供相同内容"
+            else
+                V=module-bind
+            fi
+        else
+            case "$B" in
+                */modules/*|*/omnicam_opus/*) V=module-stale ;;
+                "")                           V=stock ;;
+                *)                            V=other ;;
+            esac
+        fi
         echo "$V   $T"
         echo "       <- ${B:-（未挂载，读原厂）}"
-    done
-    # The palette backend is not one of pairs(): its bind comes from post-mount.sh, so it has to
-    # be reported (and later applied) on its own.
+    done <<EOF
+$(expected_pairs)
+EOF
     if [ "$PROFILE" = PKJ110 ]; then
         B=$(bind_source /odm/lib64/libBasicTonePhoto.so)
         echo ""
-        echo "palette backend: $(getprop persist.omnicam.palettebt 2>/dev/null | sed 's/^$/unset/')  $([ -n "$B" ] && echo bound || echo stock)"
+        echo "palette backend: gen=$PKJ_GEN palettebt=$(getprop persist.omnicam.palettebt 2>/dev/null | sed 's/^$/unset/')  $([ -n "$B" ] && echo bound || echo stock)"
         echo "       <- ${B:-（未挂载，读原厂）}"
     fi
 }
@@ -175,19 +259,17 @@ if [ "$CHECK_ONLY" = "1" ]; then
     exit 0
 fi
 
-# The rebind has a window of a few milliseconds per target where the target resolves to the stock
-# file underneath. Stopping the camera and the provider first keeps anything from reading there,
-# and a stopped provider also lets the old bind be unmounted instead of stacked on top of.
-# init starts the provider as "vendor.camera-provider"; the process it spawns is named
-# vendor.qti.camera.provider-service_64, which is what pidof sees -- stop/start need the former.
+# 绑定切换时，每个目标会短暂回落到下层原厂文件。先停相机和 provider，
+# 避免任何进程在切换窗口读到半更新状态。
 PROVIDER_SVC=vendor.camera-provider
 PROVIDER_PROC=vendor.qti.camera.provider-service_64
 STOPPED=0
 if [ "$KEEP_CAMERA" = "0" ]; then
     echo "== stopping camera =="
-    am force-stop com.oplus.camera > /dev/null 2>&1 || true
+    am force-stop com.oplus.camera >/dev/null 2>&1 || true
     if [ "$(getprop init.svc.$PROVIDER_SVC 2>/dev/null)" = "running" ]; then
-        stop "$PROVIDER_SVC" 2>/dev/null && STOPPED=1 && echo "  $PROVIDER_SVC stopped"
+        stop "$PROVIDER_SVC" >/dev/null 2>&1 && STOPPED=1 &&
+            echo "  $PROVIDER_SVC stopped"
         N=0
         while [ -n "$(pidof "$PROVIDER_PROC" 2>/dev/null)" ] && [ "$N" -lt 30 ]; do
             sleep 0.1
@@ -196,95 +278,85 @@ if [ "$KEEP_CAMERA" = "0" ]; then
     fi
 fi
 
-# Lazy-detach whatever is bound on our targets. Without this the old file bind answers EBUSY while
-# any process still maps it, and post-fs-data.sh then stacks a second bind on top instead of
-# replacing the first -- which is exactly the stale-inode case this script exists to clear.
-pairs | while IFS='	' read -r T S; do
-    [ -n "$(bind_source "$T")" ] && umount -l "$T" 2>/dev/null
-done
-
+APPLY_FAILED=0
 echo ""
 echo "== replaying post-fs-data.sh =="
-APPLY_FAILED=0
 if sh "$MODDIR/post-fs-data.sh"; then
     echo "  ok"
 else
     echo "  FAILED (exit $?)" >&2
     APPLY_FAILED=1
 fi
-[ -f "$MODDIR/bind.log" ] && tail -8 "$MODDIR/bind.log"
+[ -f "$MODDIR/bind.log" ] && tail -12 "$MODDIR/bind.log"
 
-# --- [PKJ110] palette backend ----------------------------------------------------------------
-# post-mount.sh owns this bind at boot, and apply-now.sh replays post-fs-data.sh only, so an
-# in-place update would otherwise leave the provider on whatever basic-tone library it already
-# had mapped. Same source, same label, same order as post-mount.sh: the X10 backend carries
-# BasicTonePaletteProcessNext, the stock X8U one does not.
-PALETTE_SRC="$MODDIR/payload/lib64/libBasicTonePhotoX10.so"
-PALETTE_TGT=/odm/lib64/libBasicTonePhoto.so
-BAD=0
-echo ""
-echo "== palette backend (PKJ110) =="
-if [ "$PROFILE" = PKJ110 ]; then
-    if [ "$(getprop persist.omnicam.palettebt 2>/dev/null)" = "1" ]; then
-        if [ ! -f "$PALETTE_SRC" ] || [ ! -f "$PALETTE_TGT" ]; then
-            echo "  palette backend FAILED: source or target missing" >&2
-            BAD=1
-        else
-            chown root:root "$PALETTE_SRC"
-            chmod 0644 "$PALETTE_SRC"
-            if chcon u:object_r:same_process_hal_file:s0 "$PALETTE_SRC" 2>/dev/null; then
-                umount -l "$PALETTE_TGT" 2>/dev/null
-                if mount --bind "$PALETTE_SRC" "$PALETTE_TGT"; then
-                    echo "  X10 palette backend bound ($(md5sum "$PALETTE_TGT" | cut -d' ' -f1))"
-                else
-                    echo "  BIND FAILED on $PALETTE_TGT" >&2
-                    BAD=1
-                fi
-            else
-                echo "  palette backend FAILED: SELinux label" >&2
-                BAD=1
-            fi
-        fi
+# post-fs-data 只负责生成运行期树与直接绑定。NoMount 规则、Hybrid Mount /
+# OverlayFS 的漏挂检查、PMA110 与 PKJ110 的最终后端库选择都在 post-mount。
+# 以前这里只重放 post-fs-data，导致热更新在半路停止；现在无论哪种部署方式，
+# 都在同一全局挂载命名空间里完整走完两个阶段。
+if [ "$APPLY_FAILED" = "0" ]; then
+    echo ""
+    echo "== replaying post-mount.sh =="
+    if sh "$MODDIR/post-mount.sh"; then
+        echo "  ok"
     else
-        umount -l "$PALETTE_TGT" 2>/dev/null
-        echo "  stock basic-tone (palettebt=$(getprop persist.omnicam.palettebt 2>/dev/null), X10 payload $([ -f "$PALETTE_SRC" ] && echo present || echo missing))"
+        echo "  FAILED (exit $?)" >&2
+        APPLY_FAILED=1
     fi
+    [ -f "$MODDIR/mount.log" ] && tail -12 "$MODDIR/mount.log"
 else
-    echo "  not applicable (profile=$PROFILE)"
+    echo "  post-mount skipped because post-fs-data failed; camera remains closed" >&2
 fi
 
 report
 
-# Fingerprint check: a live file that still differs from the payload means the bind did not take.
-# This is the only line of defence against the silent case, where the camera keeps reading the
-# deleted inode of a previous build.
 echo ""
-echo "== fingerprints =="
-PAIR_LIST="$MODDIR/.apply-now-pairs"
-pairs > "$PAIR_LIST"
+echo "== final verification =="
+BAD=0
 while IFS='	' read -r T S; do
+    [ -n "$T" ] || continue
+    LABEL=$(metamodule_label_for_path "$T")
     LIVE=$(md5sum "$T" 2>/dev/null | cut -d' ' -f1)
     WANT=$(md5sum "$S" 2>/dev/null | cut -d' ' -f1)
     if [ -z "$WANT" ]; then
         echo "MISSING ${T##*/} (payload missing: $S)" >&2
         BAD=1
-    elif [ "$LIVE" = "$WANT" ]; then
+    elif [ "$LIVE" = "$WANT" ] && metamodule_has_label "$T" "$LABEL"; then
         echo "ok    ${T##*/}"
     else
-        echo "STALE ${T##*/}  live=${LIVE:-none} payload=$WANT"
+        echo "STALE ${T##*/}  live=${LIVE:-none} payload=${WANT:-none} label=$LABEL"
         BAD=1
     fi
-done < "$PAIR_LIST"
-rm -f "$PAIR_LIST"
+done <<EOF
+$(expected_pairs)
+EOF
+
+if metamodule_stage_active; then
+    if ! metamodule_verify_stage_tree "$MODDIR" "$STATE_ROOT"; then
+        echo "STALE generated runtime tree; see bind.log / mount.log" >&2
+        BAD=1
+    fi
+fi
+
+# PKJ300 的 BasicTone 必须保持官方版本。命中 here 时既不能有本模块旧规则，
+# 也不能有其它模块遮蔽；指纹不一致就保持相机关闭并明确报错。
+if [ "$PROFILE" = PKJ110 ] && [ "$PKJ_GEN" = "17.0.2.300" ]; then
+    LIVE=$(md5sum /odm/lib64/libBasicTonePhoto.so 2>/dev/null | cut -d' ' -f1)
+    if [ "$LIVE" = "5cc5469c639d266df62ce8f5469a1c5a" ]; then
+        echo "ok    PKJ300 official BasicTone"
+    else
+        echo "STALE PKJ300 official BasicTone (live=${LIVE:-none})" >&2
+        BAD=1
+    fi
+fi
 
 if [ "$APPLY_FAILED" != "0" ] || [ "$BAD" != "0" ]; then
     echo "" >&2
-    echo "apply-now: one or more payload binds are stale; keep the camera closed" >&2
+    echo "apply-now: 热重放未完整生效，请保持相机关闭并检查 bind.log / mount.log" >&2
     exit 1
 fi
 
 if [ "$STOPPED" = "1" ]; then
-    if ! start "$PROVIDER_SVC" 2>/dev/null; then
+    if ! start "$PROVIDER_SVC" >/dev/null 2>&1; then
         echo "apply-now: failed to restart $PROVIDER_SVC; keep the camera closed" >&2
         exit 1
     fi

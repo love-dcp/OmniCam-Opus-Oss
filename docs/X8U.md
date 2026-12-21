@@ -2,7 +2,7 @@
 
 > **⚠️ 测试机是临时 root，禁止硬重启。** `adb reboot` / 关机再开机 / 长按电源重启都会掉 root，KernelSU 不再启动，`post-fs-data.sh` 不执行，本模块的全部绑定（含 `filters_lut` 四个 HLG 表）失效，`su` 也一起没了。需要重启只能用软重启，例如 `su -c 'stop; start'`。掉 root 后只能手动重跑临时 root 流程恢复。
 >
-> **刷完模块也不用硬重启**：软重启只重启用户态，**不会**重跑 init 的 `post-fs-data`，所以它既不掉 root、也刷新不了模块目录里的绑定。要立刻生效就跑 `sh /data/adb/modules/ricoh_pop_x9u/apply-now.sh`（停相机与 `vendor.camera-provider` → 原样重放 `post-fs-data.sh` → md5 校验；`--check` 只读）。Hook 代码走已安装的 `local.jiege.camera`，`adb install -r` + 强停相机即可。
+> **刷完模块也不用硬重启**：软重启只重启用户态，**不会**重跑 init 的 `post-fs-data`，所以它既不掉 root、也刷新不了模块目录里的绑定。`customize.sh` 和模块卡片的“执行”按钮会进入 init 的全局挂载命名空间，运行 `apply-now.sh`：停相机与 `vendor.camera-provider` → 完整重放 `post-fs-data.sh` 与 `post-mount.sh` → 同时校验真实内容和 SELinux 标签；任一步失败都保持相机关闭。手动执行时可用 `sh /data/adb/modules/ricoh_pop_x9u/apply-now.sh`，`--check` 只读。Hook 代码走已安装的 `local.jiege.camera`，`adb install -r` + 强停相机即可。**X8U 不得用硬重启兜底。**
 
 一套模块、一个 APK 同时服务两台机器：**PMA110**（Find X9 Ultra，相机 7.006.103，`docs/MODULE.md` 里所有结论的机器）与 **PKJ110**（Find X8 Ultra）。X8U 侧的数据与补丁来自 **OmniCam Muse 的 X8U 移植（r580，`bisect-livecolor`）**，那一套已在同一相机栈上实测通过；这里只搬模块机制，不改 X8U 的实现。
 

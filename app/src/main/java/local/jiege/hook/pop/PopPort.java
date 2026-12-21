@@ -49,6 +49,11 @@ public final class PopPort {
             Log.e(TAG, "POP capture state guard unavailable", error);
         }
         try {
+            PopLiveCoverExposure.install(classLoader);
+        } catch (Throwable error) {
+            Log.e(TAG, "POP live cover exposure guard unavailable", error);
+        }
+        try {
             PopFrontCapturePath.install(classLoader);
         } catch (Throwable error) {
             Log.e(TAG, "POP front capture path fix unavailable", error);

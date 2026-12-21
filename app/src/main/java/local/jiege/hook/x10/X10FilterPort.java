@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.HashMap;
 import java.util.Map;
 import local.jiege.hook.filters.X10Filters;
+import local.jiege.hook.common.DeviceProfile;
 import local.jiege.hook.common.ModeName;
 import local.jiege.hook.common.Settings;
 import local.jiege.hook.common.Symbols;
@@ -39,10 +40,12 @@ public final class X10FilterPort {
         // The palette half of the port follows 调色盘 in the settings: the seek-bar colours, the
         // per-filter recipes and the capture algorithm exist only to make the stock palette work
         // on this platform, so they go away together with its entry.
-        if (Settings.get(ModuleSettings.PALETTE)) {
+        if (Settings.get(ModuleSettings.PALETTE) && !DeviceProfile.usesOfficialPalette()) {
             hookPalette(classLoader);
             hookPaletteColors(classLoader);
             hookPaletteCapture(classLoader);
+        } else if (DeviceProfile.usesOfficialPalette()) {
+            XposedBridge.log(TAG + ": 旧 X10 调色盘钩子跳过（PKJ300 使用官方后端）");
         } else {
             XposedBridge.log(TAG + ": palette hooks skipped (" + ModuleSettings.PALETTE + "=false)");
         }

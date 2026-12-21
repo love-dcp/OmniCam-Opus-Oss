@@ -6097,6 +6097,17 @@
       "type": "int",
       "readBy": [
         "@StyleProvider.query"
+      ],
+      "variants": [
+        {
+          "kind": "field",
+          "in": "com.oplus.gallery.photoeditor.editingvvm.watermarkmaster.a",
+          "static": true,
+          "type": "int",
+          "readBy": [
+            "@StyleProvider.query"
+          ]
+        }
       ]
     },
     "MasterVM.styleItems": {
@@ -6107,7 +6118,19 @@
         "int[]",
         "int"
       ],
-      "ret": "java.util.ArrayList"
+      "ret": "java.util.ArrayList",
+      "variants": [
+        {
+          "kind": "method",
+          "in": "com.oplus.gallery.photoeditor.editingvvm.watermarkmaster.a",
+          "params": [
+            "java.util.ArrayList",
+            "int[]",
+            "int"
+          ],
+          "ret": "java.util.ArrayList"
+        }
+      ]
     },
     "MasterSection.setSeriesTitle": {
       "kind": "method",
@@ -6351,6 +6374,17 @@
         "com.coui.appcompat.toolbar.COUIToolbar",
         "androidx.lifecycle.LifecycleOwner",
         "kotlin.jvm.functions.Function1"
+      ],
+      "variants": [
+        {
+          "kind": "class",
+          "fieldTypes": [
+            "com.coui.appcompat.toolbar.COUIToolbar",
+            "androidx.lifecycle.LifecycleOwner",
+            "com.oplus.aiunit.vision.vcr",
+            "com.oplus.aiunit.vision.d65"
+          ]
+        }
       ]
     },
     "SortMenu.configure": {
@@ -6413,7 +6447,14 @@
     "SortMenu.callback": {
       "kind": "field",
       "in": "@SortMenu",
-      "type": "kotlin.jvm.functions.Function1"
+      "type": "kotlin.jvm.functions.Function1",
+      "variants": [
+        {
+          "kind": "field",
+          "in": "@SortMenu",
+          "type": "com.oplus.aiunit.vision.d65"
+        }
+      ]
     },
     "SortVm.setSort": {
       "kind": "method",
@@ -6470,15 +6511,11 @@
     },
     "WatermarkInfo": {
       "kind": "class",
-      "strings": [
-        "WatermarkInfo("
-      ]
+      "name": "com.oplus.tbluniformeditor.plugins.watermark.data.WatermarkInfo"
     },
     "RealmeWatermarkInfo": {
       "kind": "class",
-      "strings": [
-        "RealmeWatermarkInfo(filter="
-      ]
+      "name": "com.oplus.tbluniformeditor.plugins.watermark.data.RealmeWatermarkInfo"
     },
     "MasterVM.photoSupports": {
       "kind": "method",
@@ -6488,19 +6525,38 @@
         "com.oplus.gallery.photoeditor.editingvvm.watermarkmaster.WatermarkMasterVM",
         "int"
       ],
-      "ret": "boolean"
+      "ret": "boolean",
+      "variants": [
+        {
+          "kind": "method",
+          "in": "com.oplus.gallery.photoeditor.editingvvm.watermarkmaster.a",
+          "static": true,
+          "params": [
+            "com.oplus.gallery.photoeditor.editingvvm.watermarkmaster.a",
+            "int"
+          ],
+          "ret": "boolean"
+        }
+      ]
     },
     "WatermarkContent": {
       "kind": "class",
-      "strings": [
-        "WatermarkContent(make="
-      ]
+      "name": "com.oplus.tbluniformeditor.plugins.watermark.data.WatermarkContent"
     },
     "MasterVM.onImagePack": {
       "kind": "method",
       "in": "com.oplus.gallery.photoeditor.editingvvm.watermarkmaster.WatermarkMasterVM",
       "strings": [
         "[addWatermarkForStyleSync] styleId:"
+      ],
+      "variants": [
+        {
+          "kind": "method",
+          "in": "com.oplus.gallery.photoeditor.editingvvm.watermarkmaster.a",
+          "strings": [
+            "[addWatermarkForStyleSync] styleId:"
+          ]
+        }
       ]
     },
     "MasterVM.applyStyle": {
@@ -6515,7 +6571,23 @@
         "com.oplus.gallery.photoeditor.editingvvm.watermarkmaster.data.WatermarkEffectPhase",
         "int"
       ],
-      "ret": "void"
+      "ret": "void",
+      "variants": [
+        {
+          "kind": "method",
+          "in": "com.oplus.gallery.photoeditor.editingvvm.watermarkmaster.a",
+          "static": true,
+          "params": [
+            "com.oplus.gallery.photoeditor.editingvvm.watermarkmaster.a",
+            "java.lang.String",
+            "com.oplus.gallery.framework.abilities.watermark.masterstyle.WatermarkMasterStyle",
+            null,
+            "com.oplus.gallery.photoeditor.editingvvm.watermarkmaster.data.WatermarkEffectPhase",
+            "int"
+          ],
+          "ret": "void"
+        }
+      ]
     },
     "StyleData.source": {
       "kind": "method",

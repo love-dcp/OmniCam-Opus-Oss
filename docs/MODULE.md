@@ -421,19 +421,20 @@ Opus 原先没有卸载脚本：管理器删模块只删 `/data/adb/modules/rico
 - **软重启刷新不了绑定。** `setprop ctl.restart zygote` / `stop; start` 只重启用户态，init 不会重跑 `post-fs-data` 触发器。Muse 的 `tools/after_reboot_201.sh` 之所以在重启 zygote 之后还要"replaying native mounts"，就是这个原因。
 - **原位刷入会留下死 inode。** KernelSU 装模块是把 `/data/adb/modules/<id>` 整体删掉重解压。凡是源文件在模块目录里的绑定，刷完后仍指向被删掉的 inode。PKJ110 上有四条（三份配置走 `payload_pkj110`，`com.qti.stats.caflogicaldriver.so` 走当代 `payload_pkj110_201`）；目录类的合并资源不受影响，因为源在 `/data/adb/omnicam_opus/merged`。
 
-`apply-now.sh` 把 `post-fs-data.sh` 原样重放一遍，不需要任何重启：
+`apply-now.sh` 在 init 的全局挂载命名空间完整重放 `post-fs-data.sh` 与 `post-mount.sh`，不需要任何重启。Mountify、NoMount、Hybrid Mount 和 OverlayFS 都走这条路径；后者不能再只靠 `post-fs-data.sh` 完成接管：
 
 | 步骤 | 说明 |
 |---|---|
 | 停相机 + `stop vendor.camera-provider` | 重绑期间每个目标有几毫秒回落到原厂文件；provider 停下来也才能把旧绑定卸干净（否则 `umount` 报 EBUSY，`post-fs-data.sh` 会再叠一层，正是要清的旧 inode 叠在上面） |
 | `umount -l` 目标 | 懒卸载，先把旧层摘掉，避免叠加 |
-| 跑 `post-fs-data.sh` | 它本来就会先释放自己在 `/odm/etc/` 的绑定再重建，可重复执行 |
-| md5 校验 | 逐条比对 live 与它该来自的 payload；出 `STALE` 就是没绑上。目标→来源是显式列出的，不按文件名猜——两代 payload 目录里都有同名库 |
-| `start vendor.camera-provider` | 服务名是 `vendor.camera-provider`，进程名才是 `vendor.qti.camera.provider-service_64`，`stop`/`start` 只认前者 |
+| 跑 `post-fs-data.sh` | 重建运行期树并处理本模块已有绑定与 NoMount 规则，可重复执行 |
+| 跑 `post-mount.sh` | 让 NoMount、Hybrid Mount、OverlayFS 或逐文件回退完成最终接管，并选择对应机型与固件的后端库 |
+| 内容与标签校验 | 逐条比对 live 与它该来自的 payload，并校验 SELinux 类型；出 `STALE` 就保持相机关闭。目标→来源是显式列出的，不按文件名猜——两代 payload 目录里都有同名库 |
+| `start vendor.camera-provider` | 只有完整成功后恢复。服务名是 `vendor.camera-provider`，进程名才是 `vendor.qti.camera.provider-service_64`，`stop`/`start` 只认前者 |
 
 `--check` 只打印每条目标从哪挂来（`module` / `stock` / `other`），不动设备；`--keep-camera` 跳过停相机。
 
-结论：**升级模块不需要硬重启，也不需要软重启**。刷 zip → `apply-now.sh` → 开相机。Hook 代码与重启无关，LSPosed 从已安装的 `local.jiege.camera` 读模块，`customize.sh` 刷入时就把 APK 装好了。
+结论：**升级模块不需要硬重启，也不需要软重启**。刷 zip → `apply-now.sh` → 开相机。X8U 是临时 Root、未解锁 BL，硬重启会掉 Root，任何时候都不能拿硬重启兜底；X9U 虽然是永久 Root，也使用同一套安全原位更新流程。Hook 代码与重启无关，LSPosed 从已安装的 `local.jiege.camera` 读模块，`customize.sh` 刷入时就把 APK 装好了。完整兼容边界见 [`METAMODULE-COMPATIBILITY.md`](METAMODULE-COMPATIBILITY.md)。
 
 ## 设备快照与对比（`tools/device_snapshot.sh`）
 

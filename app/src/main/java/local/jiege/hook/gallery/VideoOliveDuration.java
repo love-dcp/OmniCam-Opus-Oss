@@ -7,6 +7,7 @@ import de.robv.android.xposed.XposedHelpers;
 import android.content.Context;
 import android.util.AttributeSet;
 import java.lang.reflect.Field;
+import local.jiege.hook.common.DeviceProfile;
 import local.jiege.hook.common.Props;
 import local.jiege.hook.common.Log;
 import local.jiege.hook.common.Symbols;
@@ -43,6 +44,13 @@ public final class VideoOliveDuration {
     private VideoOliveDuration() {}
 
     public static void installGallery(ClassLoader loader) {
+        if (DeviceProfile.usesOfficialGalleryFeatures()) {
+            // PKJ110 ColorOS 17.0.2.300 的相册已经原生提供视频提取实况、动态时长、
+            // 0.3–6 秒三手柄和独立封面。这里必须整体跳过，连功能开关和界面字段也
+            // 不再接管，避免模块补丁覆盖新固件的官方实现。
+            Log.i(TAG, "PKJ300 原厂视频提取实况已自带，跳过模块时长与界面钩子");
+            return;
+        }
         if (!"0".equals(Props.get(PROP, "1").trim())) {
             if (installOfficial(loader)) return;
         } else {

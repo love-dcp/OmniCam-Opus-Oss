@@ -46,6 +46,38 @@ public final class DeviceProfile {
         return PKJ110.equals(name());
     }
 
+    /**
+     * PKJ110 ColorOS 17.0.2.300 的一代原厂相机与相册已经自带多项模块早期移植的能力。
+     *
+     * <p>post-fs-data.sh 按原厂库指纹写入 {@code persist.omnicam.paletteofficial}，
+     * 这是跨进程最可靠的固件代际提示；构建号只作启动早期或热更新时的兜底。
+     */
+    public static boolean isPkj110ColorOs300() {
+        if (!isPkj110()) return false;
+        if ("1".equals(Props.get("persist.omnicam.paletteofficial", ""))) return true;
+        String[] builds = {Build.DISPLAY, Build.VERSION.INCREMENTAL, Build.FINGERPRINT};
+        for (String value : builds) {
+            if (value != null && value.contains("17.0.2.300")) return true;
+        }
+        return false;
+    }
+
+    /**
+     * PKJ110 17.0.2.300 的原厂 BasicTone 与相册已经自带调色盘，模块不再装旧 X10
+     * 接管层；旧 PKJ110 固件仍返回 false，保留兼容路径。
+     */
+    public static boolean usesOfficialPalette() {
+        return isPkj110ColorOs300();
+    }
+
+    /**
+     * PKJ110 17.0.2.300 的原厂相册已经自带视频提取实况和 6 秒动态时长，
+     * 模块不应再接管功能开关、时长上限或界面字段。
+     */
+    public static boolean usesOfficialGalleryFeatures() {
+        return isPkj110ColorOs300();
+    }
+
     private static String detect() {
         String[] names = {Build.MODEL, Build.DEVICE, Build.PRODUCT, Build.DISPLAY};
         for (String candidate : names) {

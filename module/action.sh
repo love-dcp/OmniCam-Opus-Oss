@@ -34,14 +34,13 @@ if [ "$(id -u)" != "0" ]; then
     exit 1
 fi
 
-# The binds have to land in pid 1's mount namespace, otherwise only this shell sees them.
-in_init() {
-    if command -v nsenter > /dev/null 2>&1 && [ -d /proc/1/ns/mnt ]; then
-        nsenter -t 1 -m -- "$@"
-    else
-        "$@"
-    fi
-}
+# 热重放必须落在 PID 1 的挂载命名空间。公共实现会在执行前比较真实
+# namespace，无法进入时直接失败，绝不在隔离 Shell 中“假成功”。
+if [ ! -f "$MODDIR/namespace.sh" ]; then
+    echo "namespace.sh missing next to action.sh" >&2
+    exit 1
+fi
+. "$MODDIR/namespace.sh"
 
 # The 卸载 button in the manager marks the module with this file. With it up, the 执行 press
 # means "finish the uninstall" -- MUSE's two-press flow (first press prepares, the second one
@@ -59,7 +58,8 @@ if [ -f "$MODDIR/remove" ]; then
     else
         echo "设置应用已保留，仅清空其数据（默认策略，保住 LSPosed 登记）"
     fi
-    echo "模块目录由 KernelSU 在下次重启删除；临时 root 设备可手动删除或直接重刷模块覆盖"
+    echo "绑定已即时清理；模块目录由 KernelSU 在下次真正启动时删除"
+    echo "X8U 临时 Root 不要为删除模块而硬重启；可直接重刷模块覆盖或手动删除目录"
     exit 0
 fi
 

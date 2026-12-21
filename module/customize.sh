@@ -1,3 +1,4 @@
+#!/system/bin/sh
 # Settings app and hooks: install the APK this module ships while the module is flashed, so LSPosed
 # points at it before the reboot that activates the module. If the APK cannot be installed (for
 # example, because the installed copy uses another signing key), abort the flash and write the
@@ -56,32 +57,27 @@ case "$RESULT" in
 esac
 
 # ---------------------------------------------------------------------------
-# Temporary-root hot apply (KernelSU / Magisk): a flashed module normally only
-# becomes active at the NEXT boot, and on a temporary-root device a reboot
-# loses root. When the device is already fully booted, activate the fresh
-# module right away instead:
+# 临时 Root 热更新（KernelSU / Magisk）。
 #
-#   1. copy the staged module into /data/adb/modules/ricoh_pop_x9u
-#   2. stop the camera app, gallery and camera provider
-#   3. apply-now.sh --keep-camera  -> replay post-fs-data.sh's config binds
-#   4. post-mount.sh               -> rebind the /odm/lib64 libraries
-#   5. restart the camera provider
-#   6. service.sh                  -> stage the app-side files, restart helper
+# X8U 是临时 Root、未解锁 BL，硬重启会丢 Root；X9U 虽然已永久 Root，
+# 也不需要把普通更新变成硬重启。设备已完整启动时按以下顺序原位生效：
 #
-# Every step is idempotent (stale binds are detached before rebind), so this
-# is safe on top of an already active module. A failure here does NOT abort
-# the flash: the module is installed and the normal boot path still activates
-# it (which is also what happens when the device is not fully booted).
+#   1. 复制模块到 /data/adb/modules/ricoh_pop_x9u
+#   2. 停相机、相册和 vendor.camera-provider
+#   3. 在 init 的全局挂载命名空间执行 apply-now.sh
+#      （其中完整运行 post-fs-data.sh 与 post-mount.sh 并校验）
+#   4. 成功后才运行 service.sh 并恢复 provider
+#
+# 每一步都只处理本模块拥有的挂载；失败时不会继续启动 provider，也不会
+# 把失败说成“重启后即可生效”。X8U 上尤其禁止用硬重启兜底。
 
 LIVE_DIR=/data/adb/modules/ricoh_pop_x9u
 
-in_init() {
-    if command -v nsenter >/dev/null 2>&1 && [ -d /proc/1/ns/mnt ]; then
-        nsenter -t 1 -m -- "$@"
-    else
-        "$@"
-    fi
-}
+if [ -f "$MODPATH/namespace.sh" ]; then
+    . "$MODPATH/namespace.sh"
+else
+    install_failed "模块包缺少 namespace.sh，无法安全执行临时 Root 热更新"
+fi
 
 hot_apply() {
     [ "$(id -u)" = "0" ] || { echo "hot: not running as root" >&2; return 1; }
@@ -116,13 +112,19 @@ hot_apply() {
 
     HOT_FAILED=0
     in_init sh "$LIVE_DIR/apply-now.sh" --keep-camera || HOT_FAILED=1
-    in_init sh "$LIVE_DIR/post-mount.sh" || HOT_FAILED=1
-    if [ "$PROVIDER_WAS_RUNNING" = "1" ]; then
-        start "$PROVIDER_SVC" >/dev/null 2>&1 || true
+    if [ "$HOT_FAILED" = "0" ]; then
+        in_init sh "$LIVE_DIR/service.sh" || HOT_FAILED=1
     fi
-    [ "$HOT_FAILED" = "0" ] || { echo "hot: bind replay failed (see bind.log / mount.log)" >&2; return 1; }
-
-    in_init sh "$LIVE_DIR/service.sh" || { echo "hot: service.sh staging failed" >&2; return 1; }
+    if [ "$HOT_FAILED" != "0" ]; then
+        echo "hot: 热更新未完成；相机和 provider 保持关闭（见 bind.log / mount.log）" >&2
+        return 1
+    fi
+    if [ "$PROVIDER_WAS_RUNNING" = "1" ]; then
+        start "$PROVIDER_SVC" >/dev/null 2>&1 || {
+            echo "hot: provider 启动失败；相机保持关闭" >&2
+            return 1
+        }
+    fi
 
     if [ "$FRESH" = "1" ]; then
         echo "hot: applied, but this was a fresh install -- confirm the module scope in LSPosed before opening the camera"
@@ -136,7 +138,8 @@ if HOT_ERR=$(hot_apply 2>&1); then
     printf '%s\n' "$HOT_ERR" >> "$MODPATH/install.log"
     printf '%s\n' "$HOT_ERR" >> "$LIVE_DIR/install.log" 2>/dev/null
 else
-    ui_print "! 热更新失败（模块已安装，重启后生效）：$HOT_ERR"
+    ui_print "! 热更新失败（模块文件已安装，但本次未生效，请保持相机关闭）：$HOT_ERR"
+    ui_print "! 临时 Root 设备不要硬重启；查看 bind.log / mount.log 后重试执行按钮"
     printf 'hot-apply failed: %s\n' "$HOT_ERR" >> "$MODPATH/install.log"
     printf 'hot-apply failed: %s\n' "$HOT_ERR" >> "$LIVE_DIR/install.log" 2>/dev/null
 fi

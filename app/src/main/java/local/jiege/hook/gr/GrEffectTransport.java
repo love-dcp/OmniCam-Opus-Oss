@@ -23,8 +23,58 @@ import local.jiege.hook.common.Symbols;
 final class GrEffectTransport {
     private static final String TAG = "RicohGrPort";
     private static final String GR_LMT_DIR = "/data/user/0/com.oplus.camera/files/ricoh_gr/lmt";
+    /**
+     * 把相机自己的 GrSupport.isGrMode() 结论交给 native 侧。
+     *
+     * <p>GR 在本模块中复用专业成片管线，单靠成片模式无法和大师色彩区分；
+     * 而 7.006.352 的 APS 设置也不保证带 gr_effect_size。该文件只在模式变化时写。
+     */
+    private static final java.io.File GR_FLAG =
+        new java.io.File("/data/user/0/com.oplus.camera/files/jiege/gr_mode");
+    private static volatile Boolean grFlagPublished;
+    private static volatile boolean applicationReady;
 
     private GrEffectTransport() {}
+
+    /**
+     * 安装钩子发生在 Application 创建之前，此时读取相机偏好会卡住主线程。
+     * 首次预览 LUT 构建和成片阶段都晚于 Application 创建，因此只在这些时机发布模式。
+     */
+    private static boolean applicationReady() {
+        if (applicationReady) return true;
+        try {
+            Object thread = XposedHelpers.callStaticMethod(
+                Class.forName("android.app.ActivityThread"), "currentActivityThread");
+            if (thread == null || XposedHelpers.callMethod(thread, "getApplication") == null) return false;
+            applicationReady = true;
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static void publishMode() {
+        if (!applicationReady()) return;
+        boolean gr;
+        try {
+            gr = GrState.isGrMode();
+        } catch (Throwable error) {
+            return;
+        }
+        Boolean was = grFlagPublished;
+        if (was != null && was == gr) return;
+        grFlagPublished = gr;
+        try {
+            java.io.File dir = GR_FLAG.getParentFile();
+            if (dir != null && !dir.isDirectory() && !dir.mkdirs()) return;
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(GR_FLAG)) {
+                out.write(gr ? '1' : '0');
+            }
+            Log.i(TAG, "GR mode flag -> " + gr);
+        } catch (Throwable error) {
+            Log.e(TAG, "GR mode flag", error);
+        }
+    }
 
     static void install(final ClassLoader classLoader) {
         Symbols symbols = Symbols.get();
@@ -37,6 +87,7 @@ final class GrEffectTransport {
         final ThreadLocal<Boolean> loadingGrLut = new ThreadLocal<>();
         XposedBridge.hookMethod(symbols.method("Lut3d.load"), new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                publishMode();
                 boolean gr = "gr".equals(param.args[2]);
                 // Entering or leaving GR invalidates the cached LUT (index = -1).
                 if (gr != "gr".equals(symbols.get("Lut3d.mode", param.thisObject))) {
@@ -62,6 +113,7 @@ final class GrEffectTransport {
         XposedBridge.hookMethod(symbols.method("GrMode.captureStage"), new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 GrState.setCurrentMode(param.thisObject);
+                publishMode();
                 if (!GrState.isGrMode()) return;
                 try {
                     byte[] effect = loadEffectBytes(symbols);
@@ -156,9 +208,19 @@ final class GrEffectTransport {
      */
     private static void trace(byte[] bytes) {
         StringBuilder line = new StringBuilder("effect struct");
-        for (int i = 0; i < bytes.length; i += 4) {
-            float value = ByteBuffer.wrap(bytes, i, 4).order(ByteOrder.LITTLE_ENDIAN).getFloat();
+        ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        int i = 0;
+        for (; i + Float.BYTES <= bytes.length; i += Float.BYTES) {
+            float value = buffer.getFloat(i);
             line.append(' ').append(i).append('=').append(value);
+        }
+        if (i < bytes.length) {
+            line.append(" tail").append(bytes.length - i).append('=');
+            for (; i < bytes.length; i++) {
+                int value = bytes[i] & 0xff;
+                if (value < 0x10) line.append('0');
+                line.append(Integer.toHexString(value));
+            }
         }
         String text = line.toString();
         if (text.equals(lastStruct)) return;

@@ -25,11 +25,13 @@
 // every stock adjustment at zero the stock copies the LMT without a call; the Java half then applies
 // Post(Pre()) to the returned table (MasterLutSlots.java).
 #include <android/log.h>
+#include <dlfcn.h>
 #include <jni.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -420,12 +422,31 @@ uintptr_t probeV2MergePlanar(void *self, float *src, float *lut, int a, int b) {
 }
 }  // namespace
 
-const BasicToneLayout *basicToneLayout(const char *libraryName) {
+const BasicToneLayout *basicToneLayout(const char *libraryName, void *handle) {
     if (!libraryName) return nullptr;
-    // Exact sonames: "libBasicTonePhotoX9.so" and "libBasicTonePhoto.so" are different files with
-    // different layouts, so the longer name has to be tested first.
-    if (std::strstr(libraryName, "libBasicTonePhotoX9.so")) return &kX9Layout;
-    if (std::strstr(libraryName, "libBasicTonePhoto.so")) return &kX10Layout;
+    const bool x9Name = std::strstr(libraryName, "libBasicTonePhotoX9.so") != nullptr;
+    const bool genericName = std::strstr(libraryName, "libBasicTonePhoto.so") != nullptr;
+    if (!x9Name && !genericName) return nullptr;
+
+    // 同一个 soname 在不同固件上可能采用 compact / wide 两种对象布局。只看 soname
+    // 会让旧 PKJ110 的 compact 库按 wide 偏移写 cacheKey，存在越界和错误分配风险。
+    // SCLutMalloc 的前 15 条指令在各代间保持稳定，只有 adrp/add 的页内地址及
+    // ldrsw 的成员偏移会变；分别校验固定指令和最后一条 ldrsw 的立即数。
+    void *symbol = handle ? dlsym(handle, "_ZN9BasicTone11SCLutMallocEv") : nullptr;
+    if (!symbol) return nullptr;
+    const auto *words = static_cast<const uint32_t *>(symbol);
+    const bool prologue =
+        words[0] == 0xa9bc7bfdU && words[1] == 0xf9000bfcU &&
+        words[2] == 0x910003fdU && words[3] == 0xa90257f6U &&
+        words[4] == 0xa9034ff4U && words[5] == 0xd10843ffU &&
+        words[6] == 0xd53bd056U && words[8] == 0xf94016c8U &&
+        words[10] == 0xaa0003f3U && words[11] == 0x528005e1U &&
+        words[12] == 0x52800362U && words[13] == 0xf81f83a8U;
+    if (!prologue) return nullptr;
+    const uint32_t countLoad = words[14];
+    // compact: ldrsw x8, [x0, #0xcb0]；wide: ldrsw x8, [x0, #0xeb0]。
+    if (countLoad == 0xb98cb008U) return &kX9Layout;
+    if (countLoad == 0xb98eb008U && genericName && !x9Name) return &kX10Layout;
     return nullptr;
 }
 
@@ -434,7 +455,7 @@ void onLibraryLoadedForLutSlots(HookFunction hook, const char *name, void *handl
     // actually loaded. Each build ships one: the X9 Ultra the X9 engine, the X8 Ultra the X10
     // palette build (dlopened on the first capture). Whichever arrives first owns the hooks; the
     // other is never used for capture on that device.
-    const BasicToneLayout *layout = basicToneLayout(name);
+    const BasicToneLayout *layout = basicToneLayout(name, handle);
     if (layout && !originalResize) {
         activeLayout.store(layout);
         hookExport(hook, handle, "_ZN9BasicTone18MergeLutTet_resizeEPfS0_S0_ii",

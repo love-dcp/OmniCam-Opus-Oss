@@ -34,7 +34,12 @@ public final class UnmountedGuard {
      * directory's device.
      */
     private static final String MODULE_LUT = "/odm/etc/camera/meishe_lut/polaroid_sdr.mslut";
-    private static final String MODULE_LIBRARY = "/odm/lib64/libBasicTonePhotoX10.so";
+    /**
+     * 第二个判据不能使用 libBasicTonePhotoX10.so：PKJ110 17.0.2.300 已使用原厂调色盘，模块会
+     * 有意不部署这个旧后端；旧 PKJ110 也可能按开关保持原厂 BasicTone。鱼眼图层与 POP LUT 一样
+     * 在所有机型和固件中都会部署，且原厂系统没有，适合作为 VFS 重定向的第二个独立见证。
+     */
+    private static final String MODULE_EFFECT_LAYER = "/odm/etc/camera/meishe_lut/fisheyelayer.rgba.bin";
 
     /**
      * The config binds under /odm/etc are there, and on the X9 Ultra also the library binds under
@@ -54,7 +59,7 @@ public final class UnmountedGuard {
             // fall through to the module-only files
         }
         try {
-            return Os.stat(MODULE_LUT).st_size > 0 && Os.stat(MODULE_LIBRARY).st_size > 0;
+            return Os.stat(MODULE_LUT).st_size > 0 && Os.stat(MODULE_EFFECT_LAYER).st_size > 0;
         } catch (Exception error) {
             return false;
         }

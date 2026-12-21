@@ -178,13 +178,17 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
             // keys keep their stock (false) answer and the dial is never built. HighPixelSupport
             // stays: 哈苏超清's filter row is ours and only its palette half follows the switch.
             final boolean palette = Settings.get(ModuleSettings.PALETTE);
+            final boolean officialPalette = DeviceProfile.usesOfficialPalette();
             if (!palette) Log.i("ModuleEntry", "调色盘 off (" + ModuleSettings.PALETTE + "=false)");
             if (!x9u) {
-                if (palette) {
+                if (officialPalette) {
+                    Log.i("ModuleEntry", "PKJ300 官方调色盘：跳过旧 PaletteFeatureSwitch / MasterPalette");
+                }
+                if (palette && !officialPalette) {
                     Log.guard("PaletteFeatureSwitch", "palette feature switch", () -> PaletteFeatureSwitch.installCamera(classLoader));
                 }
                 Log.guard("HighPixelSupport", "high pixel support", () -> HighPixelSupport.installCamera(classLoader));
-                if (palette) {
+                if (palette && !officialPalette) {
                     Log.guard("MasterPalette", "master palette", () -> local.jiege.hook.master.MasterPalette.installCamera(classLoader, Symbols.get()));
                 }
             }

@@ -25,6 +25,9 @@
 # =============================================================================
 
 MODDIR=${MODDIR:-${0%/*}}
+if [ -f "$MODDIR/metamodule.sh" ]; then
+    . "$MODDIR/metamodule.sh"
+fi
 
 CAM_PKG=com.oplus.camera
 GAL_PKG=com.coloros.gallery3d
@@ -239,6 +242,7 @@ unmount_ours() {
     _list="$MODDIR/unmount.list.$$"
     safe_touch_empty "$_list" || _list=/data/local/tmp/omnicam-unmount.$$
     safe_touch_empty "$_list"
+    _unmount_failed=0
     while read -r _id _parent _majmin _root _tgt _opts _rest; do
         if is_ours_source "$_root"; then
             printf '%s\n' "$_tgt" >> "$_list"
@@ -271,11 +275,13 @@ unmount_ours() {
             _n=$((_n + 1))
         done
         if is_mounted "$_tgt"; then
-            warn "挂载仍存在：$_tgt（重启后消失）"
+            warn "挂载仍存在：$_tgt"
+            _unmount_failed=1
         else
             say "  已卸载 $_tgt"
         fi
     done
+    [ "$_unmount_failed" = 0 ]
 }
 
 # Merged trees are bind sources. Removing them while still mounted would leave empty
@@ -594,15 +600,47 @@ clean_tmp_files() {
 # --- module context entry point ---------------------------------------------
 
 cleanup_module_full() {
+    CLEANUP_FAILED=0
     say "- 停止相机、相册和设置应用"
     force_stop_apps
     kill_logcat_capture
     kill_monopan
 
     say "- 卸载模块挂载（不碰共享的 /odm/lib64）"
-    unmount_ours
+    if type metamodule_init >/dev/null 2>&1; then
+        metamodule_init "$MODDIR" /data/adb/omnicam_opus "$MODDIR/bind.log"
+        # NoMount 的规则不在 mountinfo 中。先移除 source 属于本模块的规则，
+        # 否则模块目录删掉后，当前会话仍可能把查找重定向到已删除的 inode。
+        if ! metamodule_cleanup_own_rules "$MODDIR" /data/adb/omnicam_opus; then
+            warn "NoMount 规则未完全清除；保留模块源和状态目录，不能用硬重启兜底"
+            CLEANUP_FAILED=1
+        fi
+    fi
+    unmount_ours || true
     # Run a second pass for per-file binds that became visible after the first scan.
-    unmount_ours
+    if ! unmount_ours; then
+        warn "仍有本模块逐文件挂载；保留模块源和状态目录以便原位重试"
+        CLEANUP_FAILED=1
+    fi
+    RELEASE_OWNED_OK=1
+    if type metamodule_release_owned_module >/dev/null 2>&1; then
+        if ! metamodule_release_owned_module "$MODULE_ID"; then
+            warn "Hybrid Mount 的 Overlay/Magic 后端或 OverlayFS 镜像内容未释放；按上游限制需保留模块源"
+            CLEANUP_FAILED=1
+            RELEASE_OWNED_OK=0
+        fi
+    fi
+    if [ "$RELEASE_OWNED_OK" = 1 ] &&
+       type metamodule_cleanup_created_targets >/dev/null 2>&1; then
+        # Hybrid Mount / OverlayFS 上为“原厂不存在”的库临时补进 overlay
+        # 上层时，只删除仍与本模块写入指纹一致的副本。必须放在规则移除和
+        # 逐文件解绑、Hybrid VFS / OverlayFS 官方释放之后，否则 VFS 映射或
+        # 临时 bind 会让真实上层文件被跳过，随后清单却被删掉而永久遗留。
+        if ! metamodule_cleanup_created_targets /data/adb/omnicam_opus; then
+            warn "元模块自建目标或规则仍未清理；已保留指纹清单，禁止声称卸载完成"
+            CLEANUP_FAILED=1
+        fi
+    fi
 
     say "- 卸载设置应用"
     uninstall_settings_app
@@ -624,10 +662,19 @@ cleanup_module_full() {
     clean_props
 
     say "- 清理 /data/adb 残留"
-    remove_merged_trees
-    remove_mountify_workspace
-    remove_module_dirs
+    if [ "$CLEANUP_FAILED" = 0 ]; then
+        remove_merged_trees
+        remove_mountify_workspace
+        remove_module_dirs
+    else
+        warn "挂载或规则清理未完成：保留 /data/adb/omnicam_opus 与模块源，避免留下失效引用"
+    fi
     safe_rm_f "$UPDATE_MARKER" 2>/dev/null
 
-    say "- 完成（模块目录由 KernelSU 移除；相机与相册下次启动恢复原厂状态）"
+    if [ "$CLEANUP_FAILED" = 0 ]; then
+        say "- 完成（模块目录由 KernelSU 移除；相机与相册下次启动恢复原厂状态）"
+    else
+        say "- 卸载未完全生效；请查看 bind.log，在不能硬重启的设备上直接重试执行按钮"
+    fi
+    return "$CLEANUP_FAILED"
 }

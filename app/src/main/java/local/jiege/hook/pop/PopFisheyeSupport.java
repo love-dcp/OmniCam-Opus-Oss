@@ -4,6 +4,7 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import local.jiege.hook.common.Log;
+import local.jiege.hook.common.Symbols;
 
 /**
  * Keeps the POP fish-eye entry out of the "more" panel on PKJ110.
@@ -103,6 +104,12 @@ public final class PopFisheyeSupport {
     private static volatile boolean on;
     /** Last known state of the POP lens toggle (the presenter's f1), kept for the capture hook. */
     private static volatile boolean lensOn;
+    /**
+     * 当前真正建立的相机模式。鱼眼偏好保存在 retroCamera 自己的持久化配置里，不能单独
+     * 用来判断“现在是否仍在 POP”；否则从 POP 切到大师、人像等模式后，旧偏好仍会让鱼眼
+     * 预览和成片处理继续作用在新模式上。
+     */
+    private static volatile String activeMode = "";
     /** Every Meishe effect context the camera has set a value on (preview, capture, ...). */
     private static final java.util.Set<Object> effectContexts =
         java.util.Collections.newSetFromMap(new java.util.WeakHashMap<Object, Boolean>());
@@ -130,6 +137,7 @@ public final class PopFisheyeSupport {
         // The panel reads a persisted row before it ever asks the config, so the row goes first.
         dropStalePanelEntry();
         final boolean lens = optIn();
+        trackActiveMode();
         XC_MethodHook hook = new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
                 traceKey(param);
@@ -159,6 +167,10 @@ public final class PopFisheyeSupport {
         Log.i(TAG, "fish-eye mode tile hidden; POP lens " + (lens ? "on" : "off")
             + ": answering " + String.join(", ", LENS_KEYS) + " = " + lens);
         if (!lens) return;
+        // 即使处于只观察的 probe 模式，也要记录真正发生在 POP 鱼眼状态下的快门。
+        // PopStillFisheye 只能处理这些带拍摄事件标记的文件，不能在切回 POP 后把之前
+        // 在大师、人像等模式拍下的普通照片误当成鱼眼成片。
+        installCaptureWindowTracking(classLoader);
         if (probeOnly()) {
             // The 104 build for this device shipped nothing but the renderer library, so the
             // camera's own still path is assumed to carry the lens on its own. This mode leaves it
@@ -175,6 +187,22 @@ public final class PopFisheyeSupport {
         installStillLens(classLoader);
         installMetaProbe(classLoader);
         installApsParameter(classLoader);
+    }
+
+    /** 只记录 POP 鱼眼拍摄时刻，不修改任何拍摄参数；probe 模式也必须安装。 */
+    private static void installCaptureWindowTracking(ClassLoader classLoader) {
+        try {
+            Class<?> processor = XposedHelpers.findClass(SDK + "consumer.ApsProcessor", classLoader);
+            XposedBridge.hookAllMethods(processor, "createRequestTag", new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.getResult() == null || !lensRequested()) return;
+                    PopStillFisheye.noteCapture();
+                }
+            });
+            Log.i(TAG, "fish-eye capture window tracking hooked");
+        } catch (Throwable error) {
+            Log.i(TAG, "fish-eye capture window tracking unavailable: " + error);
+        }
     }
 
 
@@ -211,6 +239,48 @@ public final class PopFisheyeSupport {
                 }
             }
         }
+    }
+
+    /**
+     * 冷启动可以直接进入 POP，不经过 {@code ModeSwitch.switch}；因此同时观察模式切换和
+     * {@code BaseMode.buildSession}。后者在真正建立采集会话时给出当前模式，覆盖进程重启和
+     * 相机内切换两条路径。
+     */
+    private static void trackActiveMode() {
+        try {
+            Symbols symbols = Symbols.get();
+            XposedBridge.hookMethod(symbols.method("ModeSwitch.switch"), new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args != null && param.args.length >= 2 && param.args[1] instanceof String) {
+                        updateActiveMode((String) param.args[1]);
+                    }
+                }
+            });
+            XposedBridge.hookAllMethods(
+                symbols.cls("BaseMode"), symbols.name("BaseMode.buildSession"),
+                new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object mode = XposedHelpers.getObjectField(param.thisObject, "U0");
+                            updateActiveMode(mode == null ? "" : String.valueOf(mode));
+                        } catch (Throwable error) {
+                            Log.e(TAG, "fish-eye active mode unavailable", error);
+                        }
+                    }
+                });
+        } catch (Throwable error) {
+            Log.i(TAG, "fish-eye active mode tracker unavailable: " + error);
+        }
+    }
+
+    private static void updateActiveMode(String mode) {
+        if (mode == null || mode.isEmpty()) return;
+        if (mode.equals(activeMode)) return;
+        activeMode = mode;
+        // 原生预览开关只看状态文件，不会自己理解当前模式。离开 POP 时先把原生状态
+        // 清掉，避免相机尚未回调 setRetroFishEyeOpen(false) 的短暂窗口里继续套鱼眼。
+        writeLensState(RETRO_MODE.equals(mode) && (lensOn || lensFromPreference()));
+        Log.i(TAG, "fish-eye active mode=" + mode);
     }
 
     /**
@@ -281,7 +351,7 @@ public final class PopFisheyeSupport {
 
     /** The lens toggle as the capture side should see it: either signal counts. */
     static boolean lensRequested() {
-        return lensOn || lensFromPreference();
+        return RETRO_MODE.equals(activeMode) && (lensOn || lensFromPreference());
     }
 
     /**
@@ -504,7 +574,7 @@ public final class PopFisheyeSupport {
                     Object tag = param.getResult();
                     if (tag == null) return;
                     try {
-                        if (!lensOn && !lensFromPreference()) return;
+                        if (!lensRequested()) return;
                         XposedHelpers.setBooleanField(tag, "mRetroFilterFishEyeEnable", true);
                         XposedHelpers.setBooleanField(tag, "mbFishEyeEnable", true);
                         writeCaptureStamp();
@@ -526,7 +596,7 @@ public final class PopFisheyeSupport {
                         // The tag carries the lens as two plain booleans and the capture pipeline
                         // reads them before the metadata is built, so they have to be set first.
                         try {
-                            if (!lensOn && !lensFromPreference()) return;
+                            if (!lensRequested()) return;
                             Object tag = param.args[0];
                             XposedHelpers.setBooleanField(tag, "mRetroFilterFishEyeEnable", true);
                             XposedHelpers.setBooleanField(tag, "mbFishEyeEnable", true);
@@ -550,7 +620,7 @@ public final class PopFisheyeSupport {
                             if (remember(traced, "mode:" + mode, MAX_TRACED)) Log.i(TAG, "capture mode=" + mode);
                             // POP captures through the common config, so the request is not named
                             // retroCamera; the lens signal is what makes this a POP fish-eye shot.
-                            if (!lensOn && !lensFromPreference()) return;
+                            if (!lensRequested()) return;
                             Object key = XposedHelpers.getStaticObjectField(
                                 XposedHelpers.findClass("com.oplus.ocs.camera.common.util.ParameterKeys",
                                     classLoader),

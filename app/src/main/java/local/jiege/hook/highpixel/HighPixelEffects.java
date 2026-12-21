@@ -13,6 +13,7 @@ import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
+import local.jiege.hook.common.DeviceProfile;
 import local.jiege.hook.common.Log;
 import local.jiege.hook.common.Settings;
 import local.jiege.hook.common.Symbols;
@@ -72,12 +73,21 @@ public final class HighPixelEffects {
 
     public static void installCamera(ClassLoader classLoader) {
         final Symbols symbols = Symbols.get();
-        Log.guard(TAG, "mode entries", () -> hookEntries(symbols.cls("HighPixelMode"), symbols.method("Lut3dData.paletteMode")));
-        Log.guard(TAG, "preview palette", () -> hookPreviewPalette(symbols.method("Lut3dData.paletteMode")));
+        final boolean managePalette = !DeviceProfile.usesOfficialPalette();
+        final Method paletteMode = managePalette
+            ? symbols.method("Lut3dData.paletteMode") : null;
+        Log.guard(TAG, "mode entries", () -> hookEntries(symbols.cls("HighPixelMode"), paletteMode, managePalette));
+        if (managePalette) {
+            Log.guard(TAG, "preview palette", () -> hookPreviewPalette(paletteMode));
+        } else {
+            Log.i(TAG, "PKJ300 官方调色盘：不接管 highPixel 的预览开关、LUT 纹理和调色盘入口");
+        }
         Log.guard(TAG, "filter modes", () -> hookFilterModes(symbols.<Method>all("FilterModes.isFilterMode")));
-        Log.guard(TAG, "preview palette engine", () -> hookPalettePreview(symbols.cls("PalettePreview"), symbols.field("PalettePreview.flag"),
-            symbols.field("PalettePreview.request"), symbols.method("Lut3dData.paletteMode")));
-        Log.guard(TAG, "preview lut texture", () -> hookLutTexture(symbols.method("Mode.needBasicToneLut"), symbols.cls("HighPixelMode")));
+        if (managePalette) {
+            Log.guard(TAG, "preview palette engine", () -> hookPalettePreview(symbols.cls("PalettePreview"), symbols.field("PalettePreview.flag"),
+                symbols.field("PalettePreview.request"), paletteMode));
+            Log.guard(TAG, "preview lut texture", () -> hookLutTexture(symbols.method("Mode.needBasicToneLut"), symbols.cls("HighPixelMode")));
+        }
         Log.guard(TAG, "soft light types", () -> StockSoftLight.installLists(symbols, MODE, "common", () -> Settings.get(ModuleSettings.HIGH_PIXEL_EFFECTS)));
         Log.guard(TAG, "soft light capture", () -> StockSoftLight.installCapture(symbols, MODE, () -> Settings.get(ModuleSettings.HIGH_PIXEL_EFFECTS)));
         Log.guard(TAG, "beauty model", () -> hookBeautyModel(symbols.cls("BeautyModel")));
@@ -166,13 +176,15 @@ public final class HighPixelEffects {
         return (Boolean) XposedBridge.invokeOriginalMethod(paletteMode, null, new Object[] {"common"});
     }
 
-    private static void hookEntries(Class<?> mode, final Method paletteMode) {
+    private static void hookEntries(Class<?> mode, final Method paletteMode, final boolean managePalette) {
         XposedHelpers.findAndHookMethod(mode, "getSupportFunction", String.class, new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                 String key = (String) param.args[0];
-                if (!FILTER_PROCESS.equals(key) && !FILTER_MENU.equals(key) && !PALETTE.equals(key)) return;
+                if (!FILTER_PROCESS.equals(key) && !FILTER_MENU.equals(key)
+                        && !(managePalette && PALETTE.equals(key))) return;
                 if (!Settings.get(ModuleSettings.HIGH_PIXEL_EFFECTS)) return;
-                Boolean answer = PALETTE.equals(key) ? paletteConfigured(paletteMode) : Boolean.TRUE;
+                Boolean answer = managePalette && PALETTE.equals(key)
+                    ? paletteConfigured(paletteMode) : Boolean.TRUE;
                 param.setResult(answer);
                 if (note(key + "=" + answer)) Log.i(TAG, "mode answers " + key + " = " + answer);
             }

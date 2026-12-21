@@ -125,6 +125,13 @@ def validate_payloads(src):
         "payload_pkj110/oplus_camera_algo_switch_config",
         "payload_pkj110/pop_decision.json",
         "payload_pkj110/unlock25mp/oplus_camera_preview_decision_config.json",
+        # PKJ110 ColorOS 17.0.2.300：原厂 BasicTone 已带官方调色盘，
+        # 必须使用从 300 原厂配置叠加重映射后的独立 payload。
+        "payload_pkj110_300/camera_unit_config",
+        "payload_pkj110_300/camera_unit_feature_config.protobuf",
+        "payload_pkj110_300/oplus_camera_algo_switch_config",
+        "payload_pkj110_300/pop_decision.json",
+        "payload_pkj110_300/unlock25mp/oplus_camera_preview_decision_config.json",
         "payload_pkj110_201/baseline.json",
         "payload_pkj110_201/lib64/com.qti.stats.caflogicaldriver.so",
         "payload_pkj110_201/lib64/libextensionlayer.so",
@@ -163,6 +170,16 @@ def validate_payloads(src):
             "9554904fab18d20340b2058552b64f53f51be07066dc4fff6a55baea616b5797",
         "payload_pkj110/oplus_camera_algo_switch_config":
             "0667f181ea22a209f5fd3275942f21c1fcf2af5f5cd34d329e574770f3f1d026",
+        "payload_pkj110_300/camera_unit_config":
+            "a0fa07180906d0910030fc9082a15e82ca7034eeffd44d98d812a96a34c4e571",
+        "payload_pkj110_300/camera_unit_feature_config.protobuf":
+            "9554904fab18d20340b2058552b64f53f51be07066dc4fff6a55baea616b5797",
+        "payload_pkj110_300/oplus_camera_algo_switch_config":
+            "594ca7759fb3f34d293017985939c8917afdb047e0f30f152f4a8546de759147",
+        "payload_pkj110_300/pop_decision.json":
+            "d84a6d538b93ffaf40f899466ad4d236c4c02d6f9fb57e1d6c6202ff6d1c92a3",
+        "payload_pkj110_300/unlock25mp/oplus_camera_preview_decision_config.json":
+            "6a91283325f19997696b3ac5c39601eecb2ca1f8036c6c553aa9cb9d2af63e36",
     }
     mismatched = []
     for name, expected in verified_hashes.items():
@@ -215,9 +232,12 @@ def main():
         "action.sh",
         "apply-now.sh",
         "customize.sh",
+        "metamodule.sh",
         "module.prop",
+        "namespace.sh",
         "post-fs-data.sh",
         "post-mount.sh",
+        "pkj_gen.sh",
         "service.sh",
         "uninstall.sh",
         "uninstall_full.sh",
@@ -225,6 +245,13 @@ def main():
     missing = sorted(name for name in required_files if not (src / name).is_file())
     if missing:
         fail(f"module is missing required files: {', '.join(missing)}")
+    for script in sorted(src.rglob("*.sh")):
+        data = script.read_bytes()
+        relative = script.relative_to(src).as_posix()
+        if b"\r\n" in data or b"\r" in data:
+            fail(f"script {relative} has CR/CRLF line endings")
+        if not data.startswith(b"#!/system/bin/sh"):
+            fail(f"script {relative} must start with #!/system/bin/sh")
 
     if out.exists():
         out.unlink()

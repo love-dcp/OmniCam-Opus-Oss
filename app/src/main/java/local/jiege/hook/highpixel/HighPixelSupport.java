@@ -3,6 +3,7 @@ package local.jiege.hook.highpixel;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
+import local.jiege.hook.common.DeviceProfile;
 import local.jiege.hook.common.Log;
 import local.jiege.hook.common.Settings;
 import local.jiege.hook.x10.PaletteFeatureSwitch;
@@ -89,6 +90,8 @@ public final class HighPixelSupport {
      * without the per-call cost.
      */
     private static volatile boolean paletteOn = true;
+    /** 300 的官方容器可能已经带调色盘，但它仍不一定开放哈苏超清入口。 */
+    private static volatile boolean officialPalette;
 
     private HighPixelSupport() {}
 
@@ -101,7 +104,8 @@ public final class HighPixelSupport {
             Log.i(TAG, "off (" + PROP + "=0)");
             return;
         }
-        if (PaletteFeatureSwitch.hasOwnContainer(classLoader)) {
+        officialPalette = DeviceProfile.usesOfficialPalette();
+        if (PaletteFeatureSwitch.hasOwnContainer(classLoader) && !officialPalette) {
             Log.i(TAG, "hi-res entry: platform has its own config container, left alone");
             return;
         }
@@ -126,6 +130,11 @@ public final class HighPixelSupport {
         Object key = param.args[0];
         if (!(key instanceof String)) return false;
         if (!HASSELBLAD_HI_RES.equals(key) && java.util.Arrays.asList(X9U_ONLY).indexOf(key) < 0) return false;
+        if (officialPalette && (PALETTE_SUPPORT.equals(key) || PALETTE_TEXTURE.equals(key))) {
+            // 300 原厂配置决定官方调色盘能力；模块不能再用一个笼统的 true
+            // 把原厂原本关闭或分模式控制的条目强制打开。
+            return false;
+        }
         if ((PALETTE_SUPPORT.equals(key) || PALETTE_TEXTURE.equals(key))
                 && !paletteOn) {
             if (answeredOnce.add("off:" + key)) Log.i(TAG, "调色盘 off, " + key + " keeps its stock answer");

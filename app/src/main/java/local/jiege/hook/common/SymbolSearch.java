@@ -64,7 +64,7 @@ public final class SymbolSearch {
                 }
                 try {
                     List<String> hits = search.find(symbol);
-                    boolean multi = symbol.optBoolean("multi");
+                    boolean multi = acceptsMultiple(symbol);
                     if (hits.size() == 1 || (multi && !hits.isEmpty())) search.resolved.put(id, hits);
                     else search.failures.put(id, hits.size() + " matches " + (hits.size() > 4 ? hits.subList(0, 4) : hits));
                 } catch (Throwable error) {
@@ -103,18 +103,52 @@ public final class SymbolSearch {
         } else if (value instanceof JSONArray) {
             JSONArray array = (JSONArray) value;
             for (int i = 0; i < array.length(); i++) collect(array.opt(i), refs);
+        } else if (value instanceof JSONObject) {
+            JSONObject object = (JSONObject) value;
+            for (Iterator<String> it = object.keys(); it.hasNext(); ) collect(object.opt(it.next()), refs);
         }
     }
 
     // --- matching -----------------------------------------------------------------------------
 
+    /** Try the primary fingerprint first, then each build-specific fallback in "variants". */
     private List<String> find(JSONObject s) throws Exception {
+        List<String> hits = findOne(s);
+        if (accepts(hits, s)) return hits;
+        JSONArray variants = s.optJSONArray("variants");
+        if (variants != null) {
+            for (int i = 0; i < variants.length(); i++) {
+                JSONObject variant = variants.getJSONObject(i);
+                List<String> alternative = findOne(variant);
+                if (accepts(alternative, variant) || accepts(alternative, s)) return alternative;
+                if (!alternative.isEmpty()) hits = alternative;
+            }
+        }
+        return hits;
+    }
+
+    private List<String> findOne(JSONObject s) throws Exception {
         switch (s.getString("kind")) {
             case "class": return findClass(s);
             case "method": return findMethod(s);
             case "field": return findField(s);
             default: throw new IllegalArgumentException(s.getString("kind"));
         }
+    }
+
+    private static boolean accepts(List<String> hits, JSONObject spec) {
+        return hits.size() == 1 || (spec.optBoolean("multi") && !hits.isEmpty());
+    }
+
+    private static boolean acceptsMultiple(JSONObject symbol) {
+        if (symbol.optBoolean("multi")) return true;
+        JSONArray variants = symbol.optJSONArray("variants");
+        if (variants == null) return false;
+        for (int i = 0; i < variants.length(); i++) {
+            JSONObject variant = variants.optJSONObject(i);
+            if (variant != null && variant.optBoolean("multi")) return true;
+        }
+        return false;
     }
 
     private List<String> findClass(JSONObject s) throws Exception {

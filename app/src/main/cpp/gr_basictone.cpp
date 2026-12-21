@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <cinttypes>
 #include <cmath>
@@ -51,6 +52,7 @@ const SettingKey kGrSizeKey = {28, "gr_effect_size"};
 //   PMA110 camera 7.006.77
 //   PKJ110 ColorOS 17 F.21 / camera 7.006.94
 //   PKJ110 camera 7.006.317   (accessor relocated into the AlgoInterface body)
+//   PKJ110 camera 7.006.352   (same accessor as 7.006.317)
 //
 // The X9 Ultra 7.006.103 and the X8 Ultra 7.006.317 builds share the same prologue, so the offset is
 // part of the entry: matching is "these bytes at this offset", never a signature scan.
@@ -81,6 +83,11 @@ constexpr SettingIntLayout kSettingIntLayouts[] = {
      {0x3f, 0x23, 0x03, 0xd5, 0xff, 0x03, 0x02, 0xd1,
       0xfd, 0x7b, 0x05, 0xa9, 0xf5, 0x33, 0x00, 0xf9},
      0x1420188},
+    {// Find X8 Ultra (PKJ110), camera 7.006.352
+     "PKJ110/7.006.352",
+     {0x3f, 0x23, 0x03, 0xd5, 0xff, 0x03, 0x02, 0xd1,
+      0xfd, 0x7b, 0x05, 0xa9, 0xf5, 0x33, 0x00, 0xf9},
+     0x1424188},
 };
 
 int (*getSettingInt)(void *settings, const void *key, int fallback);
@@ -108,7 +115,37 @@ thread_local int activeProfile = kUnknown;
 thread_local bool activeMaster = false;
 thread_local std::string activeMasterDir;
 
+// Java 侧把相机自己的 GrSupport.isGrMode() 结论写入此文件。部分新构建的
+// gr_effect_size 即使处于 GR 界面也会返回 0，因此这个标志优先于 APS 设置。
+// 最多每 400 ms 读取一次，避免每个预览帧都访问文件系统。
+constexpr char kGrModeFlag[] = "/data/user/0/com.oplus.camera/files/jiege/gr_mode";
+std::mutex grFlagMutex;
+bool grFlagValue = false;
+std::chrono::steady_clock::time_point grFlagChecked{};
+
+bool grModeFlagActive() {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(grFlagMutex);
+    if (now - grFlagChecked < std::chrono::milliseconds(400)) return grFlagValue;
+    grFlagChecked = now;
+
+    bool active = false;
+    if (FILE *file = std::fopen(kGrModeFlag, "r")) {
+        char text[8] = {0};
+        const size_t read = std::fread(text, 1, sizeof(text) - 1, file);
+        std::fclose(file);
+        active = read > 0 && text[0] == '1';
+    }
+    if (active != grFlagValue) {
+        grFlagValue = active;
+        __android_log_print(ANDROID_LOG_INFO, kTag, "GR mode flag -> %d", active ? 1 : 0);
+    }
+    return active;
+}
+
 bool isGrFrame(void *frame) {
+    // 相机自己的模式判定是最可靠的一条；读取失败时再回退到 APS 设置。
+    if (grModeFlagActive()) return true;
     // No accessor resolved for this build: report "not a GR frame" so the stock tone path stays.
     if (!getSettingInt) return false;
     void *settings = *reinterpret_cast<void **>(static_cast<char *>(frame) + 0x8110);
@@ -244,6 +281,14 @@ uintptr_t processCore(void *object, void *input, void *output, void *parameters,
 // PKJ110, where the stock library has no palette at all (see module/post-mount.sh). It is absent on
 // PMA110, so the X9U profile keeps its own behaviour.
 bool paletteBackendActive() {
+    // PKJ110 17.0.2.300 的原厂 BasicTone 自带官方调色盘。测试残留的
+    // palettebt=1 只能影响仍使用 X10 后端的历史固件，不能在 300 上发布
+    // LMTPhotoLut* 兼容名或改变官方加载路径。
+    char official[PROP_VALUE_MAX] = {0};
+    if (__system_property_get("persist.omnicam.paletteofficial", official) > 0
+            && official[0] == '1') {
+        return false;
+    }
     static int cached = -1;
     if (cached < 0) {
         char value[PROP_VALUE_MAX] = {0};
@@ -404,7 +449,7 @@ void hookBasicTone(HookFunction hook, const char *name, void *handle) {
     if (!dlsym(handle, coreSymbol)) return;
     // Same class on both builds, 0x208 bytes wider on the X10 palette one; only the loader's cache
     // key is read from it here.
-    backendLayout = basicToneLayout(name);
+    backendLayout = basicToneLayout(name, handle);
     if (!backendLayout) {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "unknown BasicTone backend %s, LMT tree swap disabled", name);
         return;

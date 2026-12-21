@@ -63,6 +63,30 @@ POP（模块移植的 retroCamera）+ 闪光灯 auto + 暗光 → 官方夜景�
 一张，确认 EV-7 是官方 retroCamera 策略还是模块 POP 端引入；随后按 Muse
 XPAN 的思路做封面曝光校正（或在 POP 实况里拦掉夜景闪光策略）。
 
+## "POP 实况首帧黑以前修过"的检索结论
+
+针对 Muse、Aura、Opus 三份仓库做了第二轮完整检索，范围包括当前源码、docs、
+git 全分支提交标题/补丁文本、历史 logcat 与 Aura 的 port-x8u 记录。命中的旧问题
+有三类，但都不是“POP 实况首帧/封面黑”的独立修复：
+
+| 旧修复 | 表现 | 作用对象 | 与本次的关系 |
+| --- | --- | --- | --- |
+| `PopSdrJpegCompat` / `ccd_promist_neutral.bin` | POP CCD 胶片**静态成片**黑/偏红 | POP SDR 成片路径 | 用户记忆中的“CCD 成片黑”确实修过；5631 是 UltraHDR 封面，不走该路径 |
+| Muse `LivePhotoSdrCover` | 实况封面与内嵌视频色调不一致 | 当时只有 `common`，r413 扩到 `professional`；明确排除 XPAN 和哈苏超清，**没有 retroCamera** | 是实况封面色调/渲染通路问题，不是 EV-7 黑封面修复 |
+| Muse XPAN `XpanLiveFeature.liveev` | XPAN 实况封面偏暗约 2 档，视频正常 | XPAN + 实况，hook EV setter | 结构上与本次最像，但作用于 XPAN，不是 POP |
+
+Aura `port-x8u/README.md` §4.28 记录的“POP 非 inst 胶片成片黑/伪彩”也是
+**静态成片 P010 直编问题**，不是实况封面。Muse 的 `XPAN_PREVIEW_AND_LIVE.md`
+有“实况封面全白”的记录，根因是 `coverFrameNum` 超过实际视频帧数后取帧失败；
+那是 XPAN 自建实况的封面异常，也不在 POP 路径上。
+
+因此当前证据链只能支持两个结论：
+
+1. 如果把“第一帧黑”理解为**相册点开后的静态封面黑**，那么 Muse/Opus 里没有
+   找到针对 POP 的旧修复；最接近的旧修复是 XPAN liveev。
+2. 如果用户记忆的“修过”对应的是**POP CCD 静态成片黑**，那是 `ccd_promist_neutral.bin`
+   + `PopSdrJpegCompat`（Opus `4375b55`），与本次实况封面黑是不同触发条件和不同路径。
+
 ## 崩溃时间线（logs/modules_2026-12-11.log）
 
 两次崩溃都是同一类异常，GL 渲染线程：
@@ -87,6 +111,125 @@ java.lang.NullPointerException: Attempt to invoke virtual method
   `MasterPhysVig: bound preview vignette uniforms ...`、
   `LogLut: preview effect process ... canvas=ordinaryEntries=6 ... syntheticEnabled=true`。
 - 23:03:42，PID 13834：第二次崩溃，同一栈。
+
+## 中午复现证据（2026-12-12 12:07–12:08）
+
+中午用户再次复现：POP 前置 → 打开实况 → 闪光灯自动打开后立刻闪退。
+当天 LSPosed 日志中连续出现两次相同崩溃：
+
+```text
+12-12 12:07:24.209 22518 13313 E AndroidRuntime: FATAL EXCEPTION: PreviewGLThread
+...
+12-12 12:08:08.195 14393 14654 E AndroidRuntime: FATAL EXCEPTION: PreviewGLThread
+...
+```
+
+崩溃栈与昨晚完全一致：`fq.b1.dh → com.oplus.camera.common.gl.n.r0 → y0.s() on a null object reference`。
+更重要的是，当时手机上运行的仍是 3.6.14（昨晚 21:57 打包），而
+`InverseMaskGuard` 是当天 07:58 才提交的修复（`a646578`），所以中午这次
+仍是在验证“未装修复包”的原始问题，不是修复失效。
+
+同一时段的四张样张元数据也很有价值：
+
+| 样张 | 类型 | 分辨率 | EV | Flash | 判断 |
+| --- | --- | --- | ---: | ---: | --- |
+| `IMG20261212120716.jpg` | MotionPhoto / OLivePhotoVersion | 5456×8784 | **-5.33** | 16（未触发） | 实况封面暗光的典型证据 |
+| `IMG20261212120752.jpg` | MotionPhoto / OLivePhotoVersion | 3076×4096 | 0.0 | 9（已触发） | 第二张实况恢复正常 |
+| `IMG20261212120833.jpg` | 静态照片 | 5456×8784 | **-5.33** | 16（未触发） | 仍是官方 POP 暗光策略 |
+| `IMG20261212120848.jpg` | 静态照片 | 5456×8784 | **-5.33** | 16（未触发） | 同上 |
+
+这说明中午的“实况第一帧黑”仍然不是视频本身黑，而是实况封面走了官方
+POP 的暗光策略，压了 5.33EV 且闪光未触发；随后第二张实况在闪光真正
+触发后恢复正常。与昨晚 `5631.jpg` 的 EV-7 证据方向一致，但本次是
+5.33EV，说明触发强度随现场光线变化。
+
+## 晚间复现证据（2026-12-13 23:14–23:15，日志包 LSPosed_20261213_231647.zip）
+
+日志已拉到本地 `logs/backup/LSPosed_20261213_231647/`，两张实况样张元数据
+保存在 `logs/photos/`（只读元数据，未读图像内容）。
+
+### 闪退
+
+```text
+12-13 23:15:40.756 29151 29314 E AndroidRuntime: FATAL EXCEPTION: PreviewGLThread
+java.lang.NullPointerException: Attempt to invoke virtual method
+  'void com.oplus.camera.common.gl.y0.s()' on a null object reference
+  at com.oplus.camera.common.gl.n.r0(GLES20Canvas.java:120)
+  at fq.b1.dh(CameraPreviewUI.java:866) ... （与 12-11、12-12 两次完全一致）
+```
+
+时间线：23:14:38 相机进程启动（PID 29151，模块钩子全部正常安装，无
+`InverseMask` 日志）→ 23:14:44 前置人脸探针出现 → 23:15:02 前置 POP 实况
+拍成 → 23:15:35 闪光/手电状态切换 → 23:15:40 补光触发即崩溃。
+日志包内 `modules/ricoh_pop_x9u/module.prop` 显示设备仍是 **Opus 3.6.14
+(versionCode 686)**，该版本不含 `a646578` 的 `InverseMaskGuard`；当前
+仓库 HEAD（`50a34e7`）已包含该修复。结论：这次仍是“未装修复包”的原始
+问题，不是修复失效。
+
+### 后置实况第一帧黑（本次有样张）
+
+| 样张 | 模式 | 分辨率 | EV | ISO | Flash | 判断 |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| `IMG20261213231453.jpg` | 后置 POP 实况（MotionPhoto） | 3408×5488 | **-7.0** | 50 | 16（未触发） | 封面走官方暗光策略，即“第一帧黑” |
+| `IMG20261213231502.jpg` | 前置 POP 实况（MotionPhoto） | 5456×8784 | **-5.33** | 200 | 16（未触发） | 同策略，前置同样命中 |
+
+两张都是暗光 + 实况 + 闪光 auto、闪光未真正触发的组合，封面被压低
+曝光但拿不到闪光补偿，与 `5631.jpg`（EV -7.0）和 12-12 中午
+（EV -5.33）完全同一模式。由此把“实况第一帧黑”定位为：**官方 POP/暗光
+夜景策略把实况封面压到极低 EV，闪光未触发时封面近黑；视频走预览链，
+不受影响**。修复方向维持文档前面的判断：按 Muse `XpanLiveFeature.liveev`
+的思路给 POP 实况封面做曝光校正，或在 POP 实况路径拦掉该夜景策略；
+实施前先在同样条件下模块开/关各拍一张，确认 EV 压低确实来自官方策略。
+
+### 3.6.16 首轮 EV 修复未生效的原因（2026-12-14）
+
+最新后置暗样张为 `IMG20261214195200.jpg`，媒体数据库元数据是
+`3408×5488`、ISO 50、快门 `1/73s`、MotionPhoto 实况；成片 EXIF 仍是
+`-7.0EV`。3.6.16 的实时日志里，`CameraImplementation` 只出现了
+`POP live cover EV probe original=0 (0.0 EV), live=true`，没有出现
+`exposure raised`，说明当时只挂的 `sink` / `ev` 两个入口没有碰到最终
+写入负 EV 的请求。
+
+Muse 的 XPAN 修复也遇到过同一问题：只挂一个 setter 时，修正值完全不落地。
+3.6.17 因此改为枚举 `CameraImplementation` 中所有参数包含
+`CaptureRequest.Key` 和 `Object` 的 setter，逐个安装同一个窄范围修正；
+同时在真正出现 `-4EV` 以下请求时记录一次调用栈。修复仍只在
+`retroCamera + 实况开启` 时工作，不改普通 POP 静帧和正常预览。
+
+### 3.6.18 仍未修正成片 EXIF 的原因（2026-12-14）
+
+3.6.18 新增了 `CaptureRequest.Builder.set` 兜底，并在日志中确认它确实
+命中最终请求：
+
+```text
+POP live cover EV probe original=-2090 (-6.33 EV), live=true, setter=set
+POP live cover exposure raised original=-2090 (-6.33 EV), effective=-330 (-1.0 EV)
+```
+
+调用栈来自：
+
+```text
+Camera2Impl.takePicture
+  -> CaptureRequestBuilderProxy.setParameter
+  -> CaptureRequest.Builder.set
+```
+
+但实测成片 EXIF 仍是 `-6.3EV`。原因是 `Camera2Impl.takePicture` 在
+构造请求前先读取 `CameraRequestTag.mCaptureEvList`。Builder 兜底只改了
+最终 HAL 请求，原数组仍保存 `-2090`，APS 和后续 EXIF 元数据继续从原数组
+取值，因此请求端修正和成片元数据发生了分叉。
+
+### 3.6.19 修复
+
+- 在 `Camera2Impl.takePicture` 入口按参数类型挂载 `CameraRequestTag`
+  归一化器。
+- 仅当 `retroCamera + 实况开启` 时处理；只替换 `mCaptureEvList` 中小于或
+  等于 `-4EV` 的项，默认下限仍为 `-1EV`。
+- 同步记录修正前后的完整 EV 数组，确保请求、APS 和 EXIF 使用同一组值。
+- 保留 `CaptureRequest.Builder.set` 兜底，覆盖绕过该标签数组的其他请求路径。
+- APS 探针现在会从 `ApsCaptureResult.getTotalResult()` 读取真实
+  `CONTROL_AE_EXPOSURE_COMPENSATION`，并输出 `captureEvList`，便于下次直接
+  判断成片元数据是否已同步。
 
 ## 根因（反编译 .tmp_camera_base.apk 确认）
 

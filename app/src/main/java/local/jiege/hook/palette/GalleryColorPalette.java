@@ -10,6 +10,7 @@ import de.robv.android.xposed.XC_MethodReplacement;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import java.io.File;
+import local.jiege.hook.common.DeviceProfile;
 import local.jiege.hook.common.ImageBudget;
 import local.jiege.hook.common.Log;
 import local.jiege.hook.common.Symbols;
@@ -102,18 +103,25 @@ public final class GalleryColorPalette {
         //
         // persist.omnicam.palettesdk=1 brings the staged SDK back, palettehooks=1 the six editor hooks;
         // both stay for a firmware where they can be made to work.
-        boolean staged = "1".equals(prop("persist.omnicam.palettesdk", "0"));
+        boolean official = DeviceProfile.usesOfficialPalette();
+        // 官方 300 相册已自带调色盘和所需 SDK。测试残留的 palettesdk=1 也
+        // 不能把旧 X10 jar 换回来，否则会顶掉官方网络/后端并重现旧渲染问题。
+        boolean staged = !official && "1".equals(prop("persist.omnicam.palettesdk", "0"));
         if (staged && !replaceSdkLoader(classLoader)) return;
         try {
-            XposedBridge.hookMethod(Symbols.get().method("Config.getBoolean"), new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam param) {
-                    if (FEATURE.equals(param.args[0])) param.setResult(Boolean.TRUE);
-                }
-            });
+            if (!official) {
+                XposedBridge.hookMethod(Symbols.get().method("Config.getBoolean"), new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam param) {
+                        if (FEATURE.equals(param.args[0])) param.setResult(Boolean.TRUE);
+                    }
+                });
+            }
             if (!staged) {
                 ClassLoader sdk = systemSdkLoader(classLoader);
                 if (sdk != null) GalleryFilters.install(sdk);
-                Log.i(TAG, "gallery palette: system SDK, feature flag + module filters only"
+                Log.i(TAG, "gallery palette: " + (official
+                    ? "PKJ300 官方 SDK/开关不做接管，仅追加模块滤镜"
+                    : "system SDK, feature flag + module filters only")
                     + (sdk == null ? " (SDK loader not found, filters not added)" : ""));
                 return;
             }
